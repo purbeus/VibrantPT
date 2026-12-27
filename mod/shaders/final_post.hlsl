@@ -1242,8 +1242,10 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
     }
 
     float3 hdr;
-    bool isSelOutlinePx = false;
-    bool isLodPx        = false;
+    bool isSelOutlinePx  = false;
+    bool isLodPx         = false;
+    bool isLodEmissivePx = false;
+    bool isLodBlocklitPx = false;
     if (g_DebugView == 1u) {
         hdr = max(g_Color0.SampleLevel(g_LinearClamp, sampleUv, 0).rgb, 0.0);
     } else {
@@ -1618,10 +1620,12 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                 float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(8.0, 14.0, lodDist) : 0.0;
 
                 if (lodWeight > 0.001) {
-                    float4 lodTap   = g_LodColor.Load(int3(px, 0));
-                    float3 lodHdr   = max(lodTap.rgb, 0.0);
-                    bool   isLodWater = (lodTap.a < 0.75);
-                    float  fogStart = max(g_LodFogColor.a, 16.0);
+                    float4 lodTap       = g_LodColor.Load(int3(px, 0));
+                    float3 lodHdr       = max(lodTap.rgb, 0.0);
+                    bool   isLodWater   = (lodTap.a < 0.75);
+                    bool   isLodEm      = (lodTap.a > 1.25);
+                    bool   isLodLitPool = (lodTap.a > 1.08 && !isLodEm);
+                    float  fogStart     = max(g_LodFogColor.a, 16.0);
                     float  horT     = smoothstep(maxDist * 0.76, maxDist, lodDist);
                     float  farZ     = (g_DepthInverted != 0u) ? 0.001 : 0.999;
                     float3 rayDirP  = normalize(ReconstructRelPos(sampleUv, farZ));
@@ -1655,12 +1659,15 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                     }
 
                     // 2. Painterly Aerial Color Perspective (1:1 parity with indirect_spec.hlsl on distant LOD shadows!)
-                    //    Steers shadowed back-sides of LOD trees & cliffs into atmospheric cool slate-blue!
-                    if (dimIdP == 0u && !isLodWater && g_PostArtA.y > 0.005) {
+                    //    Steers shadowed back-sides of daytime LOD trees & cliffs into atmospheric cool slate-blue,
+                    //    while exempting distant emissives, local light pools, and preserving night emerald grass!
+                    if (dimIdP == 0u && !isLodWater && !isLodEm && !isLodLitPool && g_PostArtA.y > 0.005) {
+                        float  dayApW = smoothstep(-0.08, 0.20, g_PostGradeD.w);
                         float  apDist = smoothstep(18.0, 110.0, lodDist);
                         float  rL     = Luminance(lodHdr);
                         float  shBand = 1.0 - smoothstep(0.16, 0.92, rL);
-                        float  apW    = apDist * shBand * saturate(g_PostArtA.y * 0.44);
+                        float  warmL  = smoothstep(0.015, 0.08, lodHdr.r - lodHdr.b * 1.15);
+                        float  apW    = apDist * shBand * saturate(g_PostArtA.y * 0.44) * lerp(0.14, 1.0, dayApW) * (1.0 - warmL);
                         float3 skyAtm = max(lerp(baseFogC, g_SkyZenithAndHum.rgb, 0.48), float3(0.03, 0.06, 0.14));
                         float  saL    = max(Luminance(skyAtm), 1e-4);
                         float3 atmHue = skyAtm * (rL * rcp(saL));
@@ -1747,8 +1754,8 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                     }
 
                     // Subtle native-resolution DitherTracer Stage D Bayer parity on near solid BedrockLOD
-                    // (strictly skips LOD water matching native MAT_FLAG_WATER_TRANSMISSIVE -> zero mid-bay speckles!)
-                    if (g_DebugView == 0u && !isLodWater && (g_Flags & FINAL_POST_FLAG_BAYER_CRUSH) != 0u && lodDist < 340.0) {
+                    // (strictly skips LOD water & emissives -> zero mid-bay speckles or dithered lanterns!)
+                    if (g_DebugView == 0u && !isLodWater && !isLodEm && (g_Flags & FINAL_POST_FLAG_BAYER_CRUSH) != 0u && lodDist < 340.0) {
                         float lodLuma = Luminance(lodHdr);
                         if (lodLuma > 0.015) {
                             float lodFadeB = smoothstep(0.015, 0.100, lodLuma) * (1.0 - smoothstep(120.0, 340.0, lodDist)) * 0.28;
@@ -1774,7 +1781,11 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                         hdr = lerp(hdr, lodThroughGlass, lodWeight);
                     } else {
                         hdr = lerp(hdr, lodHdr, lodWeight);
-                        if (lodWeight > 0.50 && beaconW <= 0.25) { isLodPx = true; }
+                        if (lodWeight > 0.50 && beaconW <= 0.25) {
+                            isLodPx         = true;
+                            isLodEmissivePx = isLodEm;
+                            isLodBlocklitPx = isLodLitPool;
+                        }
                     }
                     // A4/B6.3: Restore bright white-cyan BeaconBeam HDR core cleanly on top of blended+fogged LOD terrain
                     // (unattenuated by lodFog), while strictly rejecting wide horizontal forward clouds!
@@ -1927,17 +1938,28 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
     }
     float  satTaper = (g_Saturation > 1.0) ? (1.0 + (g_Saturation - 1.0) * hiTaper) : g_Saturation;
     srgb            = saturate(lerp(Luminance(srgb).xxx, srgb, satTaper));
-    // 1.2 Wave 2 Post-Tonemap Art Pass: Pixel-Art Hue Shift + Biome Split-Toning + Curated Shadow-Hue Ramp (exempt sky/emissives/hand)
+    // 1.2 Wave 2 Post-Tonemap Art Pass: Pixel-Art Hue Shift + Biome Split-Toning + Curated Shadow-Hue Ramp (exempt sky/emissives/hand/distant lights)
     if (g_DebugView == 0u && (g_PostArtA.x > 0.005 || g_PostArtA.y > 0.005 || g_PostArtA.z > 0.005) && g_GbufSize.x > 1u && g_GbufSize.y > 1u) {
         int2   hsGp  = UvToGbufPx(sampleUv);
         float  hsD   = g_Depth0.Load(int3(hsGp, 0));
         uint   hsPf  = uint(round(g_Color1.Load(int3(hsGp, 0)).a * 255.0));
-        bool   hsOk  = isLodPx || (!IsFarSkyDepth(hsD) && ((hsPf & (MAT_EMISSIVE_TIER_MASK | MAT_FLAG_SKY_UNLIT | MAT_FLAG_FIRST_PERSON_HAND)) == 0u));
+        bool   hsOk  = (isLodPx && !isLodEmissivePx) || (!isLodPx && !IsFarSkyDepth(hsD) && ((hsPf & (MAT_EMISSIVE_TIER_MASK | MAT_FLAG_SKY_UNLIT | MAT_FLAG_FIRST_PERSON_HAND)) == 0u));
         if (hsOk) {
             float  sL     = Luminance(srgb);
             float  dayS   = saturate(smoothstep(-0.08, 0.25, g_PostGradeD.w) + 0.20);
-            float  shW    = (1.0 - smoothstep(0.08, 0.44, sL)) * smoothstep(0.015, 0.08, sL);
-            float  hiW    = smoothstep(0.42, 0.85, sL) * dayS;
+            float  nightS = 1.0 - smoothstep(-0.08, 0.16, g_PostGradeD.w);
+            // Protect distant warm lights & artificial torch/lantern pools (both native sub-pixel emitters & LOD lights)
+            // from being dragged into cool blue shadow split-toning, hue shift, or indigo shadow-hue quantization!
+            float  warmEmitProtect = smoothstep(0.03, 0.15, srgb.r - srgb.b)
+                                   * smoothstep(0.02, 0.11, max(srgb.r, srgb.g) - srgb.b)
+                                   * smoothstep(0.04, 0.14, sL)
+                                   * lerp(0.55, 1.0, nightS);
+            if (isLodBlocklitPx) {
+                warmEmitProtect = max(warmEmitProtect, lerp(0.45, 0.92, nightS));
+            }
+            float  lightGuard = 1.0 - saturate(warmEmitProtect);
+            float  shW    = (1.0 - smoothstep(0.08, 0.44, sL)) * smoothstep(0.015, 0.08, sL) * lightGuard;
+            float  hiW    = smoothstep(0.42, 0.85, sL) * dayS * lightGuard;
             // Guard bright already-warm sand/sandstone/birch highlights so warm hue-shift + split-tone never turn beige sand golden-orange
             float  warmSandGuard = 1.0 - 0.72 * smoothstep(0.48, 0.78, sL)
                                         * saturate((srgb.r - srgb.b) * 3.5)
@@ -1961,8 +1983,8 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                 srgb           = saturate(stCol * lerp(1.0, Luminance(srgb) * rcp(stL), 0.65));
             }
             // C. Curated Harmonic Shadow-Hue Quantization (steers muddy darks cleanly into 4 crisp harmonic shadow anchors)
-            if (g_PostArtA.z > 0.005 && sL > 0.015 && sL < 0.36) {
-                float  qW      = (1.0 - smoothstep(0.14, 0.36, sL)) * smoothstep(0.015, 0.06, sL) * saturate(g_PostArtA.z * 0.42);
+            if (g_PostArtA.z > 0.005 && sL > 0.015 && sL < 0.36 && lightGuard > 0.02) {
+                float  qW      = (1.0 - smoothstep(0.14, 0.36, sL)) * smoothstep(0.015, 0.06, sL) * saturate(g_PostArtA.z * 0.42) * lightGuard;
                 float3 nC      = srgb * rcp(max(length(srgb), 1e-4));
                 static const float3 kAnchors[4] = {
                     float3(0.32, 0.64, 0.70), // deep pine-teal
