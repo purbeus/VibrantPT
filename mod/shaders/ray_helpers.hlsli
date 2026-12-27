@@ -388,7 +388,7 @@ float3 TraceSoftFoliageShadowVisibility(
                 uint instFlags = g_InstanceMetadata[instId].instanceFlags;
                 uint matId     = FetchHitMaterialId(instId, primId);
                 float3 fAlb    = DecodePackVertexAlbedo(uv, GetMaterialFallbackAlbedo(matId, instFlags));
-                float3 layerT  = lerp(float3(0.18, 0.24, 0.14), clamp(fAlb * 0.55, 0.10, 0.36), 0.55);
+                float3 layerT  = lerp(float3(0.18, 0.23, 0.17), clamp(fAlb * 0.50, 0.10, 0.32), 0.42);
                 foliageTrans  *= layerT;
                 ++foliageHits;
                 if (foliageHits >= 3u) {

@@ -497,32 +497,22 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
         float3 skyCol;
         float  skyCloudA    = 0.0;
         float  skyCloudHitT = 1e9;
-        if (quadAllIntSky) {
-            float ca = 0.0; float ht = 1e9; float3 cc = float3(0.0, 0.0, 0.0);
-            if (g_BiomeSkyHorizonTint.w <= 0.5 && (WaveGetLaneIndex() & 3u) == 0u) {
-                cc = EvaluateBlockyCloudsExWithDist(skyDir, normalize(g_SunDir.xyz), g_SkyZenith.w, cloudSss, ResolveSkyCrushLevels(skySteps), ca, ht);
-            }
-            skyCloudA    = saturate(QuadReadLaneAt(ca, 0u));
-            skyCloudHitT = QuadReadLaneAt(ht, 0u);
-            skyCol = EvaluateSkyBaseOnlyEx(skyDir, true, skySteps, sunsetW, skyCloudA);
-            skyCol = lerp(skyCol, QuadReadLaneAt(cc, 0u), skyCloudA);
-        } else {
-            float ca = 0.0; float ht = 1e9; float3 cc = float3(0.0, 0.0, 0.0);
-            if (g_BiomeSkyHorizonTint.w <= 0.5) {
-                cc = EvaluateBlockyCloudsExWithDist(skyDir, normalize(g_SunDir.xyz), g_SkyZenith.w, cloudSss, ResolveSkyCrushLevels(skySteps), ca, ht);
-                skyCloudA    = saturate(ca);
-                skyCloudHitT = ht;
-            }
-            skyCol = EvaluateSkyBaseOnlyEx(skyDir, true, skySteps, sunsetW, skyCloudA);
-            skyCol = lerp(skyCol, cc, skyCloudA);
+        // Per-pixel interior sky cloud DDA (eliminates 2x2 quad-lane stair-step cloud flicker on pans/silhouettes)
+        float ca = 0.0; float ht = 1e9; float3 cc = float3(0.0, 0.0, 0.0);
+        if (g_BiomeSkyHorizonTint.w <= 0.5) {
+            cc = EvaluateBlockyCloudsExWithDist(skyDir, normalize(g_SunDir.xyz), g_SkyZenith.w, cloudSss, ResolveSkyCrushLevels(skySteps), ca, ht);
+            skyCloudA    = saturate(ca);
+            skyCloudHitT = ht;
         }
+        skyCol = EvaluateSkyBaseOnlyEx(skyDir, true, skySteps, sunsetW, skyCloudA);
+        skyCol = lerp(skyCol, cc, skyCloudA);
         float3 volSky = SampleVolumetricBilateralUv(outUv, 128.0);
         skyCol = skyCol * rcp(1.0 + dot(volSky, float3(0.2126, 0.7152, 0.0722)) * 0.40) + volSky;
         nativeSkyBehind = (any(isnan(skyCol)) || any(isinf(skyCol))) ? float3(0.0, 0.0, 0.0) : clamp(skyCol, 0.0, 64.0);
         hasNativeSky = true;
         // Store exact negative 3D cloud voxel hit distance (-t in FP16) in alpha (0.0 = clear sky, 1.0 = opaque/water)
         // so CSFinalPost tests actual cloud voxel distance against lodDist without flat-plane or alpha-packing errors!
-        float packedCloudAlpha = (skyCloudA > 0.20 && skyCloudHitT < 4096.0) ? -clamp(skyCloudHitT, 1.0, 4096.0) : 0.0;
+        float packedCloudAlpha = (skyCloudA > 0.72 && skyCloudHitT < 4096.0) ? -clamp(skyCloudHitT, 1.0, 4096.0) : 0.0;
         if (!isRainOnly) { g_OutColor0[px] = float4(nativeSkyBehind, packedCloudAlpha); return; }
     }
 
@@ -664,33 +654,45 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
         float3 rawWaterN  = (dot(N, V) < 0.0) ? -N : N;
         float3 wN         = rawWaterN;
         bool   isCalmWater = (rawWaterN.y > 0.92);
-        bool   isFlowWater = (rawWaterN.y > 0.25 && rawWaterN.y <= 0.92);
+        bool   isFlowWater = (rawWaterN.y > 0.20 && rawWaterN.y <= 0.92);
+        bool   isVertWater = (rawWaterN.y <= 0.25);
         bool   isTopWater  = (rawWaterN.y > 0.45);
         float2 camIntW    = floor(g_CameraPos.xz);
         float2 camFracW   = g_CameraPos.xz - camIntW;
         int2   texId      = int2(floor((camFracW + relPos.xz) * 16.0));
         float2 snapRelXZ  = (float2(texId) + 0.5) * (1.0 / 16.0) - camFracW;
         float2 snapWXZ    = camIntW + (float2(texId) + 0.5) * (1.0 / 16.0);
-        float3 snapRelPos = (useWaterTexelSnap && isTopWater) ? float3(snapRelXZ.x, relPos.y, snapRelXZ.y) : relPos;
-        float3 snapWorld  = (useWaterTexelSnap && isTopWater) ? float3(snapWXZ.x, worldPos.y, snapWXZ.y) : worldPos;
+        float3 snapRelPos = (useWaterTexelSnap && isCalmWater) ? float3(snapRelXZ.x, relPos.y, snapRelXZ.y) : relPos;
+        float3 snapWorld  = (useWaterTexelSnap && isCalmWater) ? float3(snapWXZ.x, worldPos.y, snapWXZ.y) : worldPos;
         float  snapDist   = length(snapRelPos);
-        float3 V_w        = (useWaterTexelSnap && isTopWater) ? (-snapRelPos * rcp(max(snapDist, 1e-5))) : V;
+        float3 V_w        = (useWaterTexelSnap && isCalmWater) ? (-snapRelPos * rcp(max(snapDist, 1e-5))) : V;
         if (isTopWater) {
-            float2 wCoord = useWaterTexelSnap ? snapWXZ : worldPos.xz;
-            float2 wt  = wCoord - floor(wCoord * (1.0 / 64.0)) * 64.0;
+            float2 wCoord = (useWaterTexelSnap && isCalmWater) ? snapWXZ : worldPos.xz;
             float  tW  = float(g_FrameIndex & 0xFFFFu) * (0.045 * max(g_WaterTuningA.y, 0.0));
+            float2 flowOff = isFlowWater ? (-normalize(rawWaterN.xz + float2(1e-5, 0.0)) * (tW * 0.95)) : float2(0.0, 0.0);
+            float2 wt  = (wCoord + flowOff) - floor((wCoord + flowOff) * (1.0 / 64.0)) * 64.0;
             float  h1  = sin(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.55 + cos(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.45;
             float  h2  = sin(wt.x * 5.20 - wt.y * 3.80 - tW * 1.45) * 0.35 + cos(wt.x * 3.90 + wt.y * 5.60 + tW * 1.25) * 0.35;
             float2 fJit = float2(0.0, 0.0);
-            if (useWaterTexelSnap) {
+            if (useWaterTexelSnap && isCalmWater) {
                 uint fh = (uint(texId.x) * 374761393u) ^ (uint(texId.y) * 668265263u);
                 fh = (fh ^ (fh >> 13u)) * 1274126177u;
                 fJit = float2(float((fh >> 8u) & 255u), float((fh >> 16u) & 255u)) * (1.0 / 255.0) - 0.5;
             }
             float  dx  = (cos(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.55 - sin(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.22) + (h2 * 0.35) + (fJit.x * 0.24);
             float  dz  = (sin(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.45 + cos(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.25) - (h1 * 0.28) + (fJit.y * 0.24);
-            float  amp = 0.042 * clamp(g_WaterTuningA.z, 0.0, 2.5) * (1.0 - smoothstep(28.0, 96.0, distToCam) * 0.65);
-            wN         = normalize(float3(dx * amp, 1.0, dz * amp));
+            float  amp = (isFlowWater ? 0.028 : 0.042) * clamp(g_WaterTuningA.z, 0.0, 2.5) * (1.0 - smoothstep(28.0, 96.0, distToCam) * 0.65);
+            // Preserve true sloped flow normal instead of flattening flowing streams to horizontal (0,1,0)!
+            wN         = normalize(rawWaterN + float3(dx * amp, 0.0, dz * amp));
+        } else if (isVertWater) {
+            float  tWv   = float(g_FrameIndex & 0xFFFFu) * (0.085 * max(g_WaterTuningA.y, 0.20));
+            float  hAxis = (abs(rawWaterN.x) > abs(rawWaterN.z)) ? worldPos.z : worldPos.x;
+            float  vy    = worldPos.y + tWv * 1.45;
+            float  r1    = sin(hAxis * 4.5 + vy * 3.2) * 0.55 + cos(hAxis * 7.2 - vy * 5.1) * 0.45;
+            float  r2    = cos(hAxis * 3.1 + vy * 6.8) * 0.50;
+            float3 tangH = (abs(rawWaterN.x) > abs(rawWaterN.z)) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+            float  vAmp  = 0.036 * clamp(g_WaterTuningA.z, 0.0, 2.5);
+            wN = normalize(rawWaterN + tangH * (r1 * vAmp) + float3(0.0, r2 * vAmp, 0.0));
         }
         float  ndotv = max(dot(wN, V_w), 0.001);
         float3 F     = F_SchlickT(ndotv, float3(0.02, 0.02, 0.02)) * saturate(g_MaterialParams.y);
@@ -750,7 +752,9 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
                 }
             }
         }
-        float waterThick = opqIsSky ? 24.0 : max(opqDist - distToCam, 0.02);
+        // Vertical falling water curtains are ~1 block thick: never measure empty air behind a fountain to far walls!
+        float rawWaterThick = opqIsSky ? 24.0 : max(opqDist - distToCam, 0.02);
+        float waterThick    = isVertWater ? min(rawWaterThick, 0.90) : rawWaterThick;
         // Same-pixel UAV read (behindCol) avoids cross-wave UAV read-write data races on g_OutColor0
         float3 bedCol = behindCol;
         float  clarity = clamp(g_MaterialParams.x * g_BiomeWaterMistParams.w, 0.25, 2.5);
@@ -890,19 +894,31 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
                 float2 fDir   = flowXZ * rcp(fLen);
                 float2 fPerp  = float2(-fDir.y, fDir.x);
                 float  tFlow  = float(g_FrameIndex & 0xFFFFu) * (0.095 * max(g_WaterTuningA.y, 0.25));
-                float  slopeW = smoothstep(0.08, 0.55, fLen);
+                float  slopeW = smoothstep(0.24, 0.65, fLen);
                 float2 sampleXZ = useWaterTexelSnap ? (floor(worldPos.xz * 16.0) * (1.0 / 16.0)) : worldPos.xz;
                 float  uAlong = dot(sampleXZ, fDir) - tFlow;
                 float  uPerp  = dot(sampleXZ, fPerp);
-                float  streakN = CloudValueNoise(float2(uPerp * 3.80, uAlong * 1.15)) * 0.65
-                               + CloudValueNoise(float2(uPerp * 7.60 + 4.3, uAlong * 2.30 - 2.1)) * 0.35;
+                float  streakN = CloudValueNoise(float2(uPerp * 4.40, uAlong * 0.95)) * 0.65
+                               + CloudValueNoise(float2(uPerp * 8.80 + 4.3, uAlong * 1.90 - 2.1)) * 0.35;
                 float  streakMask = useWaterTexelSnap
-                    ? step(0.60, streakN) * (0.45 + 0.55 * step(0.72, streakN))
-                    : smoothstep(0.54, 0.78, streakN);
-                float  flowFoam = saturate(streakMask * slopeW * min(g_WaterOpticsA.x, 1.6) * 0.58);
+                    ? step(0.70, streakN) * (0.45 + 0.55 * step(0.80, streakN))
+                    : smoothstep(0.64, 0.86, streakN);
+                float  flowFoam = saturate(streakMask * slopeW * min(g_WaterOpticsA.x, 1.4) * 0.34);
                 if (flowFoam > 0.01) {
                     float3 foamCol = max(bodyLight * 1.08, float3(0.05, 0.07, 0.09)) * float3(0.92, 0.97, 1.00);
                     waterOut = lerp(waterOut, foamCol, flowFoam);
+                }
+            } else if (isVertWater && g_WaterOpticsA.x > 0.01 && !nearFgCutout) {
+                float  tFall   = float(g_FrameIndex & 0xFFFFu) * (0.11 * max(g_WaterTuningA.y, 0.25));
+                float  hPos    = (abs(rawWaterN.x) > abs(rawWaterN.z)) ? worldPos.z : worldPos.x;
+                float2 fSample = useWaterTexelSnap ? (floor(float2(hPos, worldPos.y) * 16.0) * (1.0 / 16.0)) : float2(hPos, worldPos.y);
+                float  fNoise  = CloudValueNoise(float2(fSample.x * 4.5, (fSample.y + tFall) * 1.35)) * 0.65
+                               + CloudValueNoise(float2(fSample.x * 9.0 + 3.1, (fSample.y + tFall * 1.3) * 2.7)) * 0.35;
+                float  fMask   = useWaterTexelSnap ? step(0.62, fNoise) * (0.45 + 0.55 * step(0.76, fNoise)) : smoothstep(0.55, 0.82, fNoise);
+                float  fFoam   = saturate(fMask * min(g_WaterOpticsA.x, 1.4) * 0.36);
+                if (fFoam > 0.01) {
+                    float3 foamCol = max(bodyLight * 1.10, float3(0.05, 0.07, 0.09)) * float3(0.92, 0.97, 1.00);
+                    waterOut = lerp(waterOut, foamCol, fFoam);
                 }
             }
             radiance = ApplyFogT(waterOut, snapWorld, distToCam, transSkyVis);

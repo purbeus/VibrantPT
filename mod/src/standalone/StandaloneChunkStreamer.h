@@ -54,6 +54,7 @@ private:
     int32_t              mLastSeedCz             = 0x7FFFFFFF;
     uint64_t             mLastWorldResetEpoch    = 0ull;
     uint64_t             mLastLivePackRecapEpoch = 0ull;
+    uint32_t             mPackShiftTick          = 0u;
     double               mQpcToMs                = 0.0;
 };
 

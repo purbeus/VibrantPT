@@ -642,14 +642,16 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     float sunVisMax = max(vis.r, max(vis.g, vis.b));
                     if (ndotl > 0.001) {
                         float3 sunContrib = dirRad * vis * (ndotl * cScale);
-                        // 1.2 Saturated Shadow Terminators (warm-chroma surge along 0.15..0.75 shadow & grazing terminator)
-                        if (!isEndFlash && g_ArtColorA.z > 0.005 && g_SunRadiance.w > -0.02) {
-                            float penTerm = smoothstep(0.04, 0.36, sunVisL) * (1.0 - smoothstep(0.44, 0.90, sunVisL));
-                            float ndlTerm = smoothstep(0.01, 0.24, ndotl) * (1.0 - smoothstep(0.30, 0.68, ndotl)) * saturate(sunVisL * 1.4);
-                            float termW   = saturate(max(penTerm, ndlTerm * 0.72)) * saturate(g_ArtColorA.z * 0.50);
+                        // 1.2 Saturated Shadow Terminators (skip foliage & colored grass-transmitted rays so grass never turns orange!)
+                        if (!isEndFlash && !isFoliage && g_ArtColorA.z > 0.005 && g_SunRadiance.w > -0.02) {
+                            float visChroma = max(vis.r, max(vis.g, vis.b)) - min(vis.r, min(vis.g, vis.b));
+                            float achromW   = 1.0 - smoothstep(0.010, 0.035, visChroma);
+                            float penTerm   = smoothstep(0.04, 0.36, sunVisL) * (1.0 - smoothstep(0.44, 0.90, sunVisL)) * achromW;
+                            float ndlTerm   = smoothstep(0.01, 0.24, ndotl) * (1.0 - smoothstep(0.30, 0.68, ndotl)) * saturate(sunVisL * 1.4) * achromW;
+                            float termW     = saturate(max(penTerm, ndlTerm * 0.72)) * saturate(g_ArtColorA.z * 0.45);
                             if (termW > 0.005) {
                                 float  scL    = dot(sunContrib, float3(0.2126, 0.7152, 0.0722));
-                                float3 scSat  = max(lerp(scL.xxx, sunContrib * float3(1.18, 1.00, 0.80), 1.0 + termW * 0.85), 0.0);
+                                float3 scSat  = max(lerp(scL.xxx, sunContrib * float3(1.08, 1.00, 0.88), 1.0 + termW * 0.45), 0.0);
                                 sunContrib    = lerp(sunContrib, scSat * (scL * rcp(max(dot(scSat, float3(0.2126, 0.7152, 0.0722)), 1e-5))), termW);
                             }
                         }

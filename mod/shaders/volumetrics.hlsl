@@ -61,8 +61,7 @@ float3 EvalVolumetricSunScattering(float3 viewDir, float maxDist, float skyVis, 
         : ((volQ >= 2u) ? ((!isNight && cosT > 0.40) ? 4u : 3u)
                         : ((!isNight && cosT > 0.55) ? 3u : 2u));
     float  invSteps  = rcp(float(steps));
-    float  ignSky    = frac(52.9829189 * frac(dot(pixCoord, float2(0.06711056, 0.00583715))));
-    float  xi        = isSkyRay ? (0.5 + (ignSky - 0.5) * 0.20) : NextFloat(rng);
+    float  xi        = isSkyRay ? 0.5 : NextFloat(rng);
     float  lowSunAtt   = lowSunSky ? lerp(0.52, 1.0, smoothstep(-0.02, 0.25, sunEl)) : 1.0;
     uint   visMask     = isSkyRay ? (RAY_MASK_OPAQUE | RAY_MASK_ENTITY) : (RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY);
     bool   hasAtlasVol = HasRealBlockAtlas();
@@ -130,7 +129,8 @@ float3 EvalVolumetricBlocklight(float3 viewDir, float maxDist, float skyVis, boo
     bool  isNetherV = (g_BiomeSkyHorizonTint.w > 0.5 && g_BiomeSkyHorizonTint.w < 1.5);
     bool  isEndV    = (g_BiomeSkyHorizonTint.w >= 1.5);
     float nightW    = (isNetherV || isEndV) ? 1.0 : saturate((-g_SunRadiance.w - 0.01) / 0.14);
-    if (isSkyRay && nightW < 0.05) return float3(0.0, 0.0, 0.0);
+    // Skip un-filtered Overworld sky blocklight reservoir march (eliminates night sky flicker during movement!)
+    if (isSkyRay && !isNetherV && !isEndV) return float3(0.0, 0.0, 0.0);
     float envSky    = (maxDist > 22.0) ? max(skyVis, 0.88) : skyVis;
     float sceneMult = isNetherV ? (isSkyRay ? 0.95 : 1.35) : (isEndV ? (isSkyRay ? 0.80 : 1.15) : lerp(lerp(0.55, 0.22, envSky), isSkyRay ? 0.52 : 0.82, nightW));
     float marchCap  = isSkyRay ? lerp(32.0, 96.0, nightW) : lerp(40.0, 96.0, nightW);

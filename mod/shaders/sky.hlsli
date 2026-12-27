@@ -228,8 +228,9 @@ float3 EvaluateSingleCloudDeck(float3 dir, float3 sunDir, float rainStrength, fl
     float py0 = ((camY + dir.y * tStart) - lp.bottomY) * rcp(sliceH);
     float nextY = (camY < lp.bottomY || camY > lp.topY) ? 1.0 : ((dir.y >= 0.0) ? (1.0 - frac(py0)) : max(frac(py0), 1e-4));
     float tMaxY = tStart + nextY * invDY;
-    float tCur = tStart; float3 hitNorm = entryNormal; bool hit = false;
+    float tCur = tStart; float3 hitNorm = entryNormal; bool hit = false; int stepsUsed = 0;
     [loop] for (int i = 0; i < lp.maxSteps; ++i) {
+        stepsUsed = i;
         if (tCur > tEnd || ly < 0 || ly >= lp.numSlices) break;
         if (IsCloudVoxelSolid(cell, ly, lp, thresh)) { hit = true; break; }
         if (tMax.x <= tMax.y && tMax.x <= tMaxY) { tCur = tMax.x; tMax.x += invD.x; cell.x += stepI.x; hitNorm = float3(-float(stepI.x), 0.0, 0.0); }
@@ -291,14 +292,17 @@ float3 EvaluateSingleCloudDeck(float3 dir, float3 sunDir, float rainStrength, fl
         }
     }
 #endif
-    // Smooth radial horizontal distance fade (eliminates razor-sharp diagonal DDA cutoff walls on day & night skies!)
+    // Smooth radial + DDA step-budget fade (eliminates razor-sharp 45-deg Manhattan diamond cutoff walls on day & night skies!)
     float horizDist = length(dir.xz) * tCur;
     float horizFade = smoothstep(maxD, maxD * 0.58, horizDist);
+    float stepFade  = smoothstep(float(lp.maxSteps), float(lp.maxSteps) * 0.56, float(stepsUsed));
     float distFade  = exp(-max(horizDist - fadeD * 0.35, 0.0) * 0.0020) *
-                      horizFade *
+                      horizFade * stepFade *
                       smoothstep(0.014, 0.095, abs(dir.y));
-    if (camY >= lp.bottomY - 24.0 && camY <= lp.topY + 24.0) {
-        distFade *= smoothstep(12.0, 76.0, tCur);
+    float nearDeckW = smoothstep(lp.bottomY - 36.0, lp.bottomY - 8.0, camY) *
+                      (1.0 - smoothstep(lp.topY + 8.0, lp.topY + 36.0, camY));
+    if (nearDeckW > 0.001) {
+        distFade *= lerp(1.0, smoothstep(12.0, 76.0, tCur), nearDeckW);
     }
     float baseOp = saturate(lerp(lp.baseAlpha, lp.rainAlpha, rainStrength));
     float coreOp = isThinCloud ? lerp(baseOp, 0.86, 0.45) : (isHorizEdge ? lerp(baseOp, 0.94, 0.60) : lerp(baseOp, 0.99, 0.82));
@@ -365,8 +369,8 @@ float3 EvaluateBlockyCloudsExWithDist(
     float th2 = lerp(0.84, 0.44, cov2);
     float top1 = alt1 + thick1 * 4.5;
     float alt2 = top1 + upAltOff;
-    CloudLayerParams lower = { alt1, top1, 10.0, 0.11, 0.21, 0.026, 0.55, th1, min(th1, 0.43), 0.95, 1.00, 1850.0, 1100.0, float2(1.0, 1.0), 4, 0, 48, float4(0.03, -0.02, 0.02, 0.08), macroW, midW, fineW, streakW, vertTaper, edgeBevel, selfShadowDepth, frontContrast, windPhaseBlk, horizonFade };
-    CloudLayerParams upper = { alt2, alt2 + upThick, 6.0, 0.12, 0.24, 0.030, 0.95, th2, min(th2, 0.52), saturate(cov2 * 1.45) * upOpac, 0.72 * upOpac, 2200.0, 1350.0, float2(0.65, 1.45), 2, 1, 24, float4(0.00, 0.075, 1.0, 1.0), macroW, midW, fineW, upStreak, vertTaper * 0.5, edgeBevel, selfShadowDepth * 0.85, frontContrast, windPhaseBlk, horizonFade };
+    CloudLayerParams lower = { alt1, top1, 10.0, 0.11, 0.21, 0.026, 0.55, th1, min(th1, 0.43), 0.95, 1.00, 1850.0, 1100.0, float2(1.0, 1.0), 4, 0, 64, float4(0.03, -0.02, 0.02, 0.08), macroW, midW, fineW, streakW, vertTaper, edgeBevel, selfShadowDepth, frontContrast, windPhaseBlk, horizonFade };
+    CloudLayerParams upper = { alt2, alt2 + upThick, 6.0, 0.12, 0.24, 0.030, 0.95, th2, min(th2, 0.52), saturate(cov2 * 1.45) * upOpac, 0.72 * upOpac, 2200.0, 1350.0, float2(0.65, 1.45), 2, 1, 40, float4(0.00, 0.075, 1.0, 1.0), macroW, midW, fineW, upStreak, vertTaper * 0.5, edgeBevel, selfShadowDepth * 0.85, frontContrast, windPhaseBlk, horizonFade };
     float aL, tL, aH = 0.0, tH = 1e9;
     float3 cL = EvaluateSingleCloudDeck(rayDir, sunDir, rainStrength, sssEff, crushLevels, lower, aL, tL) * cTint;
     float3 cH = (cov2 > 0.02 && upOpac > 0.01)
@@ -817,9 +821,9 @@ float3 EvaluateSkyNoCloudsEx(float3 rayDir, float skySteps, float sunsetWarmth) 
             float3 haloC = lerp(float3(1.00, 0.88, 0.74), float3(0.84, 0.94, 1.05), saturate((cosSun - 0.915) * 45.0));
             skyCol += haloC * ((ring22 * 0.11 + parhel * 0.14) * haloFade * smoothstep(0.01, 0.12, sunEl));
         } else if (nightF > 0.05) {
-            float c1     = (cosSun - 0.982) * 62.0;
-            float c2     = (cosSun - 0.955) * 44.0;
-            float corona = exp(-(c1 * c1)) * 0.10 + exp(-(c2 * c2)) * 0.045;
+            float c1     = (cosSun - 0.985) * 20.0;
+            float c2     = (cosSun - 0.950) * 12.0;
+            float corona = exp(-(c1 * c1)) * 0.016 + exp(-(c2 * c2)) * 0.006;
             skyCol += float3(0.68, 0.82, 1.05) * (corona * haloFade * nightF * g_SkyTuningA.y);
         }
     }
@@ -867,9 +871,10 @@ float3 EvaluateSkyEx(float3 rayDir, bool includeSunDisk, float skySteps, float s
 #endif
     float crushLv = ResolveSkyCrushLevels(skySteps);
     float ca = 0.0; float3 cc = EvaluateBlockyCloudsEx(d, sunDir, g_SkyZenith.w, cloudSss, crushLv, ca);
-    // Strictly occlude night stars, meteors & celestials behind opaque/semi-opaque cloud cover
-    float celCloudVis = 1.0 - saturate(ca * 1.15);
-    skyCol += owAur + celCol * celCloudVis;
+    // Strictly occlude night stars, meteors, celestials & auroras behind cloud cover
+    float celCloudVis = pow(saturate(1.0 - ca * 1.85), 2.0);
+    float aurCloudVis = pow(saturate(1.0 - ca * 1.50), 2.0);
+    skyCol += owAur * aurCloudVis + celCol * celCloudVis;
     return lerp(skyCol, cc, ca);
 }
 
@@ -886,9 +891,10 @@ float3 EvaluateSkyBaseOnlyEx(float3 rayDir, bool includeSunDisk, float skySteps,
     if (showOwAur && nightAur > 0.02 && g_CloudShapeMotion.w > 0.01) {
         owAur = EvaluateBlockyVerticalAurora(d, float(g_FrameIndex & 0xFFFFu) * 0.016667, 0u, g_CloudShapeMotion.w, 0.0, nightAur);
     }
-    float celCloudVis = 1.0 - saturate(cloudAlphaOcc * 1.15);
+    float celCloudVis = pow(saturate(1.0 - cloudAlphaOcc * 1.85), 2.0);
+    float aurCloudVis = pow(saturate(1.0 - cloudAlphaOcc * 1.50), 2.0);
     if (includeSunDisk) skyCol += EvaluateCelestialAndStars(d, sunDir, g_SunRadiance.w, saturate(g_SkyZenith.w), dot(owAur, float3(0.2126, 0.7152, 0.0722))) * celCloudVis;
-    skyCol += owAur;
+    skyCol += owAur * aurCloudVis;
 #else
     float celCloudVis = 1.0 - saturate(cloudAlphaOcc * 1.15);
     if (includeSunDisk) skyCol += EvaluateCelestialAndStars(d, sunDir, g_SunRadiance.w, saturate(g_SkyZenith.w), 0.0) * celCloudVis;

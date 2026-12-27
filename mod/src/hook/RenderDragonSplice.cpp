@@ -791,13 +791,23 @@ bool D3D12Runtime::RecordRdSpliceLists(
         lodIn.cloudShadowStrength = postSettings.enableCloudShadows ? postSettings.cloudShadowStrength : 0.0f;
         lodIn.animTimeSec         = frameTimeSec;
         lodIn.biomeHumidity       = std::clamp(ba[24] * 0.5f, 0.0f, 1.0f);
+        uint32_t packShiftBits = 0u;
+        {
+            uint32_t gShift24 = 0u, fShift24 = 0u;
+            if (dxr::RenderDragonUnpackPass::TryGetLivePackShiftRgb24(gShift24, fShift24)) {
+                const bool sendFol = ((frameIdx & 1u) != 0u);
+                const uint32_t payload24 = sendFol ? fShift24 : gShift24;
+                packShiftBits = (1u << 6u) | (sendFol ? (1u << 7u) : 0u) | ((payload24 & 0xFFFFFFu) << 8u);
+            }
+        }
         lodIn.visualFlags         =
             (postSettings.enableCloudShadows       ? BEDROCK_LOD_VFLAG_CLOUD_SHADOWS       : 0u) |
             ((postSettings.renderType == 0)        ? BEDROCK_LOD_VFLAG_DITHER_TRACER       : 0u) |
             (postSettings.enablePhysicalAtmosphere ? BEDROCK_LOD_VFLAG_PHYSICAL_ATMOSPHERE : 0u) |
             (postSettings.enableValleyMist         ? BEDROCK_LOD_VFLAG_VALLEY_MIST         : 0u) |
             (postSettings.enableAlpenglow          ? BEDROCK_LOD_VFLAG_ALPENGLOW           : 0u) |
-            (postSettings.enableLodWaterReflections ? BEDROCK_LOD_VFLAG_WATER_REFLECTIONS  : 0u);
+            (postSettings.enableLodWaterReflections ? BEDROCK_LOD_VFLAG_WATER_REFLECTIONS  : 0u) |
+            packShiftBits;
         interop::InteropHost::Instance().NotifyCameraAndEnv(lodIn);
     };
 

@@ -33,3 +33,4 @@ docs/*.txt
 docs/audits/
 docs/audits/*.txt
 *.lnk
+audit/

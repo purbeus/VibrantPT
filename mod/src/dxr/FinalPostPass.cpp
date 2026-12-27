@@ -891,6 +891,11 @@ void FinalPostPass::Dispatch(
         CreateTexSRV(mDevice.Get(), nativeRes.depthtex0, depthFmt,                       cpuAt(0u, 8u));
         CreateTexSRV(mDevice.Get(), handDepthInput ? handDepthInput : mDummyTex.Get(),
                      handDepthInput ? ResolveDepthSrvFmt(handDepthInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 11u));
+        const bool hasNatGbB = ((cb.flags & (1u << 22)) != 0u);
+        CreateTexSRV(mDevice.Get(), hasNatGbB ? nativeDepthInput : mDummyTex.Get(),
+                     hasNatGbB ? ResolveDepthSrvFmt(nativeDepthInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 14u));
+        CreateTexSRV(mDevice.Get(), hasLod ? lodOutputs->lodLinearDepth : mDummyTex.Get(),
+                     hasLod ? lodOutputs->lodLinearDepth->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 16u));
 
         D3D12_RESOURCE_BARRIER bPre = MakeTransition(mBloomQtrA.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmdList->ResourceBarrier(1u, &bPre);

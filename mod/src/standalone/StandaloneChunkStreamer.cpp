@@ -2648,8 +2648,11 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
         return storeAndReturn(LiveLodBlockVisual{ 244u, 167u, 193u, 0u, 0u, 0u, 3u });
     }
     // Thin emitters: keep ground height, stamp blockLight4 (14..15) + warm/cool tint + 3x3 halo
+    if (fn == "end_rod") {
+        return storeAndReturn(LiveLodBlockVisual{ 246u, 236u, 255u, static_cast<uint8_t>(S | E | C), 0u, 15u, 0u });
+    }
     if (fn == "soul_torch" || fn == "soul_wall_torch" || fn == "soul_lantern" ||
-        fn == "soul_campfire" || fn == "end_rod") {
+        fn == "soul_campfire") {
         bool ext = false;
         if (has("campfire")) {
             DecodedBlockStates ds{};
@@ -2752,17 +2755,43 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
     if (has("acacia"))   return storeAndReturn(LiveLodBlockVisual{ 168u, 92u, 52u, S, 0u, 0u, 0u });
     if (has("brick"))    return storeAndReturn(LiveLodBlockVisual{ 150u, 96u, 82u, S, 0u, 0u, 0u });
     if (has("planks") || has("log") || has("wood") || has("oak")) return storeAndReturn(LiveLodBlockVisual{ 162u, 130u, 78u, S, 0u, 0u, 0u });
-    if (has("terracotta") || has("concrete") || has("wool")) {
-        if (has("white")) return storeAndReturn(LiveLodBlockVisual{ 226u, 228u, 230u, S, 0u, 0u, 0u });
-        if (has("black")) return storeAndReturn(LiveLodBlockVisual{ 34u, 36u, 40u, S, 0u, 0u, 0u });
-        if (has("red"))   return storeAndReturn(LiveLodBlockVisual{ 162u, 52u, 46u, S, 0u, 0u, 0u });
-        if (has("blue"))  return storeAndReturn(LiveLodBlockVisual{ 54u, 68u, 156u, S, 0u, 0u, 0u });
-        if (has("pink"))  return storeAndReturn(LiveLodBlockVisual{ 224u, 134u, 164u, S, 0u, 0u, 0u });
+    if (has("pumpkin")) return storeAndReturn(LiveLodBlockVisual{ 216u, 122u, 24u, S, 0u, 0u, 0u });
+    if (has("terracotta") || has("concrete") || has("wool") || has("glass")) {
+        if (has("white"))      return storeAndReturn(LiveLodBlockVisual{ 226u, 228u, 230u, S, 0u, 0u, 0u });
+        if (has("light_gray") || has("silver")) return storeAndReturn(LiveLodBlockVisual{ 154u, 154u, 148u, S, 0u, 0u, 0u });
+        if (has("gray"))       return storeAndReturn(LiveLodBlockVisual{ 72u, 76u, 80u, S, 0u, 0u, 0u });
+        if (has("black"))      return storeAndReturn(LiveLodBlockVisual{ 34u, 36u, 40u, S, 0u, 0u, 0u });
+        if (has("brown"))      return storeAndReturn(LiveLodBlockVisual{ 118u, 76u, 46u, S, 0u, 0u, 0u });
+        if (has("red"))        return storeAndReturn(LiveLodBlockVisual{ 162u, 52u, 46u, S, 0u, 0u, 0u });
+        if (has("orange"))     return storeAndReturn(LiveLodBlockVisual{ 226u, 118u, 32u, S, 0u, 0u, 0u });
+        if (has("yellow"))     return storeAndReturn(LiveLodBlockVisual{ 234u, 198u, 52u, S, 0u, 0u, 0u });
+        if (has("lime"))       return storeAndReturn(LiveLodBlockVisual{ 124u, 196u, 44u, S, 0u, 0u, 0u });
+        if (has("green"))      return storeAndReturn(LiveLodBlockVisual{ 82u, 114u, 44u, S, 0u, 0u, 0u });
+        if (has("cyan"))       return storeAndReturn(LiveLodBlockVisual{ 36u, 142u, 152u, S, 0u, 0u, 0u });
+        if (has("light_blue")) return storeAndReturn(LiveLodBlockVisual{ 92u, 174u, 222u, S, 0u, 0u, 0u });
+        if (has("blue"))       return storeAndReturn(LiveLodBlockVisual{ 54u, 68u, 156u, S, 0u, 0u, 0u });
+        if (has("purple"))     return storeAndReturn(LiveLodBlockVisual{ 132u, 54u, 176u, S, 0u, 0u, 0u });
+        if (has("magenta"))    return storeAndReturn(LiveLodBlockVisual{ 196u, 78u, 182u, S, 0u, 0u, 0u });
+        if (has("pink"))       return storeAndReturn(LiveLodBlockVisual{ 224u, 134u, 164u, S, 0u, 0u, 0u });
+        if (has("glass"))      return storeAndReturn(LiveLodBlockVisual{ 188u, 214u, 226u, S, 0u, 0u, 0u });
         return storeAndReturn(LiveLodBlockVisual{ 168u, 156u, 144u, S, 0u, 0u, 0u });
     }
-    if (isOpaque || isFull) {
+    if (has("copper"))     return storeAndReturn(LiveLodBlockVisual{ 186u, 108u, 78u, S, 0u, 0u, 0u });
+    if (has("gold"))       return storeAndReturn(LiveLodBlockVisual{ 238u, 198u, 64u, S, 0u, 0u, 0u });
+    if (has("iron"))       return storeAndReturn(LiveLodBlockVisual{ 196u, 198u, 200u, S, 0u, 0u, 0u });
+    if (has("obsidian"))   return storeAndReturn(LiveLodBlockVisual{ 32u, 22u, 48u, S, 0u, 0u, 0u });
+    if (has("prismarine")) return storeAndReturn(LiveLodBlockVisual{ 98u, 168u, 156u, S, 0u, 0u, 0u });
+    if (has("purpur"))     return storeAndReturn(LiveLodBlockVisual{ 168u, 124u, 168u, S, 0u, 0u, 0u });
+    if (has("blackstone") || has("basalt") || has("netherite")) return storeAndReturn(LiveLodBlockVisual{ 52u, 48u, 56u, S, 0u, 0u, 0u });
+    if (has("crimson"))    return storeAndReturn(LiveLodBlockVisual{ 124u, 52u, 76u, S, 0u, 0u, 0u });
+    if (has("warped"))     return storeAndReturn(LiveLodBlockVisual{ 44u, 118u, 114u, S, 0u, 0u, 0u });
+    if (has("mangrove"))   return storeAndReturn(LiveLodBlockVisual{ 118u, 54u, 48u, S, 0u, 0u, 0u });
+    if (has("bamboo"))     return storeAndReturn(LiveLodBlockVisual{ 198u, 178u, 88u, S, 0u, 0u, 0u });
+    if (has("jungle"))     return storeAndReturn(LiveLodBlockVisual{ 162u, 118u, 84u, S, 0u, 0u, 0u });
+    const bool isStructuralPartial = has("stairs") || has("slab") || has("fence") || has("trapdoor") || has("door") || has("grate") || has("chain") || has("bars") || (has("wall") && !has("sign") && !has("banner") && !has("torch"));
+    if (isOpaque || isFull || isStructuralPartial) {
         static std::atomic<uint32_t> sUnknownLogCount{ 0u };
-        if (sUnknownLogCount.fetch_add(1u, std::memory_order_relaxed) < 8u && g_LogFn != nullptr) {
+        if (!isStructuralPartial && sUnknownLogCount.fetch_add(1u, std::memory_order_relaxed) < 8u && g_LogFn != nullptr) {
             char ubuf[192]{};
             std::snprintf(ubuf, sizeof(ubuf), "[LIVE_LOD_UNKNOWN_BLK] name=\"%.*s\" full=%d opq=%d",
                           static_cast<int>(fn.size()), fn.data(), isFull ? 1 : 0, isOpaque ? 1 : 0);
@@ -2971,10 +3000,7 @@ bool CaptureLiveLodChunkSnapshot(
     const int32_t bioSampleY = std::clamp(maxSub * 16, -64, 319);
     TryReadChunk3dBiomeQuartsSafe(lc.get(), st, bioSampleY, biomeQuarts);
 
-    // Universal Encrypted-Pack Fallback: sample live GPU-rendered grass & foliage sRGB from RenderDragonUnpackPass
-    // (works even for AES-encrypted Marketplace packs like Actions & Stuff on Realms!).
-    uint32_t livePackGrassRgb = 0u, livePackFolRgb = 0u;
-    dxr::RenderDragonUnpackPass::TryGetLivePackColors(livePackGrassRgb, livePackFolRgb);
+    // Clean pack-neutral biome capture: encrypted-pack shift is graded live on GPU across DL0..DL5 (zero SQLite pollution, zero pop!).
 
     outSnap.structSize   = sizeof(BedrockLodLiveChunkV1);
     outSnap.chunkX       = cx;
@@ -3092,8 +3118,12 @@ bool CaptureLiveLodChunkSnapshot(
                     continue;
                 }
 
-                // Solid / foliage / emissive block
-                if (inSpan && !inWater) {
+                // Solid / foliage / emissive block (split spans when material flags or non-tinted RGB shifts so airships never smear downward!)
+                const bool sameSolidColor = (bv.tintMode != 0u) ||
+                    (std::abs(static_cast<int>(bv.r) - static_cast<int>((curRgb24 >> 16u) & 0xFFu)) +
+                     std::abs(static_cast<int>(bv.g) - static_cast<int>((curRgb24 >> 8u)  & 0xFFu)) +
+                     std::abs(static_cast<int>(bv.b) - static_cast<int>( curRgb24         & 0xFFu)) <= 48);
+                if (inSpan && !inWater && bv.flags == curFlags && sameSolidColor) {
                     curBot = wy;
                     if (bv.blockLight4 > curBlk) curBlk = bv.blockLight4;
                     // Once we hit deep solid bedrock/ground physically below sea level (curBot <= 64, >= 12 contiguous blocks),
@@ -3109,23 +3139,7 @@ bool CaptureLiveLodChunkSnapshot(
                     uint8_t sr = bv.r, sg = bv.g, sb = bv.b;
                     if (bv.tintMode != 0u) {
                         ApplyLiveBiomeTint(bPal, bv.tintMode, sr, sg, sb);
-                        // Universal Encrypted-Pack Override: if live GPU-rendered grass/foliage deviates significantly
-                        // from vanilla biome tint (e.g. encrypted Actions & Stuff lime-yellow grass), match live pack!
-                        const uint32_t liveRgb = (bv.tintMode == 1u) ? livePackGrassRgb
-                                               : ((bv.tintMode == 2u) ? livePackFolRgb : 0u);
-                        if (liveRgb != 0u) {
-                            const int lr = static_cast<int>((liveRgb >> 16u) & 0xFFu);
-                            const int lg = static_cast<int>((liveRgb >> 8u)  & 0xFFu);
-                            const int lb = static_cast<int>( liveRgb         & 0xFFu);
-                            const int diff = std::abs(lr - static_cast<int>(sr)) +
-                                             std::abs(lg - static_cast<int>(sg)) +
-                                             std::abs(lb - static_cast<int>(sb));
-                            if (diff > 24) {
-                                sr = static_cast<uint8_t>((lr * 17 + static_cast<int>(sr) * 3 + 10) / 20);
-                                sg = static_cast<uint8_t>((lg * 17 + static_cast<int>(sg) * 3 + 10) / 20);
-                                sb = static_cast<uint8_t>((lb * 17 + static_cast<int>(sb) * 3 + 10) / 20);
-                            }
-                        }
+                        // Encrypted-pack biome-relative shift is applied live on GPU in BedrockLOD PSLodTerrain (zero cache baking).
                     }
                     inSpan   = true;
                     inWater  = false;
@@ -3180,30 +3194,12 @@ bool CaptureLiveLodChunkSnapshot(
     // Require at least half the 16x16 chunk to have valid non-placeholder terrain/water before publishing
     if (validCols < 128u || outSnap.spanCount == 0u) return false;
 
-    // Stamp thin emitters (14..15) + soft 3x3 neighbor halo (12 cardinal / 10 diagonal) + pink_petals onto supporting solid spans
-    // (NEVER setting BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE on thin point lights!)
+    // Stamp thin emitters (14..15) onto their exact supporting solid column (3x3 halo bandaid pruned; BedrockLOD BFS owns spread!)
     uint8_t haloL[256]{};
     uint8_t haloC[256]{};
     int16_t haloY[256]{};
-    for (int z = 0; z < 16; ++z) {
-        for (int x = 0; x < 16; ++x) {
-            const uint32_t c = static_cast<uint32_t>(z * 16 + x);
-            const uint8_t sl = torchLight[c];
-            if (sl == 0u) continue;
-            const uint8_t sc = torchCool[c];
-            const int16_t sy = torchY[c];
-            for (int dz = -1; dz <= 1; ++dz) {
-                const int nz = z + dz;
-                if (nz < 0 || nz >= 16) continue;
-                for (int dx = -1; dx <= 1; ++dx) {
-                    const int nx = x + dx;
-                    if (nx < 0 || nx >= 16) continue;
-                    const uint32_t nc = static_cast<uint32_t>(nz * 16 + nx);
-                    const uint8_t lvl = (dx == 0 && dz == 0) ? sl : ((dx == 0 || dz == 0) ? 12u : 10u);
-                    if (lvl > haloL[nc]) { haloL[nc] = lvl; haloC[nc] = sc; haloY[nc] = sy; }
-                }
-            }
-        }
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        if (torchLight[c] > 0u) { haloL[c] = torchLight[c]; haloC[c] = torchCool[c]; haloY[c] = torchY[c]; }
     }
     for (uint32_t c = 0u; c < 256u; ++c) {
         const uint16_t beg = outSnap.colOffsets[c];
@@ -3341,10 +3337,10 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
             g_NearResetRetriedSet.clear();
             g_NearResetRetryQueue.clear();
             g_TicksSinceWorldReset = 0u;
-            g_DetectedNativeChunks.store(16.0f, std::memory_order_relaxed);
+            g_DetectedNativeChunks.store(8.0f, std::memory_order_relaxed);
             g_BuildWindowMaxChunks.store(0.0f, std::memory_order_relaxed);
             g_NatDistProbeTicks = 0u;
-            interop::InteropHost::Instance().SetDetectedNativeDistBlocks(256.0f);
+            interop::InteropHost::Instance().SetDetectedNativeDistBlocks(128.0f);
         }
         {
             std::lock_guard<std::mutex> llk(g_LiveLodMutex);
@@ -3696,30 +3692,44 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
     // A1: Throttled live client LevelChunk RAM capture for BedrockLOD (Realms + local, <=6 chunks, <0.25ms/tick)
     // Reusable thread_local buffer prevents stack overflow and eliminates per-chunk heap allocations.
     if (chunkSrc != nullptr && interop::InteropHost::Instance().WantsLiveChunkSnapshots()) {
-        // One-shot per world: once live GPU-rendered encrypted-pack grass/foliage albedo arrives (~1s after world load),
-        // re-queue any chunks captured during the first second so spawn chunks match encrypted packs 1:1 too!
-        const uint64_t curRecapEpoch = mLastWorldResetEpoch + 1ull;
-        if (mLastLivePackRecapEpoch != curRecapEpoch) {
+        // Live Biome-Relative Encrypted-Pack Shift publisher (0 pop, 0 spawn re-queue, grades all DL0..DL5 on GPU!)
+        if ((++mPackShiftTick % 15u) == 1u) {
             uint32_t liveG = 0u, liveF = 0u;
             if (dxr::RenderDragonUnpackPass::TryGetLivePackColors(liveG, liveF) && (liveG != 0u || liveF != 0u)) {
-                mLastLivePackRecapEpoch = curRecapEpoch;
-                size_t requeued = 0u;
-                {
-                    std::lock_guard<std::mutex> llk(g_LiveLodMutex);
-                    for (const auto& [ck, _] : g_LiveLodSubchunkMask) {
-                        if (requeued >= 192u) break;
-                        if (g_LiveLodQueuedSet.insert(ck).second) {
-                            g_LiveLodQueue.push_back(ck);
-                            ++requeued;
+                if (auto camLc = SafeGetExistingChunk(chunkSrc, camCx, camCz, mStructs.csGetExistingChunkVidx)) {
+                    LiveBiomePalette camQ[16]{};
+                    if (TryReadChunk3dBiomeQuartsSafe(camLc.get(), mStructs, std::clamp(camCy * 16, -64, 319), camQ)) {
+                        const LiveBiomePalette& refP = camQ[5];
+                        auto encodeShift24 = [](uint32_t liveRgb, uint8_t refR, uint8_t refG, uint8_t refB) noexcept -> uint32_t {
+                            if (liveRgb == 0u || refG < 24u) return 0u;
+                            const float lr = static_cast<float>((liveRgb >> 16u) & 0xFFu);
+                            const float lg = static_cast<float>((liveRgb >> 8u)  & 0xFFu);
+                            const float lb = static_cast<float>( liveRgb         & 0xFFu);
+                            const float dr = std::fabs(lr - static_cast<float>(refR)) +
+                                             std::fabs(lg - static_cast<float>(refG)) +
+                                             std::fabs(lb - static_cast<float>(refB));
+                            if (dr <= 26.0f) return 0u;
+                            auto enc = [](float num, float den) noexcept -> uint32_t {
+                                const float mul = std::clamp(num / std::max(den, 24.0f), 0.55f, 1.65f);
+                                return static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround((mul - 0.50f) * 200.0f)), 1, 255));
+                            };
+                            return (enc(lr, static_cast<float>(refR)) << 16u) | (enc(lg, static_cast<float>(refG)) << 8u) | enc(lb, static_cast<float>(refB));
+                        };
+                        const uint32_t gSh = encodeShift24(liveG, refP.gr, refP.gg, refP.gb);
+                        const uint32_t fSh = encodeShift24(liveF, refP.fr, refP.fg, refP.fb);
+                        dxr::RenderDragonUnpackPass::SetLivePackShiftRgb24(gSh, fSh);
+                        const uint64_t curRecapEpoch = mLastWorldResetEpoch + 1ull;
+                        if (mLastLivePackRecapEpoch != curRecapEpoch && (gSh != 0u || fSh != 0u)) {
+                            mLastLivePackRecapEpoch = curRecapEpoch;
+                            if (mLogFn != nullptr) {
+                                char lpbuf[192]{};
+                                std::snprintf(lpbuf, sizeof(lpbuf),
+                                              "[LIVE_PACK_SHIFT] Active GPU shift grass=0x%06X foliage=0x%06X (live=0x%06X/0x%06X)",
+                                              gSh, fSh, liveG, liveF);
+                                mLogFn(lpbuf);
+                            }
                         }
                     }
-                }
-                if (mLogFn != nullptr) {
-                    char lpbuf[192]{};
-                    std::snprintf(lpbuf, sizeof(lpbuf),
-                                  "[LIVE_PACK_COLOR] Locked GPU pack grass=0x%06X foliage=0x%06X (re-queued %zu spawn chunks)",
-                                  liveG, liveF, requeued);
-                    mLogFn(lpbuf);
                 }
             }
         }

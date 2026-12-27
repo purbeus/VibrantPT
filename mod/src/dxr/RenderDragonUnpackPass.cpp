@@ -115,6 +115,8 @@ std::atomic<bool>                g_VoxelGpuClearPending{ false };
 std::atomic<ID3D12Resource*>     g_ActiveVoxelBlockIdTexPtr{ nullptr };
 std::atomic<uint32_t>            g_LivePackGrassRgb24{ 0u };
 std::atomic<uint32_t>            g_LivePackFoliageRgb24{ 0u };
+std::atomic<uint32_t>            g_LivePackGrassShiftRgb24{ 0u };
+std::atomic<uint32_t>            g_LivePackFoliageShiftRgb24{ 0u };
 } // namespace
 void RenderDragonUnpackPass::SubmitVoxelBlockIdSubchunk(int32_t cx, int32_t cy, int32_t cz, const uint8_t ids4096[4096]) noexcept {
     if (ids4096 == nullptr) return;
@@ -129,11 +131,22 @@ void RenderDragonUnpackPass::ClearVoxelBlockIdVolume() noexcept {
     g_VoxelGpuClearPending.store(true, std::memory_order_release);
     g_LivePackGrassRgb24.store(0u, std::memory_order_release);
     g_LivePackFoliageRgb24.store(0u, std::memory_order_release);
+    g_LivePackGrassShiftRgb24.store(0u, std::memory_order_release);
+    g_LivePackFoliageShiftRgb24.store(0u, std::memory_order_release);
 }
 bool RenderDragonUnpackPass::TryGetLivePackColors(uint32_t& outGrassRgb24, uint32_t& outFoliageRgb24) noexcept {
     outGrassRgb24   = g_LivePackGrassRgb24.load(std::memory_order_acquire);
     outFoliageRgb24 = g_LivePackFoliageRgb24.load(std::memory_order_acquire);
     return (outGrassRgb24 != 0u) || (outFoliageRgb24 != 0u);
+}
+void RenderDragonUnpackPass::SetLivePackShiftRgb24(uint32_t grassShiftRgb24, uint32_t foliageShiftRgb24) noexcept {
+    g_LivePackGrassShiftRgb24.store(grassShiftRgb24, std::memory_order_release);
+    g_LivePackFoliageShiftRgb24.store(foliageShiftRgb24, std::memory_order_release);
+}
+bool RenderDragonUnpackPass::TryGetLivePackShiftRgb24(uint32_t& outGrassShiftRgb24, uint32_t& outFoliageShiftRgb24) noexcept {
+    outGrassShiftRgb24   = g_LivePackGrassShiftRgb24.load(std::memory_order_acquire);
+    outFoliageShiftRgb24 = g_LivePackFoliageShiftRgb24.load(std::memory_order_acquire);
+    return (outGrassShiftRgb24 != 0u) || (outFoliageShiftRgb24 != 0u);
 }
 
 bool RenderDragonUnpackPass::Initialize(ID3D12Device* device) {

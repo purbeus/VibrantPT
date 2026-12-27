@@ -129,6 +129,12 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
         "ActorPatternGlintPrepass.material.bin", "ActorPatternPrepass.material.bin",
         "ActorTintPrepass.material.bin"
     };
+    static const std::unordered_set<std::string> kActorForwardPartnerSet = {
+        "ActorForwardPBR.material.bin", "ActorBannerForwardPBR.material.bin",
+        "ActorGlintForwardPBR.material.bin", "ActorMultiTextureForwardPBR.material.bin",
+        "ActorPatternGlintForwardPBR.material.bin", "ActorPatternForwardPBR.material.bin",
+        "ActorTintForwardPBR.material.bin"
+    };
     std::unordered_set<std::string> skipCand, keepUsed, actorCand, nonActorUsed, waterCand, nonWaterUsed, selCand, nonSelUsed;
     std::unordered_set<std::string> csSkipCand, csNeutVolCand, csNeutExpCand, csKeepUsed;
     for (const auto& ent : std::filesystem::directory_iterator(matDir, ec)) {
@@ -140,7 +146,8 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
         const bool isVolScat = (fn == "VolumeScattering.material.bin");
         const bool isLumHist = (fn == "LuminanceHistogram.material.bin");
         const bool isUiKeep  = (kUiKeepSet.find(fn) != kUiKeepSet.end());
-        const bool isActor   = (kActorPrepassSet.find(fn) != kActorPrepassSet.end());
+        const bool isActor        = (kActorPrepassSet.find(fn) != kActorPrepassSet.end());
+        const bool isActorPartner = (kActorForwardPartnerSet.find(fn) != kActorForwardPartnerSet.end());
         const bool isWater   = (fn == "WaterPrepass.material.bin");
         const bool isSelMat  = (fn == "BlockSelectionOutline.material.bin" || fn == "BlockOutlineSelection.material.bin" ||
                                 fn == "BlockSelectionOverlay.material.bin" || fn == "BlockSelectionOverlayBlockEntity.material.bin" ||
@@ -172,7 +179,7 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                         if (isSkip) skipCand.insert(d); else keepUsed.insert(d);
                         if (isWater) waterCand.insert(d); else nonWaterUsed.insert(d);
                         if (isSelMat) selCand.insert(d); else nonSelUsed.insert(d);
-                        if (isActor) actorCand.insert(std::move(d)); else nonActorUsed.insert(std::move(d));
+                        if (isActor) actorCand.insert(std::move(d)); else if (!isActorPartner) nonActorUsed.insert(std::move(d));
                     }
                     o += sz - 1u;
                 }
@@ -396,7 +403,7 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
                (desc->DSVFormat == DXGI_FORMAT_D16_UNORM || desc->DSVFormat == DXGI_FORMAT_R16_TYPELESS)) {
         // w56: Classify ShadowMap BEFORE ActorPrepass so 89 actor shadow-cascade draws/frame are skipped!
         cls = PsoClass::ShadowMap;
-    } else if (IsActorPrepassShader(desc->VS, desc->PS)) {
+    } else if (desc->NumRenderTargets == 3u && desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_UINT && IsActorPrepassShader(desc->VS, desc->PS)) {
         cls = PsoClass::ActorPrepass;
         mClassifiedActorPsos.fetch_add(1u, std::memory_order_relaxed);
         dxr::ActorGeometryCapture::Instance().RegisterActorPso(pso, desc->InputLayout, desc->VS);

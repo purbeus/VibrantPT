@@ -65,6 +65,8 @@ public:
     static void ClearVoxelBlockIdVolume() noexcept;
     static ID3D12Resource* ActiveVoxelBlockIdResource() noexcept;
     static bool TryGetLivePackColors(uint32_t& outGrassRgb24, uint32_t& outFoliageRgb24) noexcept;
+    static void SetLivePackShiftRgb24(uint32_t grassShiftRgb24, uint32_t foliageShiftRgb24) noexcept;
+    static bool TryGetLivePackShiftRgb24(uint32_t& outGrassShiftRgb24, uint32_t& outFoliageShiftRgb24) noexcept;
 
 private:
     static constexpr uint32_t kFrameSlots          = 6u;
