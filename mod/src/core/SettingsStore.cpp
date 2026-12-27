@@ -1,17 +1,38 @@
 #include "core/SettingsStore.h"
 #include "core/ShippingDefaults.inl"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
 
-namespace vanillart::core {
+namespace vibrantpt::core {
 
 namespace {
+
+std::string EscapeJsonString(const char* s) {
+    std::string out;
+    if (s == nullptr) return out;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p != 0u; ++p) {
+        const char c = static_cast<char>(*p);
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (*p >= 0x20u) out.push_back(c);
+    }
+    return out;
+}
 
 std::string TrimStr(const std::string& s) {
     size_t a = 0;
@@ -21,9 +42,34 @@ std::string TrimStr(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-void ClampSettings(VanillaRTSettings& s) noexcept {
+void ClampSettings(VibrantPtSettings& s) noexcept {
     s.dlssMode             = std::clamp(s.dlssMode, 0, 4);
+    s.rtChunkDistance      = (s.rtChunkDistance == 0) ? 0 : std::clamp(s.rtChunkDistance, 8, 32);
+    s.lightingPipeline     = std::clamp(s.lightingPipeline, 0, 1);
+    s.worldTexelRes        = std::clamp(s.worldTexelRes, 0, 2);
     s.dlssRrPreset         = std::clamp(s.dlssRrPreset, 0, 3);
+    s.reflexMode           = std::clamp(s.reflexMode, 0, 2);
+    s.postAaMode           = std::clamp(s.postAaMode, 0, 2);
+    s.selectionOutlineMode = std::clamp(s.selectionOutlineMode, 0, 3);
+    s.skyDitherMode        = std::clamp(s.skyDitherMode, 0, 2);
+    s.moonPhaseOverride    = std::clamp(s.moonPhaseOverride, -1, 7);
+    s.auroraMode           = std::clamp(s.auroraMode, 0, 2);
+    s.hueShiftStrength     = std::clamp(s.hueShiftStrength, 0.0f, 2.0f);
+    s.giBounceChroma       = std::clamp(s.giBounceChroma, 1.0f, 2.2f);
+    s.compShadowTintStr    = std::clamp(s.compShadowTintStr, 0.0f, 2.0f);
+    s.shadowTermChroma     = std::clamp(s.shadowTermChroma, 0.0f, 2.0f);
+    s.dualToneSpecStr      = std::clamp(s.dualToneSpecStr, 0.0f, 2.0f);
+    s.todColorScriptStr    = std::clamp(s.todColorScriptStr, 0.0f, 1.5f);
+    s.biomeSplitToneStr    = std::clamp(s.biomeSplitToneStr, 0.0f, 2.0f);
+    s.shadowHueRampStr     = std::clamp(s.shadowHueRampStr, 0.0f, 2.0f);
+    s.aerialColorPerspStr  = std::clamp(s.aerialColorPerspStr, 0.0f, 2.0f);
+    s.rainDripSheenStr     = std::clamp(s.rainDripSheenStr, 0.0f, 2.0f);
+    s.flipbookRippleStr    = std::clamp(s.flipbookRippleStr, 0.0f, 2.0f);
+    s.causticLatticeStr    = std::clamp(s.causticLatticeStr, 0.0f, 2.0f);
+    s.crystalArtStyleStr   = std::clamp(s.crystalArtStyleStr, 0.0f, 2.0f);
+    s.matAwareBevelStr     = std::clamp(s.matAwareBevelStr, 0.0f, 2.0f);
+    s.pixelHeatShimmerStr  = std::clamp(s.pixelHeatShimmerStr, 0.0f, 2.0f);
+    s.hybridBloomCoreStr   = std::clamp(s.hybridBloomCoreStr, 0.0f, 2.0f);
     s.directLightSamples   = std::clamp(s.directLightSamples, 0, 2);
     s.volumetricQuality    = std::clamp(s.volumetricQuality, 0, 2);
     s.reflectionQuality    = std::clamp(s.reflectionQuality, 0, 2);
@@ -118,6 +164,7 @@ void ClampSettings(VanillaRTSettings& s) noexcept {
     s.heatShimmerSpeed         = std::clamp(s.heatShimmerSpeed, 0.0f, 3.0f);
     s.starGlareStrength        = std::clamp(s.starGlareStrength, 0.0f, 2.0f);
     s.starGlareThreshold       = std::clamp(s.starGlareThreshold, 1.0f, 12.0f);
+    s.valleyMistStrength       = std::isfinite(s.valleyMistStrength) ? std::clamp(s.valleyMistStrength, 0.0f, 2.5f) : 1.0f;
     s.biomePreviewOverride = std::clamp(s.biomePreviewOverride, -1, 128);
     s.cloudPreviewOverride = std::clamp(s.cloudPreviewOverride, -1, 128);
 }
@@ -145,7 +192,7 @@ bool ParseFlatJson(const std::string& content, std::unordered_map<std::string, s
 
 } // namespace
 
-void ApplyQualityPreset(VanillaRTSettings& s, int presetIndex) noexcept {
+void ApplyQualityPreset(VibrantPtSettings& s, int presetIndex) noexcept {
     switch (presetIndex) {
     case 0: // RTX 3050 60fps
         s.dlssMode           = 1; // Performance
@@ -186,9 +233,9 @@ void ApplyQualityPreset(VanillaRTSettings& s, int presetIndex) noexcept {
     }
 }
 
-int MatchQualityPreset(const VanillaRTSettings& s) noexcept {
+int MatchQualityPreset(const VibrantPtSettings& s) noexcept {
     for (int p = 0; p < 4; ++p) {
-        VanillaRTSettings ref = s;
+        VibrantPtSettings ref = s;
         ApplyQualityPreset(ref, p);
         if (s.dlssMode == ref.dlssMode &&
             s.dlssRrPreset == ref.dlssRrPreset &&
@@ -218,12 +265,12 @@ void SettingsStore::Initialize(const std::filesystem::path& modDirectory) {
         }
         std::error_code ecLog;
         std::filesystem::create_directories(modDirectory / L"logs", ecLog);
-        mJsonPath = modDirectory / L"logs" / L"vanillart_settings.json";
+        mJsonPath = modDirectory / L"logs" / L"vibrantpt_settings.json";
         if (!std::filesystem::exists(mJsonPath, ecLog) &&
-            std::filesystem::exists(modDirectory / L"vanillart_settings.json", ecLog)) {
-            std::filesystem::copy_file(modDirectory / L"vanillart_settings.json", mJsonPath, ecLog);
+            std::filesystem::exists(modDirectory / L"vibrantpt_settings.json", ecLog)) {
+            std::filesystem::copy_file(modDirectory / L"vibrantpt_settings.json", mJsonPath, ecLog);
         }
-        VanillaRTSettings loaded = MakeDefaultVanillaRTSettings();
+        VibrantPtSettings loaded = MakeDefaultVibrantPtSettings();
 
         std::error_code ec;
         const bool jsonExists = std::filesystem::exists(mJsonPath, ec);
@@ -231,8 +278,8 @@ void SettingsStore::Initialize(const std::filesystem::path& modDirectory) {
         if (jsonExists) {
             LoadFromJsonFile(mJsonPath, loaded);
         } else {
-            // First boot migration: import any existing overrides from Arke's shaderpack.txt once.
-            const std::filesystem::path legacyTxt = modDirectory.parent_path() / L"arke" / L"shaderpacks" / L"shaderpack.txt";
+            // First boot migration: import any existing overrides from RenderDragon's shaderpack.txt once.
+            const std::filesystem::path legacyTxt = modDirectory.parent_path() / L"renderdragon" / L"shaderpacks" / L"shaderpack.txt";
             if (std::filesystem::exists(legacyTxt, ec)) {
                 ImportLegacyShaderpackTxt(legacyTxt, loaded);
             }
@@ -249,13 +296,13 @@ void SettingsStore::Initialize(const std::filesystem::path& modDirectory) {
     }
 }
 
-VanillaRTSettings SettingsStore::Snapshot() const noexcept {
+VibrantPtSettings SettingsStore::Snapshot() const noexcept {
     std::lock_guard<std::mutex> lock(mMutex);
     return mSettings;
 }
 
-void SettingsStore::Update(const VanillaRTSettings& next, bool persistToDisk) {
-    VanillaRTSettings clamped = next;
+void SettingsStore::Update(const VibrantPtSettings& next, bool persistToDisk) {
+    VibrantPtSettings clamped = next;
     ClampSettings(clamped);
     {
         std::lock_guard<std::mutex> lock(mMutex);
@@ -269,11 +316,11 @@ void SettingsStore::Update(const VanillaRTSettings& next, bool persistToDisk) {
 }
 
 void SettingsStore::ResetDefaults(bool persistToDisk) {
-    Update(MakeDefaultVanillaRTSettings(), persistToDisk);
+    Update(MakeDefaultVibrantPtSettings(), persistToDisk);
 }
 
 bool SettingsStore::Save() const {
-    VanillaRTSettings s{};
+    VibrantPtSettings s{};
     std::filesystem::path path;
     {
         std::lock_guard<std::mutex> lock(mMutex);
@@ -283,137 +330,206 @@ bool SettingsStore::Save() const {
         s    = mSettings;
         path = mJsonPath;
     }
-    std::ofstream out(path, std::ios::trunc);
-    if (!out.is_open()) {
+    std::error_code ec;
+    const std::filesystem::path tmp = path.wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream out(tmp, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!out.is_open()) {
+            return false;
+        }
+        auto bStr = [](bool v) { return v ? "true" : "false"; };
+        out << "{\n";
+        out << "  \"enableDlssRr\": " << bStr(s.enableDlssRr) << ",\n";
+        out << "  \"lightingPipeline\": " << s.lightingPipeline << ",\n";
+        out << "  \"worldTexelRes\": " << s.worldTexelRes << ",\n";
+        out << "  \"enableRtDlssSr\": " << bStr(s.enableRtDlssSr) << ",\n";
+        out << "  \"worldTexelSmooth\": " << bStr(s.worldTexelSmooth) << ",\n";
+        out << "  \"dlssMode\": " << s.dlssMode << ",\n";
+        out << "  \"dlssRrPreset\": " << s.dlssRrPreset << ",\n";
+        out << "  \"reflexMode\": " << s.reflexMode << ",\n";
+        out << "  \"postAaMode\": " << s.postAaMode << ",\n";
+        out << "  \"subpixelUnpackJitter\": " << bStr(s.subpixelUnpackJitter) << ",\n";
+        out << "  \"selectionOutlineMode\": " << s.selectionOutlineMode << ",\n";
+        out << "  \"skyDitherMode\": " << s.skyDitherMode << ",\n";
+        out << "  \"moonPhaseOverride\": " << s.moonPhaseOverride << ",\n";
+        out << "  \"auroraMode\": " << s.auroraMode << ",\n";
+        out << "  \"enableHueShift\": " << bStr(s.enableHueShift) << ",\n";
+        out << "  \"hueShiftStrength\": " << s.hueShiftStrength << ",\n";
+        out << "  \"enableHyperChromaGi\": " << bStr(s.enableHyperChromaGi) << ",\n";
+        out << "  \"giBounceChroma\": " << s.giBounceChroma << ",\n";
+        out << "  \"enableCompShadowTint\": " << bStr(s.enableCompShadowTint) << ",\n";
+        out << "  \"compShadowTintStr\": " << s.compShadowTintStr << ",\n";
+        out << "  \"enableShadowTerm\": " << bStr(s.enableShadowTerm) << ",\n";
+        out << "  \"shadowTermChroma\": " << s.shadowTermChroma << ",\n";
+        out << "  \"enableDualToneSpec\": " << bStr(s.enableDualToneSpec) << ",\n";
+        out << "  \"dualToneSpecStr\": " << s.dualToneSpecStr << ",\n";
+        out << "  \"enableTodColorScript\": " << bStr(s.enableTodColorScript) << ",\n";
+        out << "  \"todColorScriptStr\": " << s.todColorScriptStr << ",\n";
+        out << "  \"enableBiomeSplitTone\": " << bStr(s.enableBiomeSplitTone) << ",\n";
+        out << "  \"biomeSplitToneStr\": " << s.biomeSplitToneStr << ",\n";
+        out << "  \"enableShadowHueRamp\": " << bStr(s.enableShadowHueRamp) << ",\n";
+        out << "  \"shadowHueRampStr\": " << s.shadowHueRampStr << ",\n";
+        out << "  \"enableAerialPersp\": " << bStr(s.enableAerialPersp) << ",\n";
+        out << "  \"aerialColorPerspStr\": " << s.aerialColorPerspStr << ",\n";
+        out << "  \"enableRainDripSheen\": " << bStr(s.enableRainDripSheen) << ",\n";
+        out << "  \"rainDripSheenStr\": " << s.rainDripSheenStr << ",\n";
+        out << "  \"enableFlipbookRipples\": " << bStr(s.enableFlipbookRipples) << ",\n";
+        out << "  \"flipbookRippleStr\": " << s.flipbookRippleStr << ",\n";
+        out << "  \"enableCausticLattice\": " << bStr(s.enableCausticLattice) << ",\n";
+        out << "  \"causticLatticeStr\": " << s.causticLatticeStr << ",\n";
+        out << "  \"enableCrystalArtStyle\": " << bStr(s.enableCrystalArtStyle) << ",\n";
+        out << "  \"crystalArtStyleStr\": " << s.crystalArtStyleStr << ",\n";
+        out << "  \"enableMatAwareBevels\": " << bStr(s.enableMatAwareBevels) << ",\n";
+        out << "  \"matAwareBevelStr\": " << s.matAwareBevelStr << ",\n";
+        out << "  \"enablePixelHeatShimmer\": " << bStr(s.enablePixelHeatShimmer) << ",\n";
+        out << "  \"pixelHeatShimmerStr\": " << s.pixelHeatShimmerStr << ",\n";
+        out << "  \"enableHybridBloom\": " << bStr(s.enableHybridBloom) << ",\n";
+        out << "  \"hybridBloomCoreStr\": " << s.hybridBloomCoreStr << ",\n";
+        out << "  \"halfRateGi\": " << bStr(s.halfRateGi) << ",\n";
+        out << "  \"directLightSamples\": " << s.directLightSamples << ",\n";
+        out << "  \"volumetricQuality\": " << s.volumetricQuality << ",\n";
+        out << "  \"reflectionQuality\": " << s.reflectionQuality << ",\n";
+        out << "  \"sharcUpdateRate\": " << s.sharcUpdateRate << ",\n";
+        out << "  \"bloomQuality\": " << s.bloomQuality << ",\n";
+        out << "  \"entityMotionVectors\": " << bStr(s.entityMotionVectors) << ",\n";
+        out << "  \"gpuActorShadows\": " << bStr(s.gpuActorShadows) << ",\n";
+        out << "  \"entitySelfShadow\": " << bStr(s.entitySelfShadow) << ",\n";
+        out << "  \"skipNativeVolumetrics\": " << bStr(s.skipNativeVolumetrics) << ",\n";
+        out << "  \"skipDuplicateWaterPrepass\": " << bStr(s.skipDuplicateWaterPrepass) << ",\n";
+        out << "  \"stripVanillaVertexAO\": " << bStr(s.stripVanillaVertexAO) << ",\n";
+        out << "  \"skipNativeShadows\": " << bStr(s.skipNativeShadows) << ",\n";
+        out << "  \"unlockVsync\": " << bStr(s.unlockVsync) << ",\n";
+        out << "  \"maxFrameLatency\": " << s.maxFrameLatency << ",\n";
+        out << "  \"rtChunkDistance\": " << s.rtChunkDistance << ",\n";
+        out << "  \"simulate4GbVram\": " << bStr(s.simulate4GbVram) << ",\n";
+        out << "  \"sunBrightness\": " << s.sunBrightness << ",\n";
+        out << "  \"moonBrightness\": " << s.moonBrightness << ",\n";
+        out << "  \"giBounceStrength\": " << s.giBounceStrength << ",\n";
+        out << "  \"tintedShadows\": " << bStr(s.tintedShadows) << ",\n";
+        out << "  \"shadowSoftness\": " << s.shadowSoftness << ",\n";
+        out << "  \"bayerCrush\": " << bStr(s.bayerCrush) << ",\n";
+        out << "  \"preDlssShadowSnap\": " << bStr(s.preDlssShadowSnap) << ",\n";
+        out << "  \"bayerLevels\": " << s.bayerLevels << ",\n";
+        out << "  \"blocklightBrightness\": " << s.blocklightBrightness << ",\n";
+        out << "  \"blocklightR\": " << s.blocklightR << ",\n";
+        out << "  \"blocklightG\": " << s.blocklightG << ",\n";
+        out << "  \"blocklightB\": " << s.blocklightB << ",\n";
+        out << "  \"groupScale0\": " << s.groupScale[0] << ",\n";
+        out << "  \"groupScale1\": " << s.groupScale[1] << ",\n";
+        out << "  \"groupScale2\": " << s.groupScale[2] << ",\n";
+        out << "  \"groupScale3\": " << s.groupScale[3] << ",\n";
+        out << "  \"groupScale4\": " << s.groupScale[4] << ",\n";
+        out << "  \"groupScale5\": " << s.groupScale[5] << ",\n";
+        out << "  \"skySteps\": " << s.skySteps << ",\n";
+        out << "  \"skyDitherSize\": " << s.skyDitherSize << ",\n";
+        out << "  \"sunsetWarmth\": " << s.sunsetWarmth << ",\n";
+        out << "  \"cloudSss\": " << s.cloudSss << ",\n";
+        out << "  \"distanceFog\": " << bStr(s.distanceFog) << ",\n";
+        out << "  \"distFogStart\": " << s.distFogStart << ",\n";
+        out << "  \"distFogDensity\": " << s.distFogDensity << ",\n";
+        out << "  \"groundFog\": " << bStr(s.groundFog) << ",\n";
+        out << "  \"groundFogStart\": " << s.groundFogStart << ",\n";
+        out << "  \"groundFogDensity\": " << s.groundFogDensity << ",\n";
+        out << "  \"waterClarity\": " << s.waterClarity << ",\n";
+        out << "  \"waterReflectivity\": " << s.waterReflectivity << ",\n";
+        out << "  \"glassOpacity\": " << s.glassOpacity << ",\n";
+        out << "  \"enableUnderwaterFx\": " << bStr(s.enableUnderwaterFx) << ",\n";
+        out << "  \"underwaterFogDensity\": " << s.underwaterFogDensity << ",\n";
+        out << "  \"underwaterDistortion\": " << s.underwaterDistortion << ",\n";
+        out << "  \"enablePostDlssSnap\": " << bStr(s.enablePostDlssSnap) << ",\n";
+        out << "  \"enableGeneratedNormals\": " << bStr(s.enableGeneratedNormals) << ",\n";
+        out << "  \"generatedNormalMult\": " << s.generatedNormalMult << ",\n";
+        out << "  \"enableBloom\": " << bStr(s.enableBloom) << ",\n";
+        out << "  \"bloomStrength\": " << s.bloomStrength << ",\n";
+        out << "  \"exposurePct\": " << s.exposurePct << ",\n";
+        out << "  \"saturationPct\": " << s.saturationPct << ",\n";
+        out << "  \"showVersionBadge\": " << bStr(s.showVersionBadge) << ",\n";
+        out << "  \"renderType\": " << s.renderType << ",\n";
+        out << "  \"activeStylePack\": \"" << EscapeJsonString(s.activeStylePack) << "\",\n";
+        out << "  \"debugView\": " << s.debugView << ",\n";
+        out << "  \"foliageSssStrength\": " << s.foliageSssStrength << ",\n";
+        out << "  \"emissiveCoreDesat\": " << s.emissiveCoreDesat << ",\n";
+        out << "  \"ambientFloorScale\": " << s.ambientFloorScale << ",\n";
+        out << "  \"volumetricSunStrength\": " << s.volumetricSunStrength << ",\n";
+        out << "  \"volumetricBlockMist\": " << s.volumetricBlockMist << ",\n";
+        out << "  \"starBrightness\": " << s.starBrightness << ",\n";
+        out << "  \"moonGlowScale\": " << s.moonGlowScale << ",\n";
+        out << "  \"sunDiskScale\": " << s.sunDiskScale << ",\n";
+        out << "  \"cloudHorizonFade\": " << s.cloudHorizonFade << ",\n";
+        out << "  \"causticIntensity\": " << s.causticIntensity << ",\n";
+        out << "  \"underwaterCausticGain\": " << s.underwaterCausticGain << ",\n";
+        out << "  \"waveSpeed\": " << s.waveSpeed << ",\n";
+        out << "  \"waveHeight\": " << s.waveHeight << ",\n";
+        out << "  \"snellsWindowStrength\": " << s.snellsWindowStrength << ",\n";
+        out << "  \"waterScatterStrength\": " << s.waterScatterStrength << ",\n";
+        out << "  \"rainWetnessStrength\": " << s.rainWetnessStrength << ",\n";
+        out << "  \"underwaterTintStrength\": " << s.underwaterTintStrength << ",\n";
+        out << "  \"contrastPct\": " << s.contrastPct << ",\n";
+        out << "  \"agxPunch\": " << s.agxPunch << ",\n";
+        out << "  \"bloomThreshold\": " << s.bloomThreshold << ",\n";
+        out << "  \"shadowLift\": " << s.shadowLift << ",\n";
+        out << "  \"highlightRolloff\": " << s.highlightRolloff << ",\n";
+        out << "  \"vignetteStrength\": " << s.vignetteStrength << ",\n";
+        out << "  \"vibrance\": " << s.vibrance << ",\n";
+        out << "  \"lowerCurve\": " << s.lowerCurve << ",\n";
+        out << "  \"upperCurve\": " << s.upperCurve << ",\n";
+        out << "  \"colorTint\": " << s.colorTint << ",\n";
+        out << "  \"colorTemp\": " << s.colorTemp << ",\n";
+        out << "  \"highlightDesat\": " << s.highlightDesat << ",\n";
+        out << "  \"toneMapMode\": " << s.toneMapMode << ",\n";
+        out << "  \"enableEndLightFlash\": " << bStr(s.enableEndLightFlash) << ",\n";
+        out << "  \"cloudShadowStrength\": " << s.cloudShadowStrength << ",\n";
+        out << "  \"mersSssStrength\": " << s.mersSssStrength << ",\n";
+        out << "  \"underwaterShaftStrength\": " << s.underwaterShaftStrength << ",\n";
+        out << "  \"aboveWaterCausticBounce\": " << s.aboveWaterCausticBounce << ",\n";
+        out << "  \"enableTodBiomeKeyframes\": " << bStr(s.enableTodBiomeKeyframes) << ",\n";
+        out << "  \"auroraStrength\": " << s.auroraStrength << ",\n";
+        out << "  \"packPbrBlend\": " << s.packPbrBlend << ",\n";
+        out << "  \"metalReflectivityBoost\": " << s.metalReflectivityBoost << ",\n";
+        out << "  \"dielectricGlossBoost\": " << s.dielectricGlossBoost << ",\n";
+        out << "  \"generatedNormalSharpness\": " << s.generatedNormalSharpness << ",\n";
+        out << "  \"generatedNormalCrevice\": " << s.generatedNormalCrevice << ",\n";
+        out << "  \"rainbowStrength\": " << s.rainbowStrength << ",\n";
+        out << "  \"beltOfVenusStrength\": " << s.beltOfVenusStrength << ",\n";
+        out << "  \"iceHaloStrength\": " << s.iceHaloStrength << ",\n";
+        out << "  \"cloudLightningStrength\": " << s.cloudLightningStrength << ",\n";
+        out << "  \"rainPuddleCoverage\": " << s.rainPuddleCoverage << ",\n";
+        out << "  \"rainRippleStrength\": " << s.rainRippleStrength << ",\n";
+        out << "  \"rainRippleSpeed\": " << s.rainRippleSpeed << ",\n";
+        out << "  \"snowSandSparkleStrength\": " << s.snowSandSparkleStrength << ",\n";
+        out << "  \"sparkleDensity\": " << s.sparkleDensity << ",\n";
+        out << "  \"shorelineFoamStrength\": " << s.shorelineFoamStrength << ",\n";
+        out << "  \"shorelineFoamWidth\": " << s.shorelineFoamWidth << ",\n";
+        out << "  \"waterDispersionStrength\": " << s.waterDispersionStrength << ",\n";
+        out << "  \"iridescenceStrength\": " << s.iridescenceStrength << ",\n";
+        out << "  \"purkinjeStrength\": " << s.purkinjeStrength << ",\n";
+        out << "  \"purkinjeThreshold\": " << s.purkinjeThreshold << ",\n";
+        out << "  \"heatShimmerStrength\": " << s.heatShimmerStrength << ",\n";
+        out << "  \"heatShimmerSpeed\": " << s.heatShimmerSpeed << ",\n";
+        out << "  \"starGlareStrength\": " << s.starGlareStrength << ",\n";
+        out << "  \"starGlareThreshold\": " << s.starGlareThreshold << ",\n";
+        out << "  \"lodEdgeDecontaminate\": " << bStr(s.lodEdgeDecontaminate) << ",\n";
+        out << "  \"enablePhysicalAtmosphere\": " << bStr(s.enablePhysicalAtmosphere) << ",\n";
+        out << "  \"enableValleyMist\": " << bStr(s.enableValleyMist) << ",\n";
+        out << "  \"valleyMistStrength\": " << s.valleyMistStrength << ",\n";
+        out << "  \"enableAlpenglow\": " << bStr(s.enableAlpenglow) << ",\n";
+        out << "  \"enableCloudShadows\": " << bStr(s.enableCloudShadows) << ",\n";
+        out << "  \"enableLodGodrays\": " << bStr(s.enableLodGodrays) << ",\n";
+        out << "  \"enableLodWaterReflections\": " << bStr(s.enableLodWaterReflections) << ",\n";
+        out << "  \"enableDistantTerrainShadowsOnNative\": " << bStr(s.enableDistantTerrainShadowsOnNative) << "\n";
+        out << "}\n";
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp, ec);
         return false;
     }
-    auto bStr = [](bool v) { return v ? "true" : "false"; };
-    out << "{\n";
-    out << "  \"enableDlssRr\": " << bStr(s.enableDlssRr) << ",\n";
-    out << "  \"dlssMode\": " << s.dlssMode << ",\n";
-    out << "  \"dlssRrPreset\": " << s.dlssRrPreset << ",\n";
-    out << "  \"halfRateGi\": " << bStr(s.halfRateGi) << ",\n";
-    out << "  \"directLightSamples\": " << s.directLightSamples << ",\n";
-    out << "  \"volumetricQuality\": " << s.volumetricQuality << ",\n";
-    out << "  \"reflectionQuality\": " << s.reflectionQuality << ",\n";
-    out << "  \"sharcUpdateRate\": " << s.sharcUpdateRate << ",\n";
-    out << "  \"bloomQuality\": " << s.bloomQuality << ",\n";
-    out << "  \"entityMotionVectors\": " << bStr(s.entityMotionVectors) << ",\n";
-    out << "  \"gpuActorShadows\": " << bStr(s.gpuActorShadows) << ",\n";
-    out << "  \"entitySelfShadow\": " << bStr(s.entitySelfShadow) << ",\n";
-    out << "  \"skipNativeVolumetrics\": " << bStr(s.skipNativeVolumetrics) << ",\n";
-    out << "  \"skipDuplicateWaterPrepass\": " << bStr(s.skipDuplicateWaterPrepass) << ",\n";
-    out << "  \"stripVanillaVertexAO\": " << bStr(s.stripVanillaVertexAO) << ",\n";
-    out << "  \"skipNativeShadows\": " << bStr(s.skipNativeShadows) << ",\n";
-    out << "  \"unlockVsync\": " << bStr(s.unlockVsync) << ",\n";
-    out << "  \"sunBrightness\": " << s.sunBrightness << ",\n";
-    out << "  \"moonBrightness\": " << s.moonBrightness << ",\n";
-    out << "  \"giBounceStrength\": " << s.giBounceStrength << ",\n";
-    out << "  \"tintedShadows\": " << bStr(s.tintedShadows) << ",\n";
-    out << "  \"shadowSoftness\": " << s.shadowSoftness << ",\n";
-    out << "  \"bayerCrush\": " << bStr(s.bayerCrush) << ",\n";
-    out << "  \"preDlssShadowSnap\": " << bStr(s.preDlssShadowSnap) << ",\n";
-    out << "  \"bayerLevels\": " << s.bayerLevels << ",\n";
-    out << "  \"blocklightBrightness\": " << s.blocklightBrightness << ",\n";
-    out << "  \"blocklightR\": " << s.blocklightR << ",\n";
-    out << "  \"blocklightG\": " << s.blocklightG << ",\n";
-    out << "  \"blocklightB\": " << s.blocklightB << ",\n";
-    out << "  \"groupScale0\": " << s.groupScale[0] << ",\n";
-    out << "  \"groupScale1\": " << s.groupScale[1] << ",\n";
-    out << "  \"groupScale2\": " << s.groupScale[2] << ",\n";
-    out << "  \"groupScale3\": " << s.groupScale[3] << ",\n";
-    out << "  \"groupScale4\": " << s.groupScale[4] << ",\n";
-    out << "  \"groupScale5\": " << s.groupScale[5] << ",\n";
-    out << "  \"skySteps\": " << s.skySteps << ",\n";
-    out << "  \"skyDitherSize\": " << s.skyDitherSize << ",\n";
-    out << "  \"sunsetWarmth\": " << s.sunsetWarmth << ",\n";
-    out << "  \"cloudSss\": " << s.cloudSss << ",\n";
-    out << "  \"distanceFog\": " << bStr(s.distanceFog) << ",\n";
-    out << "  \"distFogStart\": " << s.distFogStart << ",\n";
-    out << "  \"distFogDensity\": " << s.distFogDensity << ",\n";
-    out << "  \"groundFog\": " << bStr(s.groundFog) << ",\n";
-    out << "  \"groundFogStart\": " << s.groundFogStart << ",\n";
-    out << "  \"groundFogDensity\": " << s.groundFogDensity << ",\n";
-    out << "  \"waterClarity\": " << s.waterClarity << ",\n";
-    out << "  \"waterReflectivity\": " << s.waterReflectivity << ",\n";
-    out << "  \"glassOpacity\": " << s.glassOpacity << ",\n";
-    out << "  \"enableUnderwaterFx\": " << bStr(s.enableUnderwaterFx) << ",\n";
-    out << "  \"underwaterFogDensity\": " << s.underwaterFogDensity << ",\n";
-    out << "  \"underwaterDistortion\": " << s.underwaterDistortion << ",\n";
-    out << "  \"enablePostDlssSnap\": " << bStr(s.enablePostDlssSnap) << ",\n";
-    out << "  \"enableGeneratedNormals\": " << bStr(s.enableGeneratedNormals) << ",\n";
-    out << "  \"generatedNormalMult\": " << s.generatedNormalMult << ",\n";
-    out << "  \"enableBloom\": " << bStr(s.enableBloom) << ",\n";
-    out << "  \"bloomStrength\": " << s.bloomStrength << ",\n";
-    out << "  \"exposurePct\": " << s.exposurePct << ",\n";
-    out << "  \"saturationPct\": " << s.saturationPct << ",\n";
-    out << "  \"showVersionBadge\": " << bStr(s.showVersionBadge) << ",\n";
-    out << "  \"renderType\": " << s.renderType << ",\n";
-    out << "  \"activeStylePack\": \"" << s.activeStylePack << "\",\n";
-    out << "  \"debugView\": " << s.debugView << ",\n";
-    out << "  \"foliageSssStrength\": " << s.foliageSssStrength << ",\n";
-    out << "  \"emissiveCoreDesat\": " << s.emissiveCoreDesat << ",\n";
-    out << "  \"ambientFloorScale\": " << s.ambientFloorScale << ",\n";
-    out << "  \"volumetricSunStrength\": " << s.volumetricSunStrength << ",\n";
-    out << "  \"volumetricBlockMist\": " << s.volumetricBlockMist << ",\n";
-    out << "  \"starBrightness\": " << s.starBrightness << ",\n";
-    out << "  \"moonGlowScale\": " << s.moonGlowScale << ",\n";
-    out << "  \"sunDiskScale\": " << s.sunDiskScale << ",\n";
-    out << "  \"cloudHorizonFade\": " << s.cloudHorizonFade << ",\n";
-    out << "  \"causticIntensity\": " << s.causticIntensity << ",\n";
-    out << "  \"underwaterCausticGain\": " << s.underwaterCausticGain << ",\n";
-    out << "  \"waveSpeed\": " << s.waveSpeed << ",\n";
-    out << "  \"waveHeight\": " << s.waveHeight << ",\n";
-    out << "  \"snellsWindowStrength\": " << s.snellsWindowStrength << ",\n";
-    out << "  \"waterScatterStrength\": " << s.waterScatterStrength << ",\n";
-    out << "  \"rainWetnessStrength\": " << s.rainWetnessStrength << ",\n";
-    out << "  \"underwaterTintStrength\": " << s.underwaterTintStrength << ",\n";
-    out << "  \"contrastPct\": " << s.contrastPct << ",\n";
-    out << "  \"agxPunch\": " << s.agxPunch << ",\n";
-    out << "  \"bloomThreshold\": " << s.bloomThreshold << ",\n";
-    out << "  \"shadowLift\": " << s.shadowLift << ",\n";
-    out << "  \"highlightRolloff\": " << s.highlightRolloff << ",\n";
-    out << "  \"vignetteStrength\": " << s.vignetteStrength << ",\n";
-    out << "  \"vibrance\": " << s.vibrance << ",\n";
-    out << "  \"lowerCurve\": " << s.lowerCurve << ",\n";
-    out << "  \"upperCurve\": " << s.upperCurve << ",\n";
-    out << "  \"colorTint\": " << s.colorTint << ",\n";
-    out << "  \"colorTemp\": " << s.colorTemp << ",\n";
-    out << "  \"highlightDesat\": " << s.highlightDesat << ",\n";
-    out << "  \"toneMapMode\": " << s.toneMapMode << ",\n";
-    out << "  \"enableEndLightFlash\": " << bStr(s.enableEndLightFlash) << ",\n";
-    out << "  \"cloudShadowStrength\": " << s.cloudShadowStrength << ",\n";
-    out << "  \"mersSssStrength\": " << s.mersSssStrength << ",\n";
-    out << "  \"underwaterShaftStrength\": " << s.underwaterShaftStrength << ",\n";
-    out << "  \"aboveWaterCausticBounce\": " << s.aboveWaterCausticBounce << ",\n";
-    out << "  \"enableTodBiomeKeyframes\": " << bStr(s.enableTodBiomeKeyframes) << ",\n";
-    out << "  \"auroraStrength\": " << s.auroraStrength << ",\n";
-    out << "  \"packPbrBlend\": " << s.packPbrBlend << ",\n";
-    out << "  \"metalReflectivityBoost\": " << s.metalReflectivityBoost << ",\n";
-    out << "  \"dielectricGlossBoost\": " << s.dielectricGlossBoost << ",\n";
-    out << "  \"generatedNormalSharpness\": " << s.generatedNormalSharpness << ",\n";
-    out << "  \"generatedNormalCrevice\": " << s.generatedNormalCrevice << ",\n";
-    out << "  \"rainbowStrength\": " << s.rainbowStrength << ",\n";
-    out << "  \"beltOfVenusStrength\": " << s.beltOfVenusStrength << ",\n";
-    out << "  \"iceHaloStrength\": " << s.iceHaloStrength << ",\n";
-    out << "  \"cloudLightningStrength\": " << s.cloudLightningStrength << ",\n";
-    out << "  \"rainPuddleCoverage\": " << s.rainPuddleCoverage << ",\n";
-    out << "  \"rainRippleStrength\": " << s.rainRippleStrength << ",\n";
-    out << "  \"rainRippleSpeed\": " << s.rainRippleSpeed << ",\n";
-    out << "  \"snowSandSparkleStrength\": " << s.snowSandSparkleStrength << ",\n";
-    out << "  \"sparkleDensity\": " << s.sparkleDensity << ",\n";
-    out << "  \"shorelineFoamStrength\": " << s.shorelineFoamStrength << ",\n";
-    out << "  \"shorelineFoamWidth\": " << s.shorelineFoamWidth << ",\n";
-    out << "  \"waterDispersionStrength\": " << s.waterDispersionStrength << ",\n";
-    out << "  \"iridescenceStrength\": " << s.iridescenceStrength << ",\n";
-    out << "  \"purkinjeStrength\": " << s.purkinjeStrength << ",\n";
-    out << "  \"purkinjeThreshold\": " << s.purkinjeThreshold << ",\n";
-    out << "  \"heatShimmerStrength\": " << s.heatShimmerStrength << ",\n";
-    out << "  \"heatShimmerSpeed\": " << s.heatShimmerSpeed << ",\n";
-    out << "  \"starGlareStrength\": " << s.starGlareStrength << ",\n";
-    out << "  \"starGlareThreshold\": " << s.starGlareThreshold << "\n";
-    out << "}\n";
-    return out.good();
+    return true;
 }
 
 std::string SettingsStore::SettingsPathUtf8() const {
@@ -447,8 +563,8 @@ TelemetrySnapshot SettingsStore::Telemetry() const noexcept {
     return out;
 }
 
-bool SettingsStore::LoadFromJsonFile(const std::filesystem::path& path, VanillaRTSettings& out) const {
-    std::ifstream in(path);
+bool SettingsStore::LoadFromJsonFile(const std::filesystem::path& path, VibrantPtSettings& out) const {
+    std::ifstream in(path, std::ios::in | std::ios::binary);
     if (!in.is_open()) {
         return false;
     }
@@ -464,16 +580,54 @@ bool SettingsStore::LoadFromJsonFile(const std::filesystem::path& path, VanillaR
     };
     auto getInt = [&](const char* k, int& dst) {
         auto it = kv.find(k);
-        if (it != kv.end()) dst = std::atoi(it->second.c_str());
+        if (it != kv.end()) {
+            char* endP = nullptr;
+            const long v = std::strtol(it->second.c_str(), &endP, 10);
+            if (endP != it->second.c_str()) dst = static_cast<int>(v);
+        }
     };
     auto getFloat = [&](const char* k, float& dst) {
         auto it = kv.find(k);
-        if (it != kv.end()) dst = static_cast<float>(std::atof(it->second.c_str()));
+        if (it != kv.end()) {
+            char* endP = nullptr;
+            const float v = std::strtof(it->second.c_str(), &endP);
+            if (endP != it->second.c_str() && std::isfinite(v)) {
+                dst = v;
+            }
+        }
     };
 
     getBool("enableDlssRr", out.enableDlssRr);
+    getInt("lightingPipeline", out.lightingPipeline);
+    getInt("worldTexelRes", out.worldTexelRes);
+    getBool("enableRtDlssSr", out.enableRtDlssSr);
+    getBool("worldTexelSmooth", out.worldTexelSmooth);
     getInt("dlssMode", out.dlssMode);
     getInt("dlssRrPreset", out.dlssRrPreset);
+    getInt("reflexMode", out.reflexMode);
+    getInt("postAaMode", out.postAaMode);
+    getBool("subpixelUnpackJitter", out.subpixelUnpackJitter);
+    getInt("selectionOutlineMode", out.selectionOutlineMode);
+    getInt("skyDitherMode", out.skyDitherMode);
+    getInt("moonPhaseOverride", out.moonPhaseOverride);
+    getInt("auroraMode", out.auroraMode);
+    getBool("enableHueShift", out.enableHueShift);
+    getFloat("hueShiftStrength", out.hueShiftStrength);
+    getBool("enableHyperChromaGi", out.enableHyperChromaGi); getFloat("giBounceChroma", out.giBounceChroma);
+    getBool("enableCompShadowTint", out.enableCompShadowTint); getFloat("compShadowTintStr", out.compShadowTintStr);
+    getBool("enableShadowTerm", out.enableShadowTerm); getFloat("shadowTermChroma", out.shadowTermChroma);
+    getBool("enableDualToneSpec", out.enableDualToneSpec); getFloat("dualToneSpecStr", out.dualToneSpecStr);
+    getBool("enableTodColorScript", out.enableTodColorScript); getFloat("todColorScriptStr", out.todColorScriptStr);
+    getBool("enableBiomeSplitTone", out.enableBiomeSplitTone); getFloat("biomeSplitToneStr", out.biomeSplitToneStr);
+    getBool("enableShadowHueRamp", out.enableShadowHueRamp); getFloat("shadowHueRampStr", out.shadowHueRampStr);
+    getBool("enableAerialPersp", out.enableAerialPersp); getFloat("aerialColorPerspStr", out.aerialColorPerspStr);
+    getBool("enableRainDripSheen", out.enableRainDripSheen); getFloat("rainDripSheenStr", out.rainDripSheenStr);
+    getBool("enableFlipbookRipples", out.enableFlipbookRipples); getFloat("flipbookRippleStr", out.flipbookRippleStr);
+    getBool("enableCausticLattice", out.enableCausticLattice); getFloat("causticLatticeStr", out.causticLatticeStr);
+    getBool("enableCrystalArtStyle", out.enableCrystalArtStyle); getFloat("crystalArtStyleStr", out.crystalArtStyleStr);
+    getBool("enableMatAwareBevels", out.enableMatAwareBevels); getFloat("matAwareBevelStr", out.matAwareBevelStr);
+    getBool("enablePixelHeatShimmer", out.enablePixelHeatShimmer); getFloat("pixelHeatShimmerStr", out.pixelHeatShimmerStr);
+    getBool("enableHybridBloom", out.enableHybridBloom); getFloat("hybridBloomCoreStr", out.hybridBloomCoreStr);
     getBool("halfRateGi", out.halfRateGi);
     getInt("directLightSamples", out.directLightSamples);
     getInt("volumetricQuality", out.volumetricQuality);
@@ -488,6 +642,9 @@ bool SettingsStore::LoadFromJsonFile(const std::filesystem::path& path, VanillaR
     getBool("stripVanillaVertexAO", out.stripVanillaVertexAO);
     getBool("skipNativeShadows", out.skipNativeShadows);
     getBool("unlockVsync", out.unlockVsync);
+    getInt("maxFrameLatency", out.maxFrameLatency); out.maxFrameLatency = std::clamp(out.maxFrameLatency, 1, 3);
+    getInt("rtChunkDistance", out.rtChunkDistance);
+    getBool("simulate4GbVram", out.simulate4GbVram);
     getFloat("sunBrightness", out.sunBrightness);
     getFloat("moonBrightness", out.moonBrightness);
     getFloat("giBounceStrength", out.giBounceStrength);
@@ -598,10 +755,19 @@ bool SettingsStore::LoadFromJsonFile(const std::filesystem::path& path, VanillaR
     getFloat("heatShimmerSpeed", out.heatShimmerSpeed);
     getFloat("starGlareStrength", out.starGlareStrength);
     getFloat("starGlareThreshold", out.starGlareThreshold);
+    getBool("lodEdgeDecontaminate", out.lodEdgeDecontaminate);
+    getBool("enablePhysicalAtmosphere", out.enablePhysicalAtmosphere);
+    getBool("enableValleyMist", out.enableValleyMist);
+    getFloat("valleyMistStrength", out.valleyMistStrength);
+    getBool("enableAlpenglow", out.enableAlpenglow);
+    getBool("enableCloudShadows", out.enableCloudShadows);
+    getBool("enableLodGodrays", out.enableLodGodrays);
+    getBool("enableLodWaterReflections", out.enableLodWaterReflections);
+    getBool("enableDistantTerrainShadowsOnNative", out.enableDistantTerrainShadowsOnNative);
     return true;
 }
 
-bool SettingsStore::ImportLegacyShaderpackTxt(const std::filesystem::path& path, VanillaRTSettings& out) const {
+bool SettingsStore::ImportLegacyShaderpackTxt(const std::filesystem::path& path, VibrantPtSettings& out) const {
     std::ifstream in(path);
     if (!in.is_open()) {
         return false;
@@ -615,6 +781,7 @@ bool SettingsStore::ImportLegacyShaderpackTxt(const std::filesystem::path& path,
         if (k == "DLSS_MODE")                  out.dlssMode = v;
         else if (k == "ENABLE_DLSS_RR")        out.enableDlssRr = (v != 0);
         else if (k == "DLSS_RR_PRESET")        out.dlssRrPreset = v;
+        else if (k == "REFLEX_MODE")           out.reflexMode = v;
         else if (k == "HALF_RATE_GI")          out.halfRateGi = (v != 0);
         else if (k == "UNLOCK_VSYNC")          out.unlockVsync = (v != 0);
         else if (k == "DIRECT_LIGHT_SAMPLES")  out.directLightSamples = v;
@@ -674,7 +841,7 @@ void SettingsStore::ApplyLowVramDefaultsIfFirstRun(uint32_t vramBudgetMb) {
     if (!mFirstRun.load(std::memory_order_acquire) || vramBudgetMb > 5120u) {
         return;
     }
-    VanillaRTSettings next{};
+    VibrantPtSettings next{};
     {
         std::lock_guard<std::mutex> lock(mMutex);
         next = mSettings;
@@ -688,4 +855,4 @@ void SettingsStore::ApplyLowVramDefaultsIfFirstRun(uint32_t vramBudgetMb) {
     Save();
 }
 
-} // namespace vanillart::core
+} // namespace vibrantpt::core

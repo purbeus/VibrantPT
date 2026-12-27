@@ -1,5 +1,6 @@
 #include "hook/D3D12Hook.h"
 #include "hook/RenderDragonSplice.h"
+#include "interop/InteropHost.h"
 #include "dxr/ActorGeometryCapture.h"
 #include "core/AsyncLogger.h"
 #include "core/BiomeAtmosphere.h"
@@ -21,7 +22,7 @@
 #include <fstream>
 #include <wrl/client.h>
 
-namespace vanillart::hook {
+namespace vibrantpt::hook {
 
 namespace {
 
@@ -78,7 +79,7 @@ const char* GetTempCaptureTriggerPath() {
     static std::string sPath = []() {
         char tmp[MAX_PATH]{};
         const DWORD n = core::GetLogDirA(MAX_PATH, tmp);
-        return (n > 0u) ? (std::string(tmp, n) + "vanillart_capture.txt") : std::string("vanillart_capture.txt");
+        return (n > 0u) ? (std::string(tmp, n) + "vibrantpt_capture.txt") : std::string("vibrantpt_capture.txt");
     }();
     return sPath.c_str();
 }
@@ -87,7 +88,7 @@ const char* GetTempBenchTriggerPath() {
     static std::string sPath = []() {
         char tmp[MAX_PATH]{};
         const DWORD n = core::GetLogDirA(MAX_PATH, tmp);
-        return (n > 0u) ? (std::string(tmp, n) + "vanillart_bench.txt") : std::string("vanillart_bench.txt");
+        return (n > 0u) ? (std::string(tmp, n) + "vibrantpt_bench.txt") : std::string("vibrantpt_bench.txt");
     }();
     return sPath.c_str();
 }
@@ -96,7 +97,7 @@ const char* GetTempBenchTriggerPath() {
 
 extern uint64_t g_LastAppliedSettingsRev;
 
-bool D3D12ArkeHook::InstallSingleHook(void* target, void* detour, void** outOriginal) {
+bool D3D12Runtime::InstallSingleHook(void* target, void* detour, void** outOriginal) {
     if (target == nullptr || detour == nullptr || outOriginal == nullptr) {
         return false;
     }
@@ -133,7 +134,7 @@ bool D3D12ArkeHook::InstallSingleHook(void* target, void* detour, void** outOrig
     return true;
 }
 
-bool D3D12ArkeHook::Install(
+bool D3D12Runtime::Install(
     dlss::StreamlineManager* streamline,
     ResourceStateTracker*    stateTracker,
     const PlatformServices&  services,
@@ -152,7 +153,7 @@ bool D3D12ArkeHook::Install(
         wchar_t dllPath[MAX_PATH]{};
         if (GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(&D3D12ArkeHook::Instance),
+                reinterpret_cast<LPCWSTR>(&D3D12Runtime::Instance),
                 &selfMod) &&
             GetModuleFileNameW(selfMod, dllPath, MAX_PATH) > 0u) {
             modDir = std::filesystem::path(dllPath).parent_path();
@@ -174,7 +175,7 @@ bool D3D12ArkeHook::Install(
         return true;
     }
 
-    if (mServices.logInfo) mServices.logInfo("[VanillaRT] D3D12ArkeHook::Install begin");
+    if (mServices.logInfo) mServices.logInfo("[VibrantPT] D3D12Runtime::Install begin");
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
     if (d3d12Mod == nullptr && allowLoadLibrary) {
@@ -191,32 +192,46 @@ bool D3D12ArkeHook::Install(
 
     bool anyHooked = mInstalled;
     if (pD3D12CreateDevice != nullptr && mOrigD3D12CreateDevice == nullptr) {
-        if (mServices.logInfo) mServices.logInfo("[VanillaRT] Hooking D3D12CreateDevice");
+        if (mServices.logInfo) mServices.logInfo("[VibrantPT] Hooking D3D12CreateDevice");
         anyHooked |= InstallSingleHook(pD3D12CreateDevice, reinterpret_cast<void*>(&HookD3D12CreateDevice), reinterpret_cast<void**>(&mOrigD3D12CreateDevice));
     }
     if (pCreateDXGIFactory1 != nullptr && mOrigCreateDXGIFactory1 == nullptr) {
-        if (mServices.logInfo) mServices.logInfo("[VanillaRT] Hooking CreateDXGIFactory1");
+        if (mServices.logInfo) mServices.logInfo("[VibrantPT] Hooking CreateDXGIFactory1");
         anyHooked |= InstallSingleHook(pCreateDXGIFactory1, reinterpret_cast<void*>(&HookCreateDXGIFactory1), reinterpret_cast<void**>(&mOrigCreateDXGIFactory1));
     }
     if (pCreateDXGIFactory2 != nullptr && mOrigCreateDXGIFactory2 == nullptr) {
-        if (mServices.logInfo) mServices.logInfo("[VanillaRT] Hooking CreateDXGIFactory2");
+        if (mServices.logInfo) mServices.logInfo("[VibrantPT] Hooking CreateDXGIFactory2");
         anyHooked |= InstallSingleHook(pCreateDXGIFactory2, reinterpret_cast<void*>(&HookCreateDXGIFactory2), reinterpret_cast<void**>(&mOrigCreateDXGIFactory2));
     }
 
-    if (mServices.logInfo) mServices.logInfo("[VanillaRT] D3D12ArkeHook::Install end");
+    if (mServices.logInfo) mServices.logInfo("[VibrantPT] D3D12Runtime::Install end");
 
     mInstalled = anyHooked;
     return mInstalled;
 }
 
-void D3D12ArkeHook::Uninstall() {
+void D3D12Runtime::Uninstall() {
     if (IsProcessTerminating()) {
         // Alt-F4 / ExitProcess: skip D3D12 COM Release() and MinHook teardown under the Loader Lock.
+        interop::InteropHost::Instance().NotifyShutdown(true);
         overlay::ImGuiOverlay::Instance().Shutdown(true);
         mInstalled = false;
         return;
     }
 
+    // G-02: Drain all in-flight GPU work before tearing down interop, overlay, and passes.
+    {
+        ID3D12Device*       flushDev = nullptr;
+        ID3D12CommandQueue* flushQ   = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            flushDev = mDevice;
+            flushQ   = mCommandQueue;
+        }
+        FlushCommandQueueIdle(flushDev, flushQ);
+    }
+
+    interop::InteropHost::Instance().NotifyShutdown(false);
     overlay::ImGuiOverlay::Instance().Shutdown(false);
     g_FinalPostPass.Shutdown();
     ReleaseCachedVramAdapter();
@@ -238,11 +253,11 @@ void D3D12ArkeHook::Uninstall() {
         core::FrameTelemetry::Instance().ReleaseResources();
         core::AsyncLogger::Instance().Shutdown(IsProcessTerminating());
         mSwapchainBackbuffers.clear();
-        mArkeRgba16fTargets.clear();
+        mHdrRgba16fTargets.clear();
         mFrameRes               = {};
         mDevice                 = nullptr;
         mCommandQueue           = nullptr;
-        mSwapChain              = nullptr;
+        mSwapChain.Reset();
         mTlasResource           = nullptr;
         mLastRgba16fToSrv       = nullptr;
         mGbufferSeenThisFrame     = false;
@@ -250,13 +265,15 @@ void D3D12ArkeHook::Uninstall() {
         g_HasLatchedGbufferCamera = false;
         g_PendingCamQueue.clear();
         g_DeferredOpaqueDepths.clear();
-        g_HasArkeRgba16fBurst       = false;
-        g_LastArkeRgba16fBurstFrame = 0ull;
+        g_HasHdrRgba16fBurst       = false;
+        g_LastHdrRgba16fBurstFrame = 0ull;
         g_DownsamplePass.Shutdown();
         g_RdUnpackPass.Shutdown();
         g_LastAppliedSettingsRev = 0ull;
         g_LoggedDlssMode  = sl::DLSSMode::eCount;
         mRtvDescriptorSize      = 0u;
+        mLastSwapW              = 0u;
+        mLastSwapH              = 0u;
         mFramesSinceCamera      = 0u;
         mFramesSinceCamPush     = 0u;
         mCalibTextureCount      = 0u;
@@ -290,7 +307,7 @@ void D3D12ArkeHook::Uninstall() {
     RenderDragonFrontend::Instance().OnBeforeResize();
 }
 
-void D3D12ArkeHook::LazyHookFactory(IUnknown* factoryUnknown) {
+void D3D12Runtime::LazyHookFactory(IUnknown* factoryUnknown) {
     if (factoryUnknown == nullptr || mFactoryHooksAttempted.exchange(true)) {
         return;
     }
@@ -302,14 +319,14 @@ void D3D12ArkeHook::LazyHookFactory(IUnknown* factoryUnknown) {
         InstallSingleHook(vtbl[kIdxFactoryCreateSwapChainForHwnd], reinterpret_cast<void*>(&HookCreateSwapChainForHwnd), reinterpret_cast<void**>(&mOrigCreateSwapChainForHwnd));
         InstallSingleHook(vtbl[kIdxFactoryCreateSwapChainForCoreWnd], reinterpret_cast<void*>(&HookCreateSwapChainForCoreWindow), reinterpret_cast<void**>(&mOrigCreateSwapChainForCoreWnd));
         if (mServices.logInfo != nullptr) {
-            mServices.logInfo("VanillaRT: DXGI factory swapchain hooks installed");
+            mServices.logInfo("VibrantPT: DXGI factory swapchain hooks installed");
         }
     } else {
         mFactoryHooksAttempted.store(false);
     }
 }
 
-void D3D12ArkeHook::LazyHookDevice(ID3D12Device* device) {
+void D3D12Runtime::LazyHookDevice(ID3D12Device* device) {
     if (device == nullptr || mDeviceHooksAttempted.exchange(true)) {
         return;
     }
@@ -335,11 +352,11 @@ void D3D12ArkeHook::LazyHookDevice(ID3D12Device* device) {
     }
 
     if (mServices.logInfo != nullptr) {
-        mServices.logInfo("VanillaRT: ID3D12Device hooks installed");
+        mServices.logInfo("VibrantPT: ID3D12Device hooks installed");
     }
 }
 
-void D3D12ArkeHook::LazyHookCommandQueue(ID3D12CommandQueue* queue) {
+void D3D12Runtime::LazyHookCommandQueue(ID3D12CommandQueue* queue) {
     if (queue == nullptr || mCmdQueueHooksAttempted.exchange(true)) {
         return;
     }
@@ -350,11 +367,11 @@ void D3D12ArkeHook::LazyHookCommandQueue(ID3D12CommandQueue* queue) {
         reinterpret_cast<void**>(&mOrigExecuteCommandLists)
     );
     if (mServices.logInfo != nullptr) {
-        mServices.logInfo("VanillaRT: ID3D12CommandQueue ExecuteCommandLists hook installed");
+        mServices.logInfo("VibrantPT: ID3D12CommandQueue ExecuteCommandLists hook installed");
     }
 }
 
-void D3D12ArkeHook::LazyHookCommandList(ID3D12GraphicsCommandList* cmdList) {
+void D3D12Runtime::LazyHookCommandList(ID3D12GraphicsCommandList* cmdList) {
     if (cmdList == nullptr || mCmdListHooksAttempted.exchange(true)) {
         return;
     }
@@ -375,11 +392,11 @@ void D3D12ArkeHook::LazyHookCommandList(ID3D12GraphicsCommandList* cmdList) {
     InstallSingleHook(vtbl[kIdxCmdListOMSetRenderTargets], reinterpret_cast<void*>(&HookOMSetRenderTargets), reinterpret_cast<void**>(&mOrigOMSetRenderTargets));
 
     if (mServices.logInfo != nullptr) {
-        mServices.logInfo("VanillaRT: ID3D12GraphicsCommandList hooks installed");
+        mServices.logInfo("VibrantPT: ID3D12GraphicsCommandList hooks installed");
     }
 }
 
-void D3D12ArkeHook::LazyHookSwapChain(IDXGISwapChain* swapChain) {
+void D3D12Runtime::LazyHookSwapChain(IDXGISwapChain* swapChain) {
     if (swapChain == nullptr || mSwapChainHooksAttempted.exchange(true)) {
         return;
     }
@@ -387,19 +404,22 @@ void D3D12ArkeHook::LazyHookSwapChain(IDXGISwapChain* swapChain) {
     void** vtbl = *reinterpret_cast<void***>(swapChain);
     InstallSingleHook(vtbl[kIdxSwapChainPresent], reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&mOrigPresent));
     InstallSingleHook(vtbl[kIdxSwapChainResizeBuffers], reinterpret_cast<void*>(&HookResizeBuffers), reinterpret_cast<void**>(&mOrigResizeBuffers));
+    Microsoft::WRL::ComPtr<IDXGISwapChain2> sc2;
+    if (SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&sc2))) && sc2) { void** vt2 = *reinterpret_cast<void***>(sc2.Get()); InstallSingleHook(vt2[31], reinterpret_cast<void*>(&HookSetMaximumFrameLatency), reinterpret_cast<void**>(&mOrigSetMaxFrameLatency)); }
     Microsoft::WRL::ComPtr<IDXGISwapChain3> sc3;
     if (SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
         void** vtbl3 = *reinterpret_cast<void***>(sc3.Get());
         InstallSingleHook(vtbl3[kIdxSwapChainResizeBuffers1], reinterpret_cast<void*>(&HookResizeBuffers1), reinterpret_cast<void**>(&mOrigResizeBuffers1));
     }
+    ApplySwapChainMaxFrameLatency(swapChain, static_cast<uint32_t>(std::clamp(core::SettingsStore::Instance().Snapshot().maxFrameLatency, 1, 3)));
 
     if (mServices.logInfo != nullptr) {
-        mServices.logInfo("VanillaRT: IDXGISwapChain Present/ResizeBuffers hooks installed");
+        mServices.logInfo("VibrantPT: IDXGISwapChain Present/ResizeBuffers hooks installed");
     }
 }
 
 
-D3D12_CPU_DESCRIPTOR_HANDLE D3D12ArkeHook::ResolveRtvHandle(
+D3D12_CPU_DESCRIPTOR_HANDLE D3D12Runtime::ResolveRtvHandle(
     const D3D12_CPU_DESCRIPTOR_HANDLE* handles,
     UINT                               index,
     BOOL                               isSingleRange
@@ -415,7 +435,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12ArkeHook::ResolveRtvHandle(
     return h;
 }
 
-void D3D12ArkeHook::ClassifyAndTrackResource(
+void D3D12Runtime::ClassifyAndTrackResource(
     ID3D12Resource*            res,
     const D3D12_RESOURCE_DESC& desc,
     D3D12_RESOURCE_STATES      initialState
@@ -441,7 +461,7 @@ void D3D12ArkeHook::ClassifyAndTrackResource(
          desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
          desc.Format == DXGI_FORMAT_R16G16_FLOAT);
 
-    // Replace any pre-world QueryOptimalSettings guess once Arke's actual in-world RTs appear
+    // Replace any pre-world QueryOptimalSettings guess once RenderDragon's actual in-world RTs appear
     if (isRT && isMainColorFmt && initialState == D3D12_RESOURCE_STATE_RENDER_TARGET &&
         (mFrameRes.outputWidth == 0u || w <= mFrameRes.outputWidth) &&
         ((mFrameRes.colortex1 == nullptr && mFrameRes.colortex4 == nullptr) ||
@@ -477,11 +497,11 @@ void D3D12ArkeHook::ClassifyAndTrackResource(
     } else if (isRT && desc.Format == DXGI_FORMAT_R16G16_FLOAT) {
         mFrameRes.colortex4 = res;
     }
-    // Note: colortex0/1/2/3/5 are bound authoritatively in HookOMSetRenderTargets once Arke's
+    // Note: colortex0/1/2/3/5 are bound authoritatively in HookOMSetRenderTargets once RenderDragon's
     // exact (RGBA8, RGBA8, RGBA16F, RG16F) G-buffer pass executes; avoid guessing ping-pong pairs here.
 }
 
-void D3D12ArkeHook::RegisterRTV(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource* res) {
+void D3D12Runtime::RegisterRTV(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource* res) {
     if (res == nullptr) {
         return;
     }
@@ -492,7 +512,7 @@ void D3D12ArkeHook::RegisterRTV(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resour
     ClassifyAndTrackResource(res, res->GetDesc(), st);
 }
 
-void D3D12ArkeHook::RegisterDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource* res) {
+void D3D12Runtime::RegisterDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource* res) {
     if (res == nullptr) {
         return;
     }
@@ -503,17 +523,13 @@ void D3D12ArkeHook::RegisterDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resour
     ClassifyAndTrackResource(res, res->GetDesc(), st);
 }
 
-void D3D12ArkeHook::RestoreCommandListState(ID3D12GraphicsCommandList* cmdList, const CommandListState& state) {
+void D3D12Runtime::RestoreCommandListState(ID3D12GraphicsCommandList* cmdList, const CommandListState& state) {
     if (cmdList == nullptr) {
         return;
     }
     ScopedInternalGuard guard;
-    if (!state.descriptorHeaps.empty() && mOrigSetDescriptorHeaps != nullptr) {
-        mOrigSetDescriptorHeaps(
-            cmdList,
-            static_cast<UINT>(state.descriptorHeaps.size()),
-            state.descriptorHeaps.data()
-        );
+    if (state.descriptorHeapCount > 0u && mOrigSetDescriptorHeaps != nullptr) {
+        mOrigSetDescriptorHeaps(cmdList, state.descriptorHeapCount, state.descriptorHeaps);
     }
     if (state.pipelineState != nullptr && mOrigSetPipelineState != nullptr) {
         mOrigSetPipelineState(cmdList, state.pipelineState);
@@ -534,7 +550,7 @@ void D3D12ArkeHook::RestoreCommandListState(ID3D12GraphicsCommandList* cmdList, 
 }
 
 
-void D3D12ArkeHook::ReleaseProfilerAndCaptureResources() noexcept {
+void D3D12Runtime::ReleaseProfilerAndCaptureResources() noexcept {
     std::lock_guard<std::mutex> lock(mMutex);
     mCaptureActive        = false;
     mCaptureDumpHdr       = false;
@@ -566,7 +582,7 @@ void D3D12ArkeHook::ReleaseProfilerAndCaptureResources() noexcept {
     mHdrBytesC5 = 0ull;
 }
 
-bool D3D12ArkeHook::EnsureTimestampResources() noexcept {
+bool D3D12Runtime::EnsureTimestampResources() noexcept {
     if (mTimestampHeap && mTimestampReadback && mGpuTimestampFreq > 0ull) {
         return true;
     }
@@ -613,7 +629,7 @@ bool D3D12ArkeHook::EnsureTimestampResources() noexcept {
     return true;
 }
 
-bool D3D12ArkeHook::EnsureCaptureResources(
+bool D3D12Runtime::EnsureCaptureResources(
     const D3D12_RESOURCE_DESC& bbDesc,
     ID3D12Resource*            c0Res,
     ID3D12Resource*            c5Res,
@@ -701,7 +717,7 @@ bool D3D12ArkeHook::EnsureCaptureResources(
     return ok;
 }
 
-void D3D12ArkeHook::RecordHdrTapCopy(
+void D3D12Runtime::RecordHdrTapCopy(
     ID3D12GraphicsCommandList*                cmdList,
     ID3D12Resource*                           srcRes,
     D3D12_RESOURCE_STATES                     currentState,
@@ -739,7 +755,7 @@ void D3D12ArkeHook::RecordHdrTapCopy(
     }
 }
 
-void D3D12ArkeHook::PollControlFiles() noexcept {
+void D3D12Runtime::PollControlFiles() noexcept {
     static const char* kCaptureTrigger =
         GetTempCaptureTriggerPath();
     static const char* kBenchTrigger =
@@ -807,7 +823,7 @@ void D3D12ArkeHook::PollControlFiles() noexcept {
     }
 }
 
-void D3D12ArkeHook::CaptureFrameBeforePresent() noexcept {
+void D3D12Runtime::CaptureFrameBeforePresent() noexcept {
     if (mDevice == nullptr || mCommandQueue == nullptr || mSwapChain == nullptr || mSwapchainBackbuffers.empty()) {
         return;
     }
@@ -983,14 +999,14 @@ void D3D12ArkeHook::CaptureFrameBeforePresent() noexcept {
     }
 }
 
-HRESULT WINAPI D3D12ArkeHook::HookD3D12CreateDevice(
+HRESULT WINAPI D3D12Runtime::HookD3D12CreateDevice(
     IUnknown*         pAdapter,
     D3D_FEATURE_LEVEL MinimumFeatureLevel,
     REFIID            riid,
     void**            ppDevice
 ) {
     auto& hook = Instance();
-#if defined(VANILLART_STANDALONE) || defined(VANILLART_DRED)
+#if defined(VIBRANTPT_STANDALONE) || defined(VIBRANTPT_DRED)
     {
         static bool sDredArmed = false;
         if (!sDredArmed) {
@@ -1026,7 +1042,7 @@ HRESULT WINAPI D3D12ArkeHook::HookD3D12CreateDevice(
     return hr;
 }
 
-HRESULT WINAPI D3D12ArkeHook::HookCreateDXGIFactory1(REFIID riid, void** ppFactory) {
+HRESULT WINAPI D3D12Runtime::HookCreateDXGIFactory1(REFIID riid, void** ppFactory) {
     auto& hook = Instance();
     const HRESULT hr = hook.mOrigCreateDXGIFactory1(riid, ppFactory);
     if (SUCCEEDED(hr) && ppFactory != nullptr && *ppFactory != nullptr && g_InternalCallDepth == 0) {
@@ -1035,7 +1051,7 @@ HRESULT WINAPI D3D12ArkeHook::HookCreateDXGIFactory1(REFIID riid, void** ppFacto
     return hr;
 }
 
-HRESULT WINAPI D3D12ArkeHook::HookCreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
+HRESULT WINAPI D3D12Runtime::HookCreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
     auto& hook = Instance();
     const HRESULT hr = hook.mOrigCreateDXGIFactory2(Flags, riid, ppFactory);
     if (SUCCEEDED(hr) && ppFactory != nullptr && *ppFactory != nullptr && g_InternalCallDepth == 0) {
@@ -1044,7 +1060,7 @@ HRESULT WINAPI D3D12ArkeHook::HookCreateDXGIFactory2(UINT Flags, REFIID riid, vo
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateSwapChain(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateSwapChain(
     IDXGIFactory*         self,
     IUnknown*             pDevice,
     DXGI_SWAP_CHAIN_DESC* pDesc,
@@ -1069,7 +1085,23 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateSwapChain(
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateSwapChainForHwnd(
+namespace {
+std::atomic<bool> g_SwapChainAllowTearingApplied{ false };
+std::atomic<uint32_t> g_AppliedMaxFrameLatency{ 0u };
+bool QueryFactoryAllowTearing(IDXGIFactory2* fac2) noexcept {
+    if (fac2 == nullptr) return false;
+    Microsoft::WRL::ComPtr<IDXGIFactory5> fac5;
+    BOOL sup = FALSE;
+    if (SUCCEEDED(fac2->QueryInterface(IID_PPV_ARGS(&fac5))) && fac5) {
+        if (SUCCEEDED(fac5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &sup, sizeof(sup)))) {
+            return sup != FALSE;
+        }
+    }
+    return false;
+}
+} // namespace
+
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateSwapChainForHwnd(
     IDXGIFactory2*                         self,
     IUnknown*                              pDevice,
     HWND                                   hWnd,
@@ -1090,16 +1122,35 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateSwapChainForHwnd(
             hook.LazyHookCommandQueue(cq.Get());
         }
     }
-    const HRESULT hr = hook.mOrigCreateSwapChainForHwnd(
-        self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain
-    );
+    const bool tearSup = (g_InternalCallDepth == 0) ? QueryFactoryAllowTearing(self) : false;
+    const bool isFlip  = (pDesc != nullptr) && (pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD || pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+    const bool wantTear = tearSup && isFlip && (pFullscreenDesc == nullptr || pFullscreenDesc->Windowed != FALSE);
+    DXGI_SWAP_CHAIN_DESC1 modDesc{};
+    HRESULT hr = E_FAIL;
+    bool appliedTear = false;
+    if (wantTear) {
+        modDesc = *pDesc;
+        modDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        hr = hook.mOrigCreateSwapChainForHwnd(self, pDevice, hWnd, &modDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+        appliedTear = SUCCEEDED(hr);
+    }
+    if (!appliedTear) {
+        hr = hook.mOrigCreateSwapChainForHwnd(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+    }
+    if (SUCCEEDED(hr) && g_InternalCallDepth == 0 && pDesc != nullptr) {
+        g_SwapChainAllowTearingApplied.store(appliedTear || ((pDesc->Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u), std::memory_order_release);
+        char sbuf[192]{};
+        std::snprintf(sbuf, sizeof(sbuf), "[SWAPCHAIN_DESC] kind=Hwnd buf=%u fmt=%u effect=%u origFlags=0x%X tearingSup=%d tearingApplied=%d",
+            pDesc->BufferCount, static_cast<unsigned>(pDesc->Format), static_cast<unsigned>(pDesc->SwapEffect), pDesc->Flags, tearSup ? 1 : 0, appliedTear ? 1 : 0);
+        D3D12Runtime::LogInfoLine(sbuf);
+    }
     if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr && g_InternalCallDepth == 0) {
         hook.LazyHookSwapChain(*ppSwapChain);
     }
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateSwapChainForCoreWindow(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateSwapChainForCoreWindow(
     IDXGIFactory2*               self,
     IUnknown*                    pDevice,
     IUnknown*                    pWindow,
@@ -1119,16 +1170,35 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateSwapChainForCoreWindow(
             hook.LazyHookCommandQueue(cq.Get());
         }
     }
-    const HRESULT hr = hook.mOrigCreateSwapChainForCoreWnd(
-        self, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain
-    );
+    const bool tearSup = (g_InternalCallDepth == 0) ? QueryFactoryAllowTearing(self) : false;
+    const bool isFlip  = (pDesc != nullptr) && (pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD || pDesc->SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+    const bool wantTear = tearSup && isFlip;
+    DXGI_SWAP_CHAIN_DESC1 modDesc{};
+    HRESULT hr = E_FAIL;
+    bool appliedTear = false;
+    if (wantTear) {
+        modDesc = *pDesc;
+        modDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        hr = hook.mOrigCreateSwapChainForCoreWnd(self, pDevice, pWindow, &modDesc, pRestrictToOutput, ppSwapChain);
+        appliedTear = SUCCEEDED(hr);
+    }
+    if (!appliedTear) {
+        hr = hook.mOrigCreateSwapChainForCoreWnd(self, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
+    }
+    if (SUCCEEDED(hr) && g_InternalCallDepth == 0 && pDesc != nullptr) {
+        g_SwapChainAllowTearingApplied.store(appliedTear || ((pDesc->Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u), std::memory_order_release);
+        char sbuf[192]{};
+        std::snprintf(sbuf, sizeof(sbuf), "[SWAPCHAIN_DESC] kind=CoreWnd buf=%u fmt=%u effect=%u origFlags=0x%X tearingSup=%d tearingApplied=%d",
+            pDesc->BufferCount, static_cast<unsigned>(pDesc->Format), static_cast<unsigned>(pDesc->SwapEffect), pDesc->Flags, tearSup ? 1 : 0, appliedTear ? 1 : 0);
+        D3D12Runtime::LogInfoLine(sbuf);
+    }
     if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr && g_InternalCallDepth == 0) {
         hook.LazyHookSwapChain(*ppSwapChain);
     }
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommandList(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateCommandList(
     ID3D12Device*           self,
     UINT                    nodeMask,
     D3D12_COMMAND_LIST_TYPE type,
@@ -1155,7 +1225,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommandList(
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommittedResource(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateCommittedResource(
     ID3D12Device*                self,
     const D3D12_HEAP_PROPERTIES* pHeapProperties,
     D3D12_HEAP_FLAGS             HeapFlags,
@@ -1179,7 +1249,8 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommittedResource(
 
     RenderDragonDumper::Instance().InitializeOnce();
     RenderDragonFrontend::Instance().InitializeOnce();
-    if (!RenderDragonDumper::Instance().IsArkeBypassed() &&
+    const bool isRdPrimary = RenderDragonFrontend::Instance().IsRenderDragonPrimary();
+    if (!isRdPrimary && !RenderDragonDumper::Instance().IsLegacyHookBypassed() &&
         pHeapProperties != nullptr && pHeapProperties->Type == D3D12_HEAP_TYPE_DEFAULT &&
         pDesc != nullptr &&
         pDesc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
@@ -1188,33 +1259,29 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommittedResource(
         (pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
         (pDesc->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 &&
         (pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
-        // Ensure colortex0 and colortex5 allow UAV access for RayQuery & DLSS-RR.
+        // Ensure colortex0 and colortex5 allow UAV access for RayQuery & DLSS-RR (legacy path only).
         modifiedDesc = *pDesc;
         modifiedDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         effectiveDesc = &modifiedDesc;
         triedAddUav   = true;
     }
 
-    // Detect Arke shaderpack reload / switch / Apply: trigger ONCE at the START of a new
-    // screen-sized RGBA16F creation burst (never mid-burst after colortex0/3 were already created).
-    const bool isArkeRgba16fCreate =
+    // Detect legacy shaderpack reload burst without mutating mStateTracker/mStreamline off the render thread.
+    const bool isHdrRgba16fCreate =
         triedAddUav &&
+        !isRdPrimary &&
         g_InternalCallDepth == 0 &&
         InitialResourceState == D3D12_RESOURCE_STATE_RENDER_TARGET &&
         effectiveDesc->Width >= 640ull &&
         effectiveDesc->Height >= 360u &&
         effectiveDesc->Width != effectiveDesc->Height;
 
-    if (isArkeRgba16fCreate) {
-        ID3D12Device*       dev        = nullptr;
-        ID3D12CommandQueue* q          = nullptr;
-        bool                needReload = false;
+    if (isHdrRgba16fCreate) {
+        bool needReload = false;
         {
             std::lock_guard<std::mutex> lock(hook.mMutex);
             const uint64_t curFrame = hook.mFrameIndex;
-            if (g_HasArkeRgba16fBurst && curFrame > g_LastArkeRgba16fBurstFrame + 2ull) {
-                dev                              = hook.mDevice;
-                q                                = hook.mCommandQueue;
+            if (g_HasHdrRgba16fBurst && curFrame > g_LastHdrRgba16fBurstFrame + 2ull) {
                 hook.mFrameRes.colortex0         = nullptr;
                 hook.mFrameRes.colortex1         = nullptr;
                 hook.mFrameRes.colortex2         = nullptr;
@@ -1227,7 +1294,9 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommittedResource(
                 hook.mOpaqueDepthCopiedThisFrame = false;
                 hook.mFrameRes.renderWidth       = 0u;
                 hook.mFrameRes.renderHeight      = 0u;
-                hook.mArkeRgba16fTargets.clear();
+                hook.mHdrRgba16fTargets.clear();
+                hook.mHdrRgba16fWidth            = 0ull;
+                hook.mHdrRgba16fHeight           = 0u;
                 hook.ClearAllCmdListShards();
                 hook.mLastRgba16fToSrv           = nullptr;
                 hook.mGbufferSeenThisFrame       = false;
@@ -1236,34 +1305,13 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommittedResource(
                 g_ReloadCooldownFrames           = 12u;
                 needReload                       = true;
             }
-            g_HasArkeRgba16fBurst       = true;
-            g_LastArkeRgba16fBurstFrame = curFrame;
+            g_HasHdrRgba16fBurst       = true;
+            g_LastHdrRgba16fBurstFrame = curFrame;
         }
         if (needReload) {
-            FlushCommandQueueIdle(dev, q);
-            if (hook.mStreamline != nullptr) {
-                hook.mStreamline->FreeViewportResources();
-            }
-            if (hook.mStateTracker != nullptr) {
-                hook.mStateTracker->DeferReleaseScaledResources();
-                hook.mStateTracker->DeferReleaseResources();
-            }
-            {
-                std::lock_guard<std::mutex> lock(hook.mMutex);
-                hook.mOpaqueDepthTex.Reset();
-                hook.mOpaqueDepthW = 0u;
-                hook.mOpaqueDepthH = 0u;
-                g_DeferredOpaqueDepths.clear();
-            }
-            uint32_t vramUsedMb = 0u, vramBudgetMb = 0u;
-            QueryLocalVramMb(dev, vramUsedMb, vramBudgetMb);
-            char rBuf[224]{};
-            std::snprintf(
-                rBuf, sizeof(rBuf),
-                "[RELOAD_RESET] new Arke RGBA16F burst; flushed GPU, freed DLSS viewport & reset mFrameRes vram=%uMB/%uMB",
-                vramUsedMb, vramBudgetMb
-            );
-            D3D12ArkeHook::LogCalibrationLine(rBuf);
+            // Defer mStateTracker/mStreamline resource teardown to the render thread (never race off-thread!).
+            hook.mPendingLegacyReload.store(true, std::memory_order_release);
+            D3D12Runtime::LogCalibrationLine("[RELOAD_RESET] legacy RGBA16F burst detected; deferred render-thread resource reset");
         }
     }
 
@@ -1293,23 +1341,23 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommittedResource(
             bool shouldLogTex = false;
             {
                 std::lock_guard<std::mutex> lock(hook.mMutex);
-                if (isTex2D && effectiveDesc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                if (!isRdPrimary && isTex2D && effectiveDesc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                     (effectiveDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
                     InitialResourceState == D3D12_RESOURCE_STATE_RENDER_TARGET &&
                     effectiveDesc->Width >= 640ull && effectiveDesc->Height >= 360u &&
                     effectiveDesc->Width != effectiveDesc->Height) {
-                    if (!hook.mArkeRgba16fTargets.empty()) {
-                        const D3D12_RESOURCE_DESC frontDesc = hook.mArkeRgba16fTargets.front()->GetDesc();
-                        if (frontDesc.Width != effectiveDesc->Width || frontDesc.Height != effectiveDesc->Height) {
-                            hook.mArkeRgba16fTargets.clear();
-                        }
+                    if (!hook.mHdrRgba16fTargets.empty() &&
+                        (hook.mHdrRgba16fWidth != effectiveDesc->Width || hook.mHdrRgba16fHeight != effectiveDesc->Height)) {
+                        hook.mHdrRgba16fTargets.clear();
                     }
-                    if (std::find(hook.mArkeRgba16fTargets.begin(), hook.mArkeRgba16fTargets.end(), createdRes) ==
-                        hook.mArkeRgba16fTargets.end()) {
-                        if (hook.mArkeRgba16fTargets.size() >= 16u) {
-                            hook.mArkeRgba16fTargets.erase(hook.mArkeRgba16fTargets.begin());
+                    if (std::find(hook.mHdrRgba16fTargets.begin(), hook.mHdrRgba16fTargets.end(), createdRes) ==
+                        hook.mHdrRgba16fTargets.end()) {
+                        if (hook.mHdrRgba16fTargets.size() >= 16u) {
+                            hook.mHdrRgba16fTargets.erase(hook.mHdrRgba16fTargets.begin());
                         }
-                        hook.mArkeRgba16fTargets.push_back(createdRes);
+                        hook.mHdrRgba16fTargets.push_back(createdRes);
+                        hook.mHdrRgba16fWidth  = effectiveDesc->Width;
+                        hook.mHdrRgba16fHeight = effectiveDesc->Height;
                     }
                 }
                 hook.ClassifyAndTrackResource(createdRes, *effectiveDesc, InitialResourceState);
@@ -1345,7 +1393,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateCommittedResource(
     return hr;
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookCreateRenderTargetView(
+void STDMETHODCALLTYPE D3D12Runtime::HookCreateRenderTargetView(
     ID3D12Device*                        self,
     ID3D12Resource*                      pResource,
     const D3D12_RENDER_TARGET_VIEW_DESC* pDesc,
@@ -1361,7 +1409,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookCreateRenderTargetView(
     }
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookCreateDepthStencilView(
+void STDMETHODCALLTYPE D3D12Runtime::HookCreateDepthStencilView(
     ID3D12Device*                         self,
     ID3D12Resource*                       pResource,
     const D3D12_DEPTH_STENCIL_VIEW_DESC*  pDesc,
@@ -1377,7 +1425,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookCreateDepthStencilView(
     }
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookResourceBarrier(
+void STDMETHODCALLTYPE D3D12Runtime::HookResourceBarrier(
     ID3D12GraphicsCommandList*    self,
     UINT                          NumBarriers,
     const D3D12_RESOURCE_BARRIER* pBarriers
@@ -1401,6 +1449,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookResourceBarrier(
                 }
             }
         }
+        if (!RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
         std::lock_guard<std::mutex> lock(hook.mMutex);
         for (UINT i = 0; i < NumBarriers; ++i) {
             if (pBarriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
@@ -1420,8 +1469,8 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookResourceBarrier(
                 if (tr.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
                     (tr.StateAfter & srvMask) != 0 &&
                     tr.pResource != hook.mFrameRes.colortex3 &&
-                    std::find(hook.mArkeRgba16fTargets.begin(), hook.mArkeRgba16fTargets.end(), tr.pResource) !=
-                        hook.mArkeRgba16fTargets.end()) {
+                    std::find(hook.mHdrRgba16fTargets.begin(), hook.mHdrRgba16fTargets.end(), tr.pResource) !=
+                        hook.mHdrRgba16fTargets.end()) {
                     hook.mLastRgba16fToSrv = tr.pResource;
                 }
                 if (hook.mCalibCapturing && hook.mCalibLinesInFrame < 600u) {
@@ -1440,6 +1489,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookResourceBarrier(
                 }
             }
         }
+        }
     }
     if (hook.mOrigResourceBarrier != nullptr) {
         hook.mOrigResourceBarrier(self, NumBarriers, pBarriers);
@@ -1450,24 +1500,39 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookResourceBarrier(
     }
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookSetPipelineState(
+void STDMETHODCALLTYPE D3D12Runtime::HookSetPipelineState(
     ID3D12GraphicsCommandList* self,
     ID3D12PipelineState*       pPipelineState
 ) {
+    const bool profHook = (g_InternalCallDepth == 0) && (core::FrameTelemetry::Instance().IsBenchCapturing() || overlay::ImGuiOverlay::Instance().IsVisible());
+    LARGE_INTEGER hp0{}, hp1{};
+    if (profHook) QueryPerformanceCounter(&hp0);
     if (g_InternalCallDepth == 0) { RenderDragonFrontend::Instance().OnSetPipelineState(self, pPipelineState); }
     auto& hook = Instance();
     if (g_InternalCallDepth == 0) {
         if (RenderDragonDumper::Instance().IsRecording()) {
             RenderDragonDumper::Instance().RecordSetPipelineState(self, pPipelineState);
         }
-        auto& shard = hook.GetCmdListShard(self);
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        shard.map[self].pipelineState = pPipelineState;
+        if (!RenderDragonFrontend::Instance().IsRenderDragonPrimary() || RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self)) {
+            auto& shard = hook.GetCmdListShard(self);
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.map[self].pipelineState = pPipelineState;
+        }
     }
-    hook.mOrigSetPipelineState(self, pPipelineState);
+    ID3D12PipelineState* effectivePso = pPipelineState;
+    if (g_InternalCallDepth == 0 && pPipelineState != nullptr) {
+        if (ID3D12PipelineState* compPso = RenderDragonFrontend::Instance().ResolveSelectionOutlinePso(pPipelineState)) {
+            effectivePso = compPso;
+        }
+    }
+    if (profHook) {
+        QueryPerformanceCounter(&hp1);
+        core::FrameTelemetry::Instance().AddCpuHookQpcTicks(hp1.QuadPart - hp0.QuadPart);
+    }
+    hook.mOrigSetPipelineState(self, effectivePso);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
+void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
     ID3D12CommandQueue*       self,
     UINT                      NumCommandLists,
     ID3D12CommandList* const* ppCommandLists
@@ -1483,18 +1548,29 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
         RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
         static const bool sRdSpliceDisabled = []() noexcept {
             char buf[16]{};
-            const DWORD n = GetEnvironmentVariableA("VANILLART_RD_SPLICE", buf, sizeof(buf));
+            const DWORD n = GetEnvironmentVariableA("VIBRANTPT_RD_SPLICE", buf, sizeof(buf));
             return (n > 0u && buf[0] == '0');
         }();
+        const bool bypassVv = core::SettingsStore::Instance().Snapshot().bypassToVibrantVisuals;
+        core::g_BypassToVibrantVisuals.store(bypassVv, std::memory_order_relaxed);
+        static bool sWasBypassed = false;
+        if (sWasBypassed && !bypassVv) {
+            std::lock_guard<std::mutex> lock(hook.mMutex);
+            hook.mResetDlssHistory = true; hook.mPendingResizeResetFrames = 4u; SetResizeResetFramesRemaining(4u);
+            g_RdNeedsCamDrain.store(true, std::memory_order_release);
+            if (hook.mStateTracker != nullptr) hook.mStateTracker->RequestVolumetricReset();
+        }
+        sWasBypassed = bypassVv;
+        if (bypassVv && NumCommandLists >= 16u) RenderDragonFrontend::Instance().SetLastFrameSpliced(false, false, false, false);
         bool camReady = false;
         {
             std::lock_guard<std::mutex> lock(hook.mMutex);
             camReady = hook.mCameraUpdated;
         }
-        if (!sRdSpliceDisabled) {
+        if (!sRdSpliceDisabled && !bypassVv) {
             RenderDragonFrameTargets targets = RenderDragonFrontend::Instance().Targets();
             const bool hasGbuf   = targets.HasOpaqueGBuffer();
-            const bool hasPreHud = (targets.preHudLdr != nullptr);
+            const bool hasPreHud = (targets.preHudLdr != nullptr) && targets.preHudSeenThisFrame;
             int opaqueIdx  = -1;
             int transIdx   = -1;
             int fwdBegIdx  = -1;
@@ -1525,11 +1601,12 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
                 }
                 static const bool sRdTransDisabled = []() noexcept {
                     char b[16]{};
-                    const DWORD n = GetEnvironmentVariableA("VANILLART_RD_TRANSLUCENT", b, sizeof(b));
+                    const DWORD n = GetEnvironmentVariableA("VIBRANTPT_RD_TRANSLUCENT", b, sizeof(b));
                     return (n > 0u && b[0] == '0');
                 }();
                 const bool hasTranslucentSplice =
-                    !sRdTransDisabled && (opaqueIdx >= 0) && (transIdx > opaqueIdx) && (transIdx < preHudIdx) &&
+                    !sRdTransDisabled && targets.translucentSeenThisFrame &&
+                    (opaqueIdx >= 0) && (transIdx > opaqueIdx) && (transIdx < preHudIdx) &&
                     (targets.translucentDepth != nullptr) && (targets.opaqueDepth != nullptr) &&
                     (targets.translucentDepth != targets.opaqueDepth);
                 if (hasTranslucentSplice) {
@@ -1551,41 +1628,115 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
                 }
                 if (opaqueIdx >= 0 && preHudIdx > opaqueIdx && targets.opaquePrepassDraws > 0u) {
                     ScopedInternalGuard guard;
+                    if (hook.mDevice != nullptr && hook.mDevice->GetDeviceRemovedReason() != S_OK) {
+                        static std::atomic<bool> sLoggedDevRemoved{ false };
+                        if (!sLoggedDevRemoved.exchange(true, std::memory_order_acq_rel)) {
+                            char drb[128]{};
+                            std::snprintf(drb, sizeof(drb), "[D3D12_DEVICE_REMOVED] reason=0x%08lX; bypassing splice safely",
+                                          static_cast<unsigned long>(hook.mDevice->GetDeviceRemovedReason()));
+                            WriteCalibrationLine(drb);
+                        }
+                        RenderDragonFrontend::Instance().SetLastFrameSpliced(false, false, false, false);
+                        hook.mOrigExecuteCommandLists(self, NumCommandLists, ppCommandLists);
+                        return;
+                    }
+                    hook.ProcessPendingWorldResetOnRenderThread();
                     if (hook.EnsureRdSpliceResources(targets.width, targets.height)) {
                         const uint32_t slotIdx = hook.mRdSpliceCursor % kRdSpliceSlots;
-                        hook.mRdSpliceCursor   = (hook.mRdSpliceCursor + 1u) % kRdSpliceSlots;
                         auto& slot = hook.mRdSpliceRing[slotIdx];
 
+                        bool fenceWaitOk = true;
                         if (slot.fenceValue > hook.mRdSpliceFence->GetCompletedValue()) {
-                            hook.mRdSpliceFence->SetEventOnCompletion(slot.fenceValue, hook.mRdSpliceFenceEvent);
-                            WaitForSingleObject(hook.mRdSpliceFenceEvent, 2000u);
+                            if (SUCCEEDED(hook.mRdSpliceFence->SetEventOnCompletion(slot.fenceValue, hook.mRdSpliceFenceEvent))) {
+                                fenceWaitOk = (WaitForSingleObject(hook.mRdSpliceFenceEvent, 2000u) == WAIT_OBJECT_0);
+                            } else {
+                                fenceWaitOk = false;
+                            }
+                        }
+                        if (!fenceWaitOk) {
+                            WriteCalibrationLine("[RD_SPLICE_WARN] Fence wait timed out (2000ms); skipping splice frame safely.");
+                            RenderDragonFrontend::Instance().SetLastFrameSpliced(false, false, false, false);
+                            hook.mOrigExecuteCommandLists(self, NumCommandLists, ppCommandLists);
+                            return;
                         }
 
                         // w39j2: Forward PBR splice ON by default (restores Nether portals, stained glass, and held items;
-                        // final_post.hlsl preserves VanillaRT 16x16 ray-traced water on mRdC7 water pixels). Set VANILLART_RD_FORWARD=0 to disable.
+                        // final_post.hlsl preserves VibrantPT 16x16 ray-traced water on mRdC7 water pixels). Set VIBRANTPT_RD_FORWARD=0 to disable.
                         static const bool sRdForwardEnabled = []() noexcept {
                             char fb[16]{};
-                            const DWORD n = GetEnvironmentVariableA("VANILLART_RD_FORWARD", fb, sizeof(fb));
+                            const DWORD n = GetEnvironmentVariableA("VIBRANTPT_RD_FORWARD", fb, sizeof(fb));
                             return !(n > 0u && fb[0] == '0');
                         }();
+                        const int baseGbufIdx = hasTranslucentSplice ? transIdx : opaqueIdx;
+                        int selIdx = -1;
                         int ssrCompIdx = -1;
-                        if (targets.ssrCompositeCmdList != nullptr) {
-                            for (UINT si = 0u; si < NumCommandLists; ++si) {
-                                if (ppCommandLists[si] == targets.ssrCompositeCmdList) { ssrCompIdx = static_cast<int>(si); break; }
+                        int fwdBegBarrierIdx = -1;
+                        fwdBegIdx = -1;
+                        fwdEndIdx = -1;
+                        uint32_t resolvedFwdEndState = 0u;
+                        for (UINT fi = 0u; fi < NumCommandLists; ++fi) {
+                            const int ii = static_cast<int>(fi);
+                            auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[fi]);
+                            if (targets.selectionOutlineCmdList != nullptr && gcl == targets.selectionOutlineCmdList) {
+                                selIdx = ii;
+                            }
+                            if (ii > baseGbufIdx && ii < preHudIdx) {
+                                if (const uint32_t endSt = rdFeIdx.GetForwardEndAfterState(gcl); endSt != 0u) {
+                                    fwdEndIdx = ii;
+                                    resolvedFwdEndState = endSt;
+                                }
                             }
                         }
-                        if (ssrCompIdx > transIdx && (ssrCompIdx + 1) < fwdEndIdx) {
-                            // w40-B2: Blit mHdrTarget -> deferredHdr right after SSR composite (before World Forward CMD[69..74]: BeaconBeam, glass, portals, particles)!
-                            fwdBegIdx = ssrCompIdx + 1;
-                            targets.forwardBeginBeforeState = static_cast<uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        if (fwdEndIdx >= 0 && resolvedFwdEndState != 0u) {
+                            targets.forwardEndAfterState = resolvedFwdEndState;
                         }
-                        const bool deferredHdrSizeOk = (targets.deferredHdr != nullptr) &&
+                        if (selIdx > fwdEndIdx && selIdx < preHudIdx && targets.selectionOutlineEndAfterState != 0u) {
+                            fwdEndIdx = selIdx;
+                            targets.forwardEndAfterState = targets.selectionOutlineEndAfterState;
+                        }
+                        for (UINT fi = 0u; fi < NumCommandLists; ++fi) {
+                            const int ii = static_cast<int>(fi);
+                            if (ii <= baseGbufIdx || ii > fwdEndIdx) continue;
+                            auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[fi]);
+                            if (ii < fwdEndIdx && (rdFeIdx.IsSsrCompositeCmdList(gcl) || gcl == targets.ssrCompositeCmdList)) {
+                                ssrCompIdx = ii;
+                            }
+                            if (rdFeIdx.IsForwardBeginCmdList(gcl) || gcl == targets.forwardBeginCmdList) {
+                                fwdBegBarrierIdx = ii;
+                            }
+                        }
+                        constexpr uint32_t kFwdPreBarrierState = static_cast<uint32_t>(
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        if (fwdBegBarrierIdx > baseGbufIdx) {
+                            fwdBegIdx = fwdBegBarrierIdx;
+                        }
+                        if (ssrCompIdx > baseGbufIdx && (ssrCompIdx + 1) <= fwdEndIdx) {
+                            // w40-B2: Blit mHdrTarget -> deferredHdr right after SSR composite (before World Forward CMD[69..74]: BeaconBeam, glass, portals, banners, cauldron water, particles)!
+                            fwdBegIdx = ssrCompIdx + 1;
+                        }
+                        if (selIdx > baseGbufIdx && (selIdx + 1) <= fwdEndIdx) {
+                            // v1.3 W2: Always run listCPre AFTER selIdx (at selIdx + 1) so it snapshots the (220,220,220)
+                            // selection outline to t12 and wipes deferredHdr clean before World Forward & CSBloomPrefilter!
+                            if (ssrCompIdx <= baseGbufIdx || fwdBegIdx <= selIdx) {
+                                fwdBegIdx = selIdx + 1;
+                            }
+                        }
+                        if (fwdBegIdx > baseGbufIdx) {
+                            targets.forwardBeginBeforeState = (fwdBegIdx == fwdBegBarrierIdx)
+                                ? kFwdPreBarrierState
+                                : static_cast<uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        }
+                        const bool deferredHdrSizeOk = targets.deferredHdrSeenThisFrame &&
+                            (targets.deferredHdr != nullptr) &&
                             (targets.deferredHdr->GetDesc().Width == targets.width) &&
                             (targets.deferredHdr->GetDesc().Height == targets.height);
                         const bool hasForwardSplice =
-                            sRdForwardEnabled && hasTranslucentSplice &&
+                            sRdForwardEnabled &&
                             deferredHdrSizeOk && (targets.forwardBeginBeforeState != 0u) &&
-                            (fwdBegIdx > transIdx) && (fwdEndIdx >= fwdBegIdx) && (fwdEndIdx < preHudIdx);
+                            (fwdBegIdx > baseGbufIdx) && (fwdEndIdx >= fwdBegIdx) && (fwdEndIdx < preHudIdx);
+                        if (selIdx >= 0) { static std::atomic<uint32_t> sSelO{0u}; if (sSelO.fetch_add(1u, std::memory_order_relaxed) < 3u) { char b[256]{}; std::snprintf(b, sizeof(b), "[RD_SEL_ORDER] sel=%d opq=%d trans=%d ssr=%d fwdBeg=%d fwdEnd=%d preHud=%d selEndSt=0x%X hasFwd=%d n=%u", selIdx, opaqueIdx, transIdx, ssrCompIdx, fwdBegIdx, fwdEndIdx, preHudIdx, targets.selectionOutlineEndAfterState, hasForwardSplice ? 1 : 0, NumCommandLists); D3D12Runtime::LogInfoLine(b); } }
                         if (hasForwardSplice) {
                             static bool sLoggedFwd = false;
                             if (!sLoggedFwd) {
@@ -1598,24 +1749,34 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
                                 WriteCalibrationLine(fbuf);
                             }
                         }
+                        // earliestActorScan: pick earliest ActorPrepass list in GPU order (fixes chest bevel flicker)
                         int actorIdx = -1;
-                        if (targets.firstActorPrepassCmdList != nullptr) {
-                            for (UINT ai = 0u; ai < NumCommandLists; ++ai) {
-                                if (ppCommandLists[ai] == targets.firstActorPrepassCmdList) { actorIdx = static_cast<int>(ai); break; }
+                        const UINT maxActorScan = (opaqueIdx > 0) ? static_cast<UINT>(opaqueIdx) : NumCommandLists;
+                        for (UINT ai = 0u; ai < maxActorScan; ++ai) {
+                            auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[ai]);
+                            if ((targets.firstActorPrepassCmdList != nullptr && ppCommandLists[ai] == targets.firstActorPrepassCmdList) ||
+                                RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(gcl)) {
+                                actorIdx = static_cast<int>(ai);
+                                break;
                             }
                         }
                         const bool hasPreActorCopy = (actorIdx >= 0 && actorIdx < opaqueIdx);
+                        bool openA0 = false, openA = false, openA2 = false, openCPre = false, openC = false, openB = false;
+                        auto resetPair = [](ID3D12CommandAllocator* a, ID3D12GraphicsCommandList4* l, bool& opened) noexcept -> bool {
+                            if (a == nullptr || l == nullptr) return false;
+                            if (FAILED(a->Reset()) || FAILED(l->Reset(a, nullptr))) return false;
+                            opened = true;
+                            return true;
+                        };
                         const bool resetOk =
-                            (!hasPreActorCopy || (SUCCEEDED(slot.allocA0->Reset()) && SUCCEEDED(slot.listA0->Reset(slot.allocA0.Get(), nullptr)))) &&
-                            SUCCEEDED(slot.allocA->Reset()) &&
-                            SUCCEEDED(slot.listA->Reset(slot.allocA.Get(), nullptr)) &&
-                            (!hasTranslucentSplice || (SUCCEEDED(slot.allocA2->Reset()) && SUCCEEDED(slot.listA2->Reset(slot.allocA2.Get(), nullptr)))) &&
-                            (!hasForwardSplice || (SUCCEEDED(slot.allocCPre->Reset()) && SUCCEEDED(slot.listCPre->Reset(slot.allocCPre.Get(), nullptr)) &&
-                                                   SUCCEEDED(slot.allocC->Reset()) && SUCCEEDED(slot.listC->Reset(slot.allocC.Get(), nullptr)))) &&
-                            SUCCEEDED(slot.allocB->Reset()) &&
-                            SUCCEEDED(slot.listB->Reset(slot.allocB.Get(), nullptr));
+                            (!hasPreActorCopy || resetPair(slot.allocA0.Get(), slot.listA0.Get(), openA0)) &&
+                            resetPair(slot.allocA.Get(), slot.listA.Get(), openA) &&
+                            (!hasTranslucentSplice || resetPair(slot.allocA2.Get(), slot.listA2.Get(), openA2)) &&
+                            (!hasForwardSplice || (resetPair(slot.allocCPre.Get(), slot.listCPre.Get(), openCPre) &&
+                                                   resetPair(slot.allocC.Get(), slot.listC.Get(), openC))) &&
+                            resetPair(slot.allocB.Get(), slot.listB.Get(), openB);
 
-                        if (resetOk &&
+                        const bool recordedOk = resetOk &&
                             hook.RecordRdSpliceLists(
                                 slot.listA0.Get(), slot.listA.Get(), slot.listA2.Get(),
                                 slot.listCPre.Get(), slot.listC.Get(), slot.listB.Get(),
@@ -1623,16 +1784,17 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
                                 ppCommandLists,
                                 hasPreActorCopy ? static_cast<uint32_t>(actorIdx) : 0u,
                                 hasTranslucentSplice ? static_cast<uint32_t>(transIdx) : static_cast<uint32_t>(opaqueIdx)
-                            )) {
+                            );
+                        if (recordedOk) {
                             static const bool sSkipShadowsEnv = []() noexcept {
                                 char buf[16]{};
-                                const DWORD n = GetEnvironmentVariableA("VANILLART_RD_SKIP_SHADOWS", buf, sizeof(buf));
+                                const DWORD n = GetEnvironmentVariableA("VIBRANTPT_RD_SKIP_SHADOWS", buf, sizeof(buf));
                                 return (n > 0u && buf[0] == '1');
                             }();
                             const bool sSkipShadows = sSkipShadowsEnv || core::SettingsStore::Instance().Snapshot().skipNativeShadows;
                             static const bool sSkipDeadVv = []() noexcept {
                                 char vb[16]{};
-                                const DWORD n = GetEnvironmentVariableA("VANILLART_RD_SKIP_VV", vb, sizeof(vb));
+                                const DWORD n = GetEnvironmentVariableA("VIBRANTPT_RD_SKIP_VV", vb, sizeof(vb));
                                 return !(n > 0u && vb[0] == '0');
                             }();
                             static bool sLoggedSkip = false;
@@ -1687,10 +1849,22 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
                                 hook.mRdSplicedThisFrame = true;
                             }
                             hook.mOrigExecuteCommandLists(self, static_cast<UINT>(spliced.size()), spliced.data());
-                            self->Signal(hook.mRdSpliceFence.Get(), ++hook.mRdSpliceFenceVal);
-                            slot.fenceValue = hook.mRdSpliceFenceVal;
+                            const uint64_t nextFenceVal = hook.mRdSpliceFenceVal + 1ull;
+                            if (SUCCEEDED(self->Signal(hook.mRdSpliceFence.Get(), nextFenceVal))) {
+                                hook.mRdSpliceFenceVal = nextFenceVal;
+                                slot.fenceValue        = nextFenceVal;
+                            }
+                            hook.mRdSpliceCursor = (slotIdx + 1u) % kRdSpliceSlots;
                             return;
                         } else {
+                            // Close any command lists that were left OPEN on reset short-circuit or early RecordRdSpliceLists abort
+                            // so future ring wraparound never hits E_FAIL on Reset()!
+                            if (openA0   && slot.listA0)   slot.listA0->Close();
+                            if (openA    && slot.listA)    slot.listA->Close();
+                            if (openA2   && slot.listA2)   slot.listA2->Close();
+                            if (openCPre && slot.listCPre) slot.listCPre->Close();
+                            if (openC    && slot.listC)    slot.listC->Close();
+                            if (openB    && slot.listB)    slot.listB->Close();
                             resizeSkipReason = "recordFailed";
                             WriteCalibrationLine("[RD_SPLICE_ERR] Alloc/List Reset or RecordRdSpliceLists failed");
                         }
@@ -1720,6 +1894,30 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
                 WriteCalibrationLine(rsk);
             }
 
+            static std::atomic<uint32_t> sNoGbufWorldFrames{ 0u };
+            static std::atomic<bool>     sLoggedSimpleFancy{ false };
+            static uint64_t              sLastResetEpochSf = 0ull;
+            const uint64_t curEpochSf = D3D12Runtime::WorldResetEpoch();
+            if (curEpochSf != sLastResetEpochSf) {
+                sLastResetEpochSf = curEpochSf;
+                sNoGbufWorldFrames.store(0u, std::memory_order_relaxed);
+                sLoggedSimpleFancy.store(false, std::memory_order_relaxed);
+                core::SettingsStore::Instance().SetSimpleFancyModeDetected(false);
+            }
+            if (camReady && hasGbuf) {
+                if (sNoGbufWorldFrames.exchange(0u, std::memory_order_relaxed) > 0u ||
+                    sLoggedSimpleFancy.exchange(false, std::memory_order_relaxed)) {
+                    core::SettingsStore::Instance().SetSimpleFancyModeDetected(false);
+                }
+            } else if (camReady && !hasGbuf && NumCommandLists >= 16u) {
+                const uint32_t nsf = sNoGbufWorldFrames.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (nsf == 60u && !sLoggedSimpleFancy.exchange(true, std::memory_order_acq_rel)) {
+                    const char* sfMsg = "[RD_MODE] Vibrant Visuals MRTs absent — world is running in Simple/Fancy graphics mode; check Video Settings or World Resource Packs";
+                    WriteCalibrationLine(sfMsg);
+                    LogInfoLine(sfMsg);
+                    core::SettingsStore::Instance().SetSimpleFancyModeDetected(true);
+                }
+            }
             if (NumCommandLists >= 16u) {
                 // w49: Any unspliced world-scale batch must disarm skipping so preHudLdr can re-lock after resize
                 RenderDragonFrontend::Instance().SetLastFrameSpliced(false, false, false);
@@ -1749,7 +1947,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookExecuteCommandLists(
     hook.mOrigExecuteCommandLists(self, NumCommandLists, ppCommandLists);
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateGraphicsPipelineState(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateGraphicsPipelineState(
     ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPipelineState
 ) {
     auto& hook = Instance();
@@ -1761,7 +1959,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateGraphicsPipelineState(
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateComputePipelineState(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateComputePipelineState(
     ID3D12Device* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPipelineState
 ) {
     auto& hook = Instance();
@@ -1772,7 +1970,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreateComputePipelineState(
     }
     return hr;
 }
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreatePipelineState(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreatePipelineState(
     ID3D12Device2* self, const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc, REFIID riid, void** ppPipelineState
 ) {
     auto& hook = Instance();
@@ -1784,7 +1982,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCreatePipelineState(
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCmdListReset(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCmdListReset(
     ID3D12GraphicsCommandList* self,
     ID3D12CommandAllocator*    pAllocator,
     ID3D12PipelineState*       pInitialState
@@ -1806,7 +2004,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookCmdListReset(
     return hook.mOrigCmdListReset(self, pAllocator, pInitialState);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookCreateConstantBufferView(
+void STDMETHODCALLTYPE D3D12Runtime::HookCreateConstantBufferView(
     ID3D12Device*                         self,
     const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc,
     D3D12_CPU_DESCRIPTOR_HANDLE           DestDescriptor
@@ -1818,7 +2016,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookCreateConstantBufferView(
     hook.mOrigCreateCbv(self, pDesc, DestDescriptor);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookCopyDescriptorsSimple(
+void STDMETHODCALLTYPE D3D12Runtime::HookCopyDescriptorsSimple(
     ID3D12Device*               self,
     UINT                        NumDescriptors,
     D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptorRangeStart,
@@ -1834,7 +2032,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookCopyDescriptorsSimple(
     hook.mOrigCopyDescriptorsSimple(self, NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookIASetIndexBuffer(
+void STDMETHODCALLTYPE D3D12Runtime::HookIASetIndexBuffer(
     ID3D12GraphicsCommandList*     self,
     const D3D12_INDEX_BUFFER_VIEW* pView
 ) {
@@ -1853,7 +2051,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookIASetIndexBuffer(
     hook.mOrigIASetIndexBuffer(self, pView);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookIASetVertexBuffers(
+void STDMETHODCALLTYPE D3D12Runtime::HookIASetVertexBuffers(
     ID3D12GraphicsCommandList*      self,
     UINT                            StartSlot,
     UINT                            NumViews,
@@ -1879,7 +2077,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookIASetVertexBuffers(
     hook.mOrigIASetVertexBuffers(self, StartSlot, NumViews, pViews);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookDrawInstanced(
+void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
     ID3D12GraphicsCommandList* self,
     UINT                       VertexCountPerInstance,
     UINT                       InstanceCount,
@@ -1887,17 +2085,13 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookDrawInstanced(
     UINT                       StartInstanceLocation
 ) {
     auto& hook = Instance();
-    ID3D12PipelineState* swapOrigPso = nullptr;
-    ID3D12PipelineState* swapCompPso = nullptr;
     if (g_InternalCallDepth == 0) {
         const bool skip = RenderDragonFrontend::Instance().ShouldSkipDraw(self);
         if (RenderDragonDumper::Instance().IsRecording()) RenderDragonDumper::Instance().RecordDraw(self, skip);
         if (skip) return;
-        if (RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
-            swapCompPso = RenderDragonFrontend::Instance().ResolveCompanionPsoForDraw(self, &swapOrigPso);
-        }
-        if (VertexCountPerInstance <= 30000u && InstanceCount > 0u && InstanceCount <= 512u &&
-            RenderDragonFrontend::Instance().IsCommandListMainOpaqueGbuf(self)) {
+        if (RenderDragonFrontend::Instance().IsCommandListSelectionOutline(self)) { static std::atomic<uint32_t> sSelN{0u}; if (sSelN.fetch_add(1u, std::memory_order_relaxed) < 4u) { char b[160]{}; std::snprintf(b, sizeof(b), "[RD_SEL_DRAW] indexed=0 cnt=%u inst=%u cmd=%p", VertexCountPerInstance, InstanceCount, static_cast<void*>(self)); D3D12Runtime::LogInfoLine(b); } }
+        if (!core::IsBypassToVibrantVisuals() && VertexCountPerInstance <= 30000u && InstanceCount > 0u && InstanceCount <= 512u &&
+            RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self)) {
             auto& shard = hook.GetCmdListShard(self);
             std::lock_guard<std::mutex> lock(shard.mutex);
             auto it = shard.map.find(self);
@@ -1945,18 +2139,10 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookDrawInstanced(
             }
         }
     }
-    if (swapCompPso != nullptr) {
-        hook.mOrigSetPipelineState(self, swapCompPso);
-        hook.mOrigDrawInstanced(self, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
-        if (swapOrigPso != nullptr) {
-            hook.mOrigSetPipelineState(self, swapOrigPso);
-        }
-        return;
-    }
     hook.mOrigDrawInstanced(self, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookDrawIndexedInstanced(
+void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
     ID3D12GraphicsCommandList* self,
     UINT                       IndexCountPerInstance,
     UINT                       InstanceCount,
@@ -1965,17 +2151,19 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookDrawIndexedInstanced(
     UINT                       StartInstanceLocation
 ) {
     auto& hook = Instance();
-    ID3D12PipelineState* swapOrigPso = nullptr;
-    ID3D12PipelineState* swapCompPso = nullptr;
+    const bool profDraw = (g_InternalCallDepth == 0) && (core::FrameTelemetry::Instance().IsBenchCapturing() || overlay::ImGuiOverlay::Instance().IsVisible());
+    LARGE_INTEGER hd0{}, hd1{};
+    if (profDraw) QueryPerformanceCounter(&hd0);
     if (g_InternalCallDepth == 0) {
         const bool skip = RenderDragonFrontend::Instance().ShouldSkipDraw(self);
         if (RenderDragonDumper::Instance().IsRecording()) RenderDragonDumper::Instance().RecordDraw(self, skip);
-        if (skip) return;
-        if (RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
-            swapCompPso = RenderDragonFrontend::Instance().ResolveCompanionPsoForDraw(self, &swapOrigPso);
+        if (skip) {
+            if (profDraw) { QueryPerformanceCounter(&hd1); core::FrameTelemetry::Instance().AddCpuHookQpcTicks(hd1.QuadPart - hd0.QuadPart); }
+            return;
         }
-        if (IndexCountPerInstance <= 30000u && InstanceCount > 0u && InstanceCount <= 512u &&
-            RenderDragonFrontend::Instance().IsCommandListMainOpaqueGbuf(self)) {
+        if (RenderDragonFrontend::Instance().IsCommandListSelectionOutline(self)) { static std::atomic<uint32_t> sSelI{0u}; if (sSelI.fetch_add(1u, std::memory_order_relaxed) < 4u) { char b[160]{}; std::snprintf(b, sizeof(b), "[RD_SEL_DRAW] indexed=1 cnt=%u inst=%u cmd=%p", IndexCountPerInstance, InstanceCount, static_cast<void*>(self)); D3D12Runtime::LogInfoLine(b); } }
+        if (!core::IsBypassToVibrantVisuals() && IndexCountPerInstance <= 30000u && InstanceCount > 0u && InstanceCount <= 512u &&
+            RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self)) {
             auto& shard = hook.GetCmdListShard(self);
             std::lock_guard<std::mutex> lock(shard.mutex);
             auto it = shard.map.find(self);
@@ -2027,18 +2215,11 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookDrawIndexedInstanced(
             }
         }
     }
-    if (swapCompPso != nullptr) {
-        hook.mOrigSetPipelineState(self, swapCompPso);
-        hook.mOrigDrawIndexedInstanced(self, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
-        if (swapOrigPso != nullptr) {
-            hook.mOrigSetPipelineState(self, swapOrigPso);
-        }
-        return;
-    }
+    if (profDraw) { QueryPerformanceCounter(&hd1); core::FrameTelemetry::Instance().AddCpuHookQpcTicks(hd1.QuadPart - hd0.QuadPart); }
     hook.mOrigDrawIndexedInstanced(self, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookDispatch(
+void STDMETHODCALLTYPE D3D12Runtime::HookDispatch(
     ID3D12GraphicsCommandList* self,
     UINT                       ThreadGroupCountX,
     UINT                       ThreadGroupCountY,
@@ -2070,7 +2251,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookDispatch(
     hook.mOrigDispatch(self, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookSetDescriptorHeaps(
+void STDMETHODCALLTYPE D3D12Runtime::HookSetDescriptorHeaps(
     ID3D12GraphicsCommandList*   self,
     UINT                         NumDescriptorHeaps,
     ID3D12DescriptorHeap* const* ppDescriptorHeaps
@@ -2080,10 +2261,11 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookSetDescriptorHeaps(
         auto& shard = hook.GetCmdListShard(self);
         std::lock_guard<std::mutex> lock(shard.mutex);
         auto& state = shard.map[self];
-        state.descriptorHeaps.clear();
+        const bool rdPrim = RenderDragonFrontend::Instance().IsRenderDragonPrimary();
+        state.descriptorHeapCount = 0u;
         state.cbvSrvUavHeap = nullptr;
         if (ppDescriptorHeaps != nullptr && NumDescriptorHeaps > 0u) {
-            state.descriptorHeaps.assign(ppDescriptorHeaps, ppDescriptorHeaps + NumDescriptorHeaps);
+            if (!rdPrim) { const UINT nCopy = (NumDescriptorHeaps <= 2u) ? NumDescriptorHeaps : 2u; for (UINT hi = 0u; hi < nCopy; ++hi) state.descriptorHeaps[hi] = ppDescriptorHeaps[hi]; state.descriptorHeapCount = nCopy; }
             for (UINT i = 0u; i < NumDescriptorHeaps; ++i) {
                 if (ppDescriptorHeaps[i] != nullptr &&
                     ppDescriptorHeaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
@@ -2095,7 +2277,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookSetDescriptorHeaps(
     hook.mOrigSetDescriptorHeaps(self, NumDescriptorHeaps, ppDescriptorHeaps);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookSetGraphicsRootSignature(
+void STDMETHODCALLTYPE D3D12Runtime::HookSetGraphicsRootSignature(
     ID3D12GraphicsCommandList* self,
     ID3D12RootSignature*       pRootSignature
 ) {
@@ -2113,7 +2295,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookSetGraphicsRootSignature(
     hook.mOrigSetGraphicsRootSignature(self, pRootSignature);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookSetGraphicsRootDescriptorTable(
+void STDMETHODCALLTYPE D3D12Runtime::HookSetGraphicsRootDescriptorTable(
     ID3D12GraphicsCommandList*  self,
     UINT                        RootParameterIndex,
     D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor
@@ -2129,7 +2311,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookSetGraphicsRootDescriptorTable(
     hook.mOrigSetGraphicsRootDescriptorTable(self, RootParameterIndex, BaseDescriptor);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookSetGraphicsRootConstantBufferView(
+void STDMETHODCALLTYPE D3D12Runtime::HookSetGraphicsRootConstantBufferView(
     ID3D12GraphicsCommandList* self,
     UINT                       RootParameterIndex,
     D3D12_GPU_VIRTUAL_ADDRESS  BufferLocation
@@ -2145,7 +2327,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookSetGraphicsRootConstantBufferView(
     hook.mOrigSetGraphicsRootConstantBufferView(self, RootParameterIndex, BufferLocation);
 }
 
-void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
+void STDMETHODCALLTYPE D3D12Runtime::HookOMSetRenderTargets(
     ID3D12GraphicsCommandList*         self,
     UINT                               NumRenderTargetDescriptors,
     const D3D12_CPU_DESCRIPTOR_HANDLE* pRenderTargetDescriptors,
@@ -2161,6 +2343,9 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
         return;
     }
 
+    const bool profOm = core::FrameTelemetry::Instance().IsBenchCapturing() || overlay::ImGuiOverlay::Instance().IsVisible();
+    LARGE_INTEGER ho0{}, ho1{};
+    if (profOm) QueryPerformanceCounter(&ho0);
     if (RenderDragonDumper::Instance().IsRecording()) {
         UINT rtvInc = hook.mRtvDescriptorSize;
         if (rtvInc == 0u && hook.mDevice != nullptr) {
@@ -2202,7 +2387,8 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
             self, nRtvs, rts, dsvRes, swapW, swapH, firstIsBackbuf
         );
     }
-    if (RenderDragonDumper::Instance().IsArkeBypassed()) {
+    if (profOm) { QueryPerformanceCounter(&ho1); core::FrameTelemetry::Instance().AddCpuHookQpcTicks(ho1.QuadPart - ho0.QuadPart); }
+    if (RenderDragonDumper::Instance().IsLegacyHookBypassed()) {
         hook.mOrigOMSetRenderTargets(
             self, NumRenderTargetDescriptors, pRenderTargetDescriptors,
             RTsSingleHandleToDescriptorRange, pDepthStencilDescriptor
@@ -2288,7 +2474,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
             WriteCalibrationLine(line);
         }
 
-        // Detect Arke's multi-RT G-buffer pass (colortex1..4 + depthtex0) only while in-world
+        // Detect RenderDragon's multi-RT G-buffer pass (colortex1..4 + depthtex0) only while in-world
         if (hook.mCameraUpdated && NumRenderTargetDescriptors >= 4u && pRenderTargetDescriptors != nullptr) {
             const UINT count = std::min<UINT>(NumRenderTargetDescriptors, 8u);
             ID3D12Resource* rts[8]{};
@@ -2318,9 +2504,9 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
                     hook.mFrameRes.renderHeight = d0.Height;
 
                     // Reconcile colortex0 and colortex5 from RGBA16F ping-pong pairs ([c0_m, c0_a, c3_m, c3_a, c5_m, c5_a])
-                    size_t c3Idx = hook.mArkeRgba16fTargets.size();
-                    for (size_t k = 0; k < hook.mArkeRgba16fTargets.size(); ++k) {
-                        if (hook.mArkeRgba16fTargets[k] == hook.mFrameRes.colortex3) {
+                    size_t c3Idx = hook.mHdrRgba16fTargets.size();
+                    for (size_t k = 0; k < hook.mHdrRgba16fTargets.size(); ++k) {
+                        if (hook.mHdrRgba16fTargets[k] == hook.mFrameRes.colortex3) {
                             c3Idx = k;
                             break;
                         }
@@ -2328,12 +2514,12 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
 
                     ID3D12Resource* c0Cand = nullptr;
                     ID3D12Resource* c5Cand = nullptr;
-                    for (size_t k = 0; k < hook.mArkeRgba16fTargets.size(); ++k) {
-                        ID3D12Resource* cand = hook.mArkeRgba16fTargets[k];
+                    for (size_t k = 0; k < hook.mHdrRgba16fTargets.size(); ++k) {
+                        ID3D12Resource* cand = hook.mHdrRgba16fTargets[k];
                         if (cand == nullptr || cand == hook.mFrameRes.colortex3) {
                             continue;
                         }
-                        if (c3Idx < hook.mArkeRgba16fTargets.size() && k >= c3Idx) {
+                        if (c3Idx < hook.mHdrRgba16fTargets.size() && k >= c3Idx) {
                             continue;
                         }
                         const D3D12_RESOURCE_DESC cd = cand->GetDesc();
@@ -2345,7 +2531,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
                         }
                     }
                     if (c0Cand == nullptr) {
-                        for (ID3D12Resource* cand : hook.mArkeRgba16fTargets) {
+                        for (ID3D12Resource* cand : hook.mHdrRgba16fTargets) {
                             if (cand == nullptr || cand == hook.mFrameRes.colortex3) {
                                 continue;
                             }
@@ -2358,8 +2544,8 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
                         }
                     }
 
-                    if (c3Idx < hook.mArkeRgba16fTargets.size() && c3Idx + 2u < hook.mArkeRgba16fTargets.size()) {
-                        ID3D12Resource* mainC5 = hook.mArkeRgba16fTargets[c3Idx + 2u];
+                    if (c3Idx < hook.mHdrRgba16fTargets.size() && c3Idx + 2u < hook.mHdrRgba16fTargets.size()) {
+                        ID3D12Resource* mainC5 = hook.mHdrRgba16fTargets[c3Idx + 2u];
                         if (mainC5 != nullptr && mainC5 != hook.mFrameRes.colortex3 && mainC5 != c0Cand) {
                             const D3D12_RESOURCE_DESC cd = mainC5->GetDesc();
                             if (hook.mFrameRes.outputWidth == 0u ||
@@ -2370,11 +2556,11 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
                         }
                     }
                     if (c5Cand == nullptr) {
-                        for (size_t k = 0; k < hook.mArkeRgba16fTargets.size(); ++k) {
-                            if (c3Idx < hook.mArkeRgba16fTargets.size() && (k <= c3Idx || k == c3Idx + 1u)) {
+                        for (size_t k = 0; k < hook.mHdrRgba16fTargets.size(); ++k) {
+                            if (c3Idx < hook.mHdrRgba16fTargets.size() && (k <= c3Idx || k == c3Idx + 1u)) {
                                 continue;
                             }
-                            ID3D12Resource* cand = hook.mArkeRgba16fTargets[k];
+                            ID3D12Resource* cand = hook.mHdrRgba16fTargets[k];
                             if (cand == nullptr || cand == hook.mFrameRes.colortex3 || cand == c0Cand) {
                                 continue;
                             }
@@ -2481,7 +2667,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
                 hook.ResolveRtvHandle(pRenderTargetDescriptors, 0u, RTsSingleHandleToDescriptorRange);
             auto it = hook.mRtvToResource.find(rt0Handle.ptr);
             ID3D12Resource* target = (it != hook.mRtvToResource.end()) ? it->second : nullptr;
-            const bool isArkeColorTex =
+            const bool isHdrColorTex =
                 (target == hook.mFrameRes.colortex0 ||
                  target == hook.mFrameRes.colortex1 ||
                  target == hook.mFrameRes.colortex2 ||
@@ -2490,7 +2676,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
                  target == hook.mFrameRes.colortex5 ||
                  target == hook.mFrameRes.colortex6 ||
                  target == hook.mFrameRes.colortex7);
-            if (target != nullptr && !isArkeColorTex) {
+            if (target != nullptr && !isHdrColorTex) {
                 const D3D12_RESOURCE_DESC td = target->GetDesc();
                 const bool isFullOutputTarget =
                     IsSwapchainBuffer(hook.mSwapchainBackbuffers, target) ||
@@ -2551,7 +2737,7 @@ void STDMETHODCALLTYPE D3D12ArkeHook::HookOMSetRenderTargets(
     );
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
     IDXGISwapChain* self,
     UINT            SyncInterval,
     UINT            Flags
@@ -2596,9 +2782,9 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
         hook.mPrevPresentQpc = nowQpc;
         hook.mHasPrevQpc     = true;
 
-        if (self != nullptr && static_cast<IDXGISwapChain*>(hook.mSwapChain) != self) {
-            hook.mSwapChain = nullptr;
-            self->QueryInterface(IID_PPV_ARGS(&hook.mSwapChain));
+        if (self != nullptr && static_cast<IDXGISwapChain*>(hook.mSwapChain.Get()) != self) {
+            hook.mSwapChain.Reset();
+            self->QueryInterface(IID_PPV_ARGS(hook.mSwapChain.ReleaseAndGetAddressOf()));
             hook.mSwapchainBackbuffers.clear();
         }
         if (hook.mDevice == nullptr && hook.mSwapChain != nullptr) {
@@ -2611,10 +2797,15 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
         if (hook.mSwapChain != nullptr) {
             DXGI_SWAP_CHAIN_DESC1 scDesc{};
             if (SUCCEEDED(hook.mSwapChain->GetDesc1(&scDesc))) {
-                const bool sizeChanged = (hook.mFrameRes.outputWidth != scDesc.Width ||
-                                          hook.mFrameRes.outputHeight != scDesc.Height);
-                hook.mFrameRes.outputWidth  = scDesc.Width;
-                hook.mFrameRes.outputHeight = scDesc.Height;
+                const bool sizeChanged = (hook.mLastSwapW != scDesc.Width ||
+                                          hook.mLastSwapH != scDesc.Height);
+                hook.mLastSwapW = scDesc.Width;
+                hook.mLastSwapH = scDesc.Height;
+                if (!RenderDragonFrontend::Instance().IsRenderDragonPrimary() ||
+                    hook.mFrameRes.outputWidth == 0u || hook.mFrameRes.outputHeight == 0u || sizeChanged) {
+                    hook.mFrameRes.outputWidth  = scDesc.Width;
+                    hook.mFrameRes.outputHeight = scDesc.Height;
+                }
                 swapFmt                     = scDesc.Format;
 
                 if (sizeChanged || hook.mSwapchainBackbuffers.empty()) {
@@ -2681,7 +2872,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
             hook.mRtvDescriptorSize = hook.mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         }
         if (hook.mFrameIndex == 1u && hook.mServices.logInfo != nullptr) {
-            hook.mServices.logInfo("VanillaRT: first SwapChain::Present observed");
+            hook.mServices.logInfo("VibrantPT: first SwapChain::Present observed");
         }
         if (hook.mResizeSkipLogFrames > 0u) {
             --hook.mResizeSkipLogFrames;
@@ -2725,7 +2916,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
             );
             WriteCalibrationLine(hdr);
         }
-        // Zero jitter until projection-matrix jitter injection is active in Bedrock/Arke
+        // Zero jitter until projection-matrix jitter injection is active in Bedrock/RenderDragon
         hook.mCurrJitter = camera::JitterSample{};
 
         if (!hook.mDeviceReadyFired && hook.mDevice != nullptr && hook.mDeviceReadyCb) {
@@ -2837,8 +3028,8 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
     float benchDelaySec = 0.0f;
     if (const uint32_t benchReq = core::SettingsStore::Instance().ConsumeBenchmarkRequest(&benchDelaySec); benchReq > 0u) {
         char tmpDir[MAX_PATH]{};
-        vanillart::core::GetLogDirA(MAX_PATH, tmpDir);
-        const std::string csvPath = std::string(tmpDir) + "vanillart_bench.csv";
+        vibrantpt::core::GetLogDirA(MAX_PATH, tmpDir);
+        const std::string csvPath = std::string(tmpDir) + "vibrantpt_bench.csv";
         if (RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
             core::FrameTelemetry::Instance().StartBenchCaptureDelayed(benchReq, benchDelaySec, csvPath);
         } else {
@@ -2869,6 +3060,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
             camUpd = hook.mCameraUpdated;
         }
         const auto curSettings = core::SettingsStore::Instance().Snapshot();
+        core::FrameTelemetry::Instance().RecordCpuReflexMs(hook.mStreamline ? hook.mStreamline->LastReflexSleepMs() : 0.0);
         core::FrameTelemetry::Instance().RecordSceneCounts(tlasC, emitC);
         core::FrameTelemetry::Instance().OnPresent(
             devSnap, curFrameIdx, rw, rh, ow, oh,
@@ -2935,14 +3127,16 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
         static uint32_t sTeleCounter = 0u;
         if ((++sTeleCounter & 3u) == 0u || overlay::ImGuiOverlay::Instance().IsVisible()) {
             ID3D12Device* tDev = nullptr;
-            uint32_t tTlas = 0u, tEmit = 0u, tOutW = 0u, tOutH = 0u;
+            uint32_t tTlas = 0u, tEmit = 0u, tOutW = 0u, tOutH = 0u, tSwapW = 0u, tSwapH = 0u;
             {
                 std::lock_guard<std::mutex> lock(hook.mMutex);
-                tDev  = hook.mDevice;
-                tTlas = hook.mActiveTlasInstances;
-                tEmit = hook.mActiveEmissiveCount;
-                tOutW = hook.mFrameRes.outputWidth;
-                tOutH = hook.mFrameRes.outputHeight;
+                tDev   = hook.mDevice;
+                tTlas  = hook.mActiveTlasInstances;
+                tEmit  = hook.mActiveEmissiveCount;
+                tOutW  = hook.mFrameRes.outputWidth;
+                tOutH  = hook.mFrameRes.outputHeight;
+                tSwapW = hook.mLastSwapW;
+                tSwapH = hook.mLastSwapH;
             }
             uint32_t tVramUsed = 0u, tVramBudget = 0u;
             QueryLocalVramMb(tDev, tVramUsed, tVramBudget);
@@ -2972,6 +3166,10 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
             ts.renderH       = g_LoggedRenderH;
             ts.outputW       = tOutW;
             ts.outputH       = tOutH;
+            ts.swapW         = tSwapW;
+            ts.swapH         = tSwapH;
+            ts.detectedNativeChunks = interop::InteropHost::Instance().DetectedNativeDistBlocks() / 16.0f;
+            ts.lodProviderConnected = interop::InteropHost::Instance().HasProvider();
             ts.activeTlas    = tTlas;
             ts.activeEmit    = tEmit;
             ts.eyeMedium     = core::SettingsStore::Instance().EyeMedium();
@@ -3002,7 +3200,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
         const double gpuTotalMs = tlasMs + dsMs + rayqueryMs + dlssRrMs + c2TransMs + postMs + finalMs;
         const char* culprit = "HOST_SYNC/DWM";
         if (presentMs > 25.0 && (gpuTotalMs + cDxr + cStream) < presentMs * 0.55) {
-            culprit = "HOST_BEDROCK/ARKE";
+            culprit = "HOST_GAMELOGIC";
         } else {
             double maxStage = 6.0;
             if (rayqueryMs > maxStage) { maxStage = rayqueryMs; culprit = "GPU_RAYQUERY"; }
@@ -3017,29 +3215,26 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
             if (cStream    > maxStage) { maxStage = cStream;    culprit = "CPU_STREAMER"; }
         }
 
-        static std::ofstream sHitchLog;
-        if (!sHitchLog.is_open()) {
+        // Route all vibrantpt_hitch.log writes exclusively through AsyncLogger (single worker thread, single FILE*)
+        // to eliminate concurrent ofstream vs AsyncLogger line interleaving!
+        static std::atomic<bool> sHitchHeaderInit{ false };
+        if (!sHitchHeaderInit.exchange(true, std::memory_order_acq_rel)) {
             char tmpDir[MAX_PATH]{};
-            vanillart::core::GetLogDirA(MAX_PATH, tmpDir);
-            sHitchLog.open(std::string(tmpDir) + "vanillart_hitch.log", std::ios::trunc);
-            if (sHitchLog.is_open()) {
-                sHitchLog << "frame,present_ms,culprit,tlas_ms,ds_ms,b0_ms,b1_vis_ms,b2_trace_ms,b3_res_ms,b4_comp_ms,rayquery_ms,dlss_ms,c2_trans_ms,post_ms,final_ms,cpu_predxr_ms,cpu_dxr_ms,cpu_present_ms,cpu_streamer_ms,tlas,emit,vram_mb,budget_mb\n";
-            }
-        }
-        if (sHitchLog.is_open()) {
-            char hBuf[512]{};
-            std::snprintf(
-                hBuf, sizeof(hBuf),
-                "%u,%.2f,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%u,%u\n",
-                curFrameIdx, presentMs, culprit, tlasMs, dsMs, b0Ms, b1VisMs, b2TraceMs, b3ResMs, b4CompMs,
-                rayqueryMs, dlssRrMs, c2TransMs, postMs, finalMs,
-                cPre, cDxr, cPres, cStream, hTlas, hEmit, hVramUsedMb, hVramBudgetMb
+            vibrantpt::core::GetLogDirA(MAX_PATH, tmpDir);
+            core::AsyncLogger::Instance().EnqueueOverwrite(
+                std::string(tmpDir) + "vibrantpt_hitch.log",
+                "frame,present_ms,culprit,tlas_ms,ds_ms,b0_ms,b1_vis_ms,b2_trace_ms,b3_res_ms,b4_comp_ms,rayquery_ms,dlss_ms,c2_trans_ms,post_ms,final_ms,cpu_predxr_ms,cpu_dxr_ms,cpu_present_ms,cpu_streamer_ms,tlas,emit,vram_mb,budget_mb\n"
             );
-            sHitchLog << hBuf;
-            if (presentMs > 500.0) {
-                sHitchLog.flush();
-            }
         }
+        char hBuf[512]{};
+        std::snprintf(
+            hBuf, sizeof(hBuf),
+            "%u,%.2f,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%u,%u\n",
+            curFrameIdx, presentMs, culprit, tlasMs, dsMs, b0Ms, b1VisMs, b2TraceMs, b3ResMs, b4CompMs,
+            rayqueryMs, dlssRrMs, c2TransMs, postMs, finalMs,
+            cPre, cDxr, cPres, cStream, hTlas, hEmit, hVramUsedMb, hVramBudgetMb
+        );
+        core::AsyncLogger::Instance().LogHitch(hBuf);
     } else {
         g_LastCpuStreamerMs.store(0.0, std::memory_order_relaxed);
     }
@@ -3129,10 +3324,10 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
             }
             if (hook.mStreamline->AttachD3D12Device(hook.mDevice, adapter.Get())) {
                 if (hook.mServices.logInfo) {
-                    hook.mServices.logInfo("[VanillaRT] Streamline DLSS-RR attached to D3D12 device");
+                    hook.mServices.logInfo("[VibrantPT] Streamline DLSS-RR attached to D3D12 device");
                 }
             } else if (hook.mServices.logWarn) {
-                hook.mServices.logWarn("[VanillaRT] Streamline DLSS-RR not supported or AttachD3D12Device failed");
+                hook.mServices.logWarn("[VibrantPT] Streamline DLSS-RR not supported or AttachD3D12Device failed");
             }
         }
         if (needQueryOptimal) {
@@ -3150,10 +3345,12 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
     if (readyCbToInvoke && deviceForReadyCb != nullptr) {
         ScopedInternalGuard guard;
         readyCbToInvoke(deviceForReadyCb);
+        interop::InteropHost::Instance().NotifyDeviceReady(deviceForReadyCb, hook.mCommandQueue);
     }
 
     if (hook.mStateTracker != nullptr) {
-        hook.mStateTracker->TickDeferredReleases();
+        const uint64_t completedFence = hook.mRdSpliceFence ? hook.mRdSpliceFence->GetCompletedValue() : 0ull;
+        hook.mStateTracker->TickDeferredReleases(completedFence);
     }
 
     // In-game F8 D3D12 ImGui Settings & Telemetry Overlay (rendered directly onto the swapchain backbuffer)
@@ -3171,16 +3368,30 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
         }
     }
 
-    const bool unlockVsync = core::SettingsStore::Instance().Snapshot().unlockVsync;
+    const auto presSnap = core::SettingsStore::Instance().Snapshot();
+    const uint32_t wantLat = static_cast<uint32_t>(std::clamp(presSnap.maxFrameLatency, 1, 3));
+    if (self != nullptr && g_AppliedMaxFrameLatency.load(std::memory_order_acquire) != wantLat) hook.ApplySwapChainMaxFrameLatency(self, wantLat);
+    const bool unlockVsync = presSnap.unlockVsync;
     const UINT effSyncInterval = unlockVsync ? 0u : SyncInterval;
-    if (hook.mStreamline != nullptr && !IsProcessTerminating()) {
-        hook.mStreamline->OnBeforePresent(self, effSyncInterval, Flags);
+    UINT effFlags = Flags;
+    if (unlockVsync && effSyncInterval == 0u && (Flags & DXGI_PRESENT_TEST) == 0u &&
+        g_SwapChainAllowTearingApplied.load(std::memory_order_acquire)) {
+        BOOL isExclFs = FALSE;
+        if (self != nullptr && SUCCEEDED(self->GetFullscreenState(&isExclFs, nullptr)) && isExclFs == FALSE) {
+            effFlags |= DXGI_PRESENT_ALLOW_TEARING;
+        }
     }
-    static bool sPresentPaceLogged = false;
-    if (!sPresentPaceLogged && RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
-        sPresentPaceLogged = true;
-        char pbuf[128]{};
-        std::snprintf(pbuf, sizeof(pbuf), "[PRESENT_PACE] SyncInterval=%u eff=%u Flags=0x%X", SyncInterval, effSyncInterval, Flags);
+    const uint32_t presentFrameIdx = (curFrameIdx > 0u) ? (curFrameIdx - 1u) : 0u;
+    if (hook.mStreamline != nullptr && !IsProcessTerminating()) {
+        hook.mStreamline->MarkPclPresent(true, presentFrameIdx);
+        hook.mStreamline->OnBeforePresent(self, effSyncInterval, effFlags);
+    }
+    static uint64_t sLastPaceSig = UINT64_MAX;
+    const uint64_t paceSig = (static_cast<uint64_t>(SyncInterval) << 48u) | (static_cast<uint64_t>(effSyncInterval) << 32u) | (static_cast<uint64_t>(effFlags) << 16u) | g_AppliedMaxFrameLatency.load(std::memory_order_relaxed);
+    if (paceSig != sLastPaceSig && RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
+        sLastPaceSig = paceSig;
+        char pbuf[192]{};
+        std::snprintf(pbuf, sizeof(pbuf), "[PRESENT_PACE] SyncInterval=%u eff=%u Flags=0x%X effFlags=0x%X maxLat=%u", SyncInterval, effSyncInterval, Flags, effFlags, g_AppliedMaxFrameLatency.load(std::memory_order_relaxed));
         WriteCalibrationLine(pbuf);
         if (hook.mServices.logInfo != nullptr) {
             hook.mServices.logInfo(pbuf);
@@ -3188,10 +3399,15 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
     }
     LARGE_INTEGER presQpc0{}, presQpc1{};
     QueryPerformanceCounter(&presQpc0);
-    const HRESULT hr = hook.mOrigPresent(self, effSyncInterval, Flags);
+    HRESULT hr = hook.mOrigPresent(self, effSyncInterval, effFlags);
+    if (FAILED(hr) && effFlags != Flags) {
+        hr = hook.mOrigPresent(self, effSyncInterval, Flags);
+    }
     QueryPerformanceCounter(&presQpc1);
     if (hook.mStreamline != nullptr && !IsProcessTerminating()) {
         hook.mStreamline->OnAfterPresent(Flags);
+        hook.mStreamline->MarkPclPresent(false, presentFrameIdx);
+        hook.mStreamline->OnReflexFrameBegin(curFrameIdx);
     }
     {
         std::lock_guard<std::mutex> lock(hook.mMutex);
@@ -3279,7 +3495,7 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookPresent(
     return hr;
 }
 
-void D3D12ArkeHook::PrepareForSwapChainResize() noexcept {
+void D3D12Runtime::PrepareForSwapChainResize() noexcept {
     ID3D12Device*       preDev = nullptr;
     ID3D12CommandQueue* preQ   = nullptr;
     {
@@ -3289,6 +3505,7 @@ void D3D12ArkeHook::PrepareForSwapChainResize() noexcept {
     }
     if (!IsProcessTerminating()) {
         overlay::ImGuiOverlay::Instance().OnBeforeResize();
+        interop::InteropHost::Instance().NotifyBeforeResize();
         RenderDragonFrontend::Instance().OnBeforeResize();
         dxr::ActorGeometryCapture::Instance().ResetAllCaptures();
     }
@@ -3300,6 +3517,7 @@ void D3D12ArkeHook::PrepareForSwapChainResize() noexcept {
         if (mStateTracker != nullptr) {
             mStateTracker->DeferReleaseScaledResources();
             mStateTracker->DeferReleaseResources();
+            for (uint32_t ti = 0u; ti < 4u; ++ti) mStateTracker->TickDeferredReleases();
         }
         if (mStreamline != nullptr) {
             mStreamline->FreeViewportResources();
@@ -3307,7 +3525,7 @@ void D3D12ArkeHook::PrepareForSwapChainResize() noexcept {
     }
 }
 
-void D3D12ArkeHook::FinishSwapChainResize(IDXGISwapChain* self, UINT Width, UINT Height) noexcept {
+void D3D12Runtime::FinishSwapChainResize(IDXGISwapChain* self, UINT Width, UINT Height) noexcept {
     {
         std::lock_guard<std::mutex> lock(mMutex);
         // w64: Only erase stale RTV entries matching destroyed swapchain backbuffers;
@@ -3322,13 +3540,13 @@ void D3D12ArkeHook::FinishSwapChainResize(IDXGISwapChain* self, UINT Width, UINT
             }
         }
         mSwapchainBackbuffers.clear();
-        mArkeRgba16fTargets.clear();
+        mHdrRgba16fTargets.clear();
         g_PendingCamQueue.clear();
         g_RdNeedsCamDrain.store(true, std::memory_order_release);
-        mPendingResizeResetFrames = 6u;
+        mPendingResizeResetFrames = 8u;
         mResizeDiagLogFrames      = 10u;
         mResizeSkipLogFrames      = 30u;
-        SetResizeResetFramesRemaining(6u);
+        SetResizeResetFramesRemaining(8u);
         mRdSplicedThisFrame       = false;
         mFrameRes.colortex0       = nullptr;
         mFrameRes.colortex1       = nullptr;
@@ -3351,8 +3569,8 @@ void D3D12ArkeHook::FinishSwapChainResize(IDXGISwapChain* self, UINT Width, UINT
         if (self != nullptr) {
             Microsoft::WRL::ComPtr<IDXGISwapChain3> sc3;
             if (SUCCEEDED(self->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
-                if (mSwapChain != sc3.Get()) {
-                    mSwapChain = sc3.Get();
+                if (mSwapChain.Get() != sc3.Get()) {
+                    mSwapChain = sc3;
                 }
                 DXGI_SWAP_CHAIN_DESC1 scDesc1{};
                 if (SUCCEEDED(sc3->GetDesc1(&scDesc1))) {
@@ -3377,6 +3595,8 @@ void D3D12ArkeHook::FinishSwapChainResize(IDXGISwapChain* self, UINT Width, UINT
                 }
             }
         }
+        mLastSwapW             = outW;
+        mLastSwapH             = outH;
         mFrameRes.outputWidth  = outW;
         mFrameRes.outputHeight = outH;
         mResetDlssHistory      = true;
@@ -3384,12 +3604,12 @@ void D3D12ArkeHook::FinishSwapChainResize(IDXGISwapChain* self, UINT Width, UINT
         mGbufferSeenThisFrame  = false;
         mDlssEvaluatedThisFrame = false;
         g_HasLatchedGbufferCamera = false;
-        g_HasArkeRgba16fBurst  = false;
+        g_HasHdrRgba16fBurst  = false;
         g_ReloadCooldownFrames = 8u;
         g_PendingCamQueue.clear();
         if (mStateTracker != nullptr) {
-            mStateTracker->DeferReleaseScaledResources();
-            mStateTracker->DeferReleaseResources();
+            mStateTracker->DeferReleaseScaledResources(mRdSpliceFenceVal);
+            mStateTracker->DeferReleaseResources(mRdSpliceFenceVal);
         }
         mCaptureReadback.Reset();
         mCaptureReadbackBytes  = 0ull;
@@ -3410,11 +3630,34 @@ void D3D12ArkeHook::FinishSwapChainResize(IDXGISwapChain* self, UINT Width, UINT
     }
     // w77: Preserve world-space SHaRC cache across swapchain resize (keep RequestFullWorldReset ONLY in TriggerWorldReset).
     if (mStateTracker != nullptr) {
-        mStateTracker->DeferReleaseResources();
+        mStateTracker->DeferReleaseResources(mRdSpliceFenceVal);
     }
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookResizeBuffers(
+void D3D12Runtime::ApplySwapChainMaxFrameLatency(IDXGISwapChain* sc, uint32_t targetLat) noexcept {
+    if (!sc) return;
+    const uint32_t cl = std::clamp(targetLat, 1u, 3u);
+    Microsoft::WRL::ComPtr<IDXGISwapChain2> sc2;
+    if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc2))) || !sc2) return;
+    UINT cur = 0u; const HRESULT qHr = sc2->GetMaximumFrameLatency(&cur);
+    ScopedInternalGuard guard;
+    const HRESULT sHr = mOrigSetMaxFrameLatency ? mOrigSetMaxFrameLatency(sc2.Get(), cl) : sc2->SetMaximumFrameLatency(cl);
+    if (SUCCEEDED(sHr)) g_AppliedMaxFrameLatency.store(cl, std::memory_order_release);
+    char b[192]{}; std::snprintf(b, sizeof(b), "[SWAPCHAIN_LATENCY] apply cur=%u(0x%08X) -> target=%u hr=0x%08X", cur, static_cast<unsigned>(qHr), cl, static_cast<unsigned>(sHr));
+    D3D12Runtime::LogInfoLine(b);
+}
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookSetMaximumFrameLatency(IDXGISwapChain2* self, UINT MaxLatency) {
+    auto& hook = Instance();
+    if (g_InternalCallDepth > 0 || !hook.mOrigSetMaxFrameLatency) return hook.mOrigSetMaxFrameLatency ? hook.mOrigSetMaxFrameLatency(self, MaxLatency) : S_OK;
+    const uint32_t want = static_cast<uint32_t>(std::clamp(core::SettingsStore::Instance().Snapshot().maxFrameLatency, 1, 3));
+    const UINT eff = (want >= 2u && MaxLatency < want) ? want : MaxLatency;
+    const HRESULT hr = hook.mOrigSetMaxFrameLatency(self, eff);
+    if (SUCCEEDED(hr)) g_AppliedMaxFrameLatency.store(eff, std::memory_order_release);
+    static std::atomic<uint32_t> sCnt{ 0u };
+    if (sCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) { char b[160]{}; std::snprintf(b, sizeof(b), "[SWAPCHAIN_LATENCY] app=%u -> eff=%u hr=0x%08X", MaxLatency, eff, static_cast<unsigned>(hr)); D3D12Runtime::LogInfoLine(b); }
+    return hr;
+}
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookResizeBuffers(
     IDXGISwapChain* self,
     UINT            BufferCount,
     UINT            Width,
@@ -3427,14 +3670,21 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookResizeBuffers(
         return hook.mOrigResizeBuffers(self, BufferCount, Width, Height, NewFormat, SwapChainFlags);
     }
     hook.PrepareForSwapChainResize();
-    const HRESULT hr = hook.mOrigResizeBuffers(self, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+    const UINT effFlags = g_SwapChainAllowTearingApplied.load(std::memory_order_acquire) ? (SwapChainFlags | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : SwapChainFlags;
+    HRESULT hr = hook.mOrigResizeBuffers(self, BufferCount, Width, Height, NewFormat, effFlags);
+    if (FAILED(hr) && effFlags != SwapChainFlags) {
+        hr = hook.mOrigResizeBuffers(self, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+        if (SUCCEEDED(hr)) {
+            g_SwapChainAllowTearingApplied.store((SwapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u, std::memory_order_release);
+        }
+    }
     if (SUCCEEDED(hr)) {
         hook.FinishSwapChainResize(self, Width, Height);
     }
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookResizeBuffers1(
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookResizeBuffers1(
     IDXGISwapChain3* self,
     UINT             BufferCount,
     UINT             Width,
@@ -3449,7 +3699,14 @@ HRESULT STDMETHODCALLTYPE D3D12ArkeHook::HookResizeBuffers1(
         return hook.mOrigResizeBuffers1(self, BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
     }
     hook.PrepareForSwapChainResize();
-    const HRESULT hr = hook.mOrigResizeBuffers1(self, BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
+    const UINT effFlags = g_SwapChainAllowTearingApplied.load(std::memory_order_acquire) ? (SwapChainFlags | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : SwapChainFlags;
+    HRESULT hr = hook.mOrigResizeBuffers1(self, BufferCount, Width, Height, Format, effFlags, pCreationNodeMask, ppPresentQueue);
+    if (FAILED(hr) && effFlags != SwapChainFlags) {
+        hr = hook.mOrigResizeBuffers1(self, BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
+        if (SUCCEEDED(hr)) {
+            g_SwapChainAllowTearingApplied.store((SwapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u, std::memory_order_release);
+        }
+    }
     if (SUCCEEDED(hr)) {
         hook.FinishSwapChainResize(self, Width, Height);
     }
@@ -3461,43 +3718,103 @@ std::atomic<uint64_t> g_WorldResetEpoch{ 0ull };
 std::atomic<uint32_t> g_ResizeResetFramesMirror{ 0u };
 } // namespace
 
-uint32_t D3D12ArkeHook::ResizeResetFramesRemaining() noexcept {
+uint32_t D3D12Runtime::ResizeResetFramesRemaining() noexcept {
     return g_ResizeResetFramesMirror.load(std::memory_order_acquire);
 }
 
-void D3D12ArkeHook::SetResizeResetFramesRemaining(uint32_t frames) noexcept {
+void D3D12Runtime::SetResizeResetFramesRemaining(uint32_t frames) noexcept {
     g_ResizeResetFramesMirror.store(frames, std::memory_order_release);
 }
 
-uint64_t D3D12ArkeHook::WorldResetEpoch() noexcept {
+uint64_t D3D12Runtime::WorldResetEpoch() noexcept {
     return g_WorldResetEpoch.load(std::memory_order_acquire);
 }
 
-void D3D12ArkeHook::TriggerWorldReset(const char* reason) noexcept {
+void D3D12Runtime::ProcessPendingWorldResetOnRenderThread() noexcept {
+    const bool doWorldReset   = mPendingWorldReset.exchange(false, std::memory_order_acq_rel);
+    const bool doLegacyReload = mPendingLegacyReload.exchange(false, std::memory_order_acq_rel);
+    if (!doWorldReset && !doLegacyReload) {
+        return;
+    }
+    if (mRdSpliceFence != nullptr && mRdSpliceFenceEvent != nullptr) {
+        const uint64_t waitVal = mRdSpliceFenceVal;
+        if (waitVal > mRdSpliceFence->GetCompletedValue()) {
+            if (SUCCEEDED(mRdSpliceFence->SetEventOnCompletion(waitVal, mRdSpliceFenceEvent))) {
+                WaitForSingleObject(mRdSpliceFenceEvent, 1000u);
+            }
+        }
+    }
+    if (doLegacyReload) {
+        FlushCommandQueueIdle(mDevice, mCommandQueue);
+        if (mStreamline != nullptr) {
+            mStreamline->FreeViewportResources();
+        }
+        if (mStateTracker != nullptr) {
+            mStateTracker->DeferReleaseScaledResources();
+            mStateTracker->DeferReleaseResources();
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        mOpaqueDepthTex.Reset();
+        mOpaqueDepthW = 0u;
+        mOpaqueDepthH = 0u;
+        g_DeferredOpaqueDepths.clear();
+    }
+    if (doWorldReset) {
+        // Only reset render-thread-owned mPreActorDepth after splice fence drain on the render thread!
+        mPreActorDepth.Reset();
+    }
+}
+
+void D3D12Runtime::TriggerWorldReset(const char* reason) noexcept {
+    // Signal render thread to drain mRdSpliceFence and reset mPreActorDepth (never race on mRdSpliceFenceEvent off-thread!)
+    mPendingWorldReset.store(true, std::memory_order_release);
     WorldResetCallback cb;
     void (*logFn)(const char*) = nullptr;
     {
         std::lock_guard<std::mutex> lock(mMutex);
         mResetDlssHistory         = true;
         mPendingResizeResetFrames = 6u;
+        SetResizeResetFramesRemaining(6u);
+        if (mStateTracker != nullptr) mStateTracker->RequestVolumetricReset();
         mCamera.InvalidateHistory();
         g_PendingCamQueue.clear();
         g_RdNeedsCamDrain.store(true, std::memory_order_release);
         g_HasLatchedGbufferCamera = false;
+        mLastRgba16fToSrv         = nullptr;
+        g_DeferredOpaqueDepths.clear();
+        mFrameRes.colortex0       = nullptr;
+        mFrameRes.colortex1       = nullptr;
+        mFrameRes.colortex2       = nullptr;
+        mFrameRes.colortex3       = nullptr;
+        mFrameRes.colortex4       = nullptr;
+        mFrameRes.colortex5       = nullptr;
+        mFrameRes.colortex6       = nullptr;
+        mFrameRes.colortex7       = nullptr;
+        mFrameRes.depthtex0       = nullptr;
         cb                        = mWorldResetCb;
         logFn                     = mServices.logInfo;
     }
     g_WorldResetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
     dxr::ActorGeometryCapture::Instance().ResetAllCaptures();
+    RenderDragonFrontend::Instance().ResetTargets();
+    core::SettingsStore::Instance().SetSimpleFancyModeDetected(false);
     if (cb) {
         cb();
     }
+    const bool isMenuExit     = (reason != nullptr && std::strcmp(reason, "menu_exit") == 0);
+    const bool isTeleportJump = (reason != nullptr && std::strcmp(reason, "teleport_jump") == 0);
+    if (!isTeleportJump) {
+        interop::InteropHost::Instance().NotifyWorldReset(
+            isMenuExit ? -1 : core::SettingsStore::Instance().Telemetry().activeDimensionId
+        );
+    }
     if (logFn != nullptr) {
-        char wbuf[160]{};
-        std::snprintf(wbuf, sizeof(wbuf), "[WORLD_RESET] Cleared TLAS/SHaRC/voxel/actor state (%s)", reason ? reason : "unknown");
+        char wbuf[192]{};
+        std::snprintf(wbuf, sizeof(wbuf), "[WORLD_RESET] Cleared TLAS/SHaRC/voxel/actor state (%s%s)",
+                      reason ? reason : "unknown", isTeleportJump ? "; preserved BedrockLOD" : "");
         logFn(wbuf);
     }
 }
 
 
-} // namespace vanillart::hook
+} // namespace vibrantpt::hook

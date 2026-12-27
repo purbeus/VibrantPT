@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace vanillart {
+namespace vibrantpt {
 
 struct alignas(4) BridgeChunkVertex {
     float    position[3]{};
@@ -61,7 +61,7 @@ struct RuntimeDiagnostics {
     bool hooksInstalled        = false;
 };
 
-/// Isolates D3D12 / Streamline / DXR headers from LeviLamina's mc/_HeaderOutputPredefine.h.
+/// Isolates D3D12 / Streamline / DXR headers from legacy-loader's mc/_HeaderOutputPredefine.h.
 class RuntimeBridge {
 public:
     RuntimeBridge();
@@ -108,6 +108,7 @@ public:
     void UpdateDynamicEntity(uint64_t entityId, const float transform3x4[12], bool meshDirty);
     void RemoveDynamicEntity(uint64_t entityId);
     void UpdateEntityMotionBoxes(const BridgeEntityMotionBox* boxes, uint32_t count);
+    void SetDynamicEntityEmitters(const BridgeEmissiveLight* lights, uint32_t count);
     void LogCalibrationLine(const char* line) noexcept;
     void RecordStreamerMs(double ms) noexcept;
     void ResetWorldRenderState(const char* reason = "chunk_streamer") noexcept;
@@ -118,4 +119,4 @@ private:
     std::unique_ptr<Impl> mImpl;
 };
 
-} // namespace vanillart
+} // namespace vibrantpt

@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <wrl/client.h>
 
-namespace vanillart::hook {
+namespace vibrantpt::hook {
 
 struct RenderDragonFrameTargets {
     ID3D12Resource* gbuf0Uint16      = nullptr; // R16G16B16A16_UINT
@@ -31,25 +31,27 @@ struct RenderDragonFrameTargets {
     ID3D12GraphicsCommandList* forwardBeginCmdList        = nullptr;
     ID3D12GraphicsCommandList* forwardEndCmdList          = nullptr;
     ID3D12GraphicsCommandList* ssrCompositeCmdList        = nullptr;
+    ID3D12GraphicsCommandList* selectionOutlineCmdList    = nullptr;
     ID3D12Resource*            handDepth                  = nullptr;
     uint32_t                   forwardBeginBeforeState    = 0u;
     uint32_t                   forwardEndAfterState       = 0u;
+    uint32_t                   selectionOutlineEndAfterState = 0u;
     uint32_t        width              = 0u;
     uint32_t        height             = 0u;
     uint32_t        opaquePrepassDraws = 0u;
+    bool            gbufSeenThisFrame        = false;
+    bool            translucentSeenThisFrame = false;
+    bool            deferredHdrSeenThisFrame = false;
+    bool            preHudSeenThisFrame      = false;
 
+    // Same-frame liveness invariant: NEVER call ->GetDesc() on a cached ID3D12Resource* from a
+    // previous frame (Mojang frees MRTs on world switch / menu exit, causing DEP faults).
+    // Dimensions are already validated live during the current frame's OMSetRenderTargets.
     [[nodiscard]] bool HasOpaqueGBuffer() const noexcept {
-        if (!gbuf0Uint16 || !gbuf1Unorm8 || !gbuf2Fp16 || !opaqueDepth || width == 0u || height == 0u) {
-            return false;
-        }
-        const auto d0 = gbuf0Uint16->GetDesc();
-        const auto d1 = gbuf1Unorm8->GetDesc();
-        const auto d2 = gbuf2Fp16->GetDesc();
-        const auto dd = opaqueDepth->GetDesc();
-        return d0.Width == width && d0.Height == height &&
-               d1.Width == width && d1.Height == height &&
-               d2.Width == width && d2.Height == height &&
-               dd.Width == width && dd.Height == height;
+        return gbufSeenThisFrame &&
+               gbuf0Uint16 != nullptr && gbuf1Unorm8 != nullptr &&
+               gbuf2Fp16 != nullptr && opaqueDepth != nullptr &&
+               width > 0u && height > 0u;
     }
 };
 
@@ -97,13 +99,21 @@ public:
     [[nodiscard]] bool CurrentFrameHasForwardSplice() const noexcept { return mCurrentFrameHasForwardSplice.load(std::memory_order_relaxed); }
     [[nodiscard]] bool ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListMainOpaqueGbuf(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsCommandListActorPrepassOnOpaque(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsCommandListSelectionOutline(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool ShouldSkipDispatch(ID3D12GraphicsCommandList* cmdList, uint32_t gx, uint32_t gy, uint32_t gz) noexcept;
     [[nodiscard]] ID3D12PipelineState* ResolveNeutralPsoForDispatch(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState** outOrigPso = nullptr) noexcept;
-    [[nodiscard]] ID3D12PipelineState* ResolveCompanionPsoForDraw(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState** outOrigPso = nullptr) noexcept;
+    [[nodiscard]] ID3D12PipelineState* ResolveSelectionOutlinePso(ID3D12PipelineState* origPso) const noexcept;
     [[nodiscard]] bool IsGbufDoneCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsSsrCompositeCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsForwardBeginCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] uint32_t GetForwardEndAfterState(ID3D12GraphicsCommandList* cmdList) const noexcept;
 
     void OnPresent(uint32_t frameIndex) noexcept;
     void OnBeforeResize() noexcept;
+    // Resets ONLY locked target pointers + per-frame latches; intentionally preserves mRtvToResource /
+    // mDsvToResource / mKnownResources across world switches so reused MRT heaps re-lock on frame 1.
+    void ResetTargets() noexcept { OnBeforeResize(); }
     void ResetForMenuExit() noexcept;
 
     [[nodiscard]] RenderDragonFrameTargets Targets() const noexcept {
@@ -117,7 +127,7 @@ public:
     [[nodiscard]] const char* FrontendName() const noexcept override { return "RenderDragon-VV-D3D12"; }
     [[nodiscard]] bool IsInstalled() const noexcept override { return mEnabled && mLocked; }
     [[nodiscard]] ID3D12Device* Device() const noexcept override { return mDevice; }
-    [[nodiscard]] const abi::ArkeFrameResources& FrameResources() const noexcept override { return mFrameRes; }
+    [[nodiscard]] const abi::VibrantPtFrameResources& FrameResources() const noexcept override { return mFrameRes; }
     [[nodiscard]] uint32_t FrameIndex() const noexcept override { return mFrameIndex; }
 
 private:
@@ -135,8 +145,7 @@ private:
         UiKeep            = 8u,  // Exact UI* / UIText / Gameface digests (NEVER skipped across resize/menu)
         VvNeutralVolume       = 9u,  // VolumeScattering output pass -> swapped to deterministic (0,0,0,1) Neutral PSO on spliced frames
         VvNeutralExposure     = 10u, // LuminanceHistogram output pass -> swapped to deterministic 0.18f Neutral PSO on spliced frames
-        BeaconBeamOpaque      = 11u, // BeaconBeam.material.bin Opaque pass -> swapped to vivid HDR companion PS
-        BeaconBeamTransparent = 12u, // BeaconBeam.material.bin Transparent pass -> swapped to vivid HDR companion PS
+        SelectionOutline      = 11u, // w89: BlockSelectionOutline.material.bin -> companion HDR sentinel PS for dynamic-contrast outlines
     };
 
     static constexpr uint32_t kCmdSkipTableSize = 512u;
@@ -147,6 +156,7 @@ private:
         std::atomic<uint8_t>   omSkip{ 0u };      // 0=none, 1=shadow, 2=deadVv
         std::atomic<uint8_t>   psoSkip{ 0u };     // 0=unknown, 1=shadow, 2=deadVv, 3=forceAllow, 4=vvCompute, 9/10=neutral
         std::atomic<uint8_t>   isOpaqueMrt{ 0u }; // 1=main 3-MRT G-buffer + opaqueDepth bound on this cmdList
+        std::atomic<uint8_t>   hasBarrierOrDispatch{ 0u };
     };
 
     [[nodiscard]] CmdSkipEntry* FindOrInsertCmdEntry(ID3D12GraphicsCommandList* cmdList) noexcept;
@@ -154,6 +164,8 @@ private:
     void ClearCmdSkipTable() noexcept;
 
     std::atomic<bool>       mInitialized{ false };
+    std::atomic<void*>      mAtomOpaqueDepth{ nullptr }, mAtomTranslucentDepth{ nullptr }, mAtomGbuf0{ nullptr }, mAtomPreHudLdr{ nullptr }, mAtomDeferredHdr{ nullptr };
+    std::atomic<bool>       mAtomDepthRolesLocked{ false };
     bool                    mEnabled     = false;
     bool                    mPrimaryMode = false;
     bool                    mLocked      = false;
@@ -161,7 +173,7 @@ private:
     uint32_t                mLoggedH     = 0u;
     ID3D12Device*           mDevice      = nullptr;
     uint32_t                mFrameIndex  = 0u;
-    abi::ArkeFrameResources mFrameRes{};
+    abi::VibrantPtFrameResources mFrameRes{};
 
     mutable std::mutex       mMutex;
     RenderDragonFrameTargets mTargets{};
@@ -170,6 +182,9 @@ private:
     uint32_t                 mPostRtLogCount           = 0u;
     std::unordered_set<uint64_t>                   mLoggedPostRtKeys;
     std::unordered_set<ID3D12GraphicsCommandList*> mGbufDoneCmdLists;
+    std::unordered_set<ID3D12GraphicsCommandList*> mSsrCompositeCmdLists;
+    std::unordered_set<ID3D12GraphicsCommandList*> mForwardBeginCmdLists;
+    std::unordered_map<ID3D12GraphicsCommandList*, uint32_t> mForwardEndCmdLists;
     std::unordered_set<ID3D12GraphicsCommandList*> mShadowCandidateCmdLists;
     std::unordered_set<ID3D12GraphicsCommandList*> mDisqualifiedShadowCmdLists;
     std::unordered_set<ID3D12GraphicsCommandList*> mDeadVvCandidateCmdLists;
@@ -188,7 +203,6 @@ private:
     mutable std::atomic<uint32_t>                  mSkippedVvDispatches{ 0u };
     mutable std::atomic<uint32_t>                  mNeutralVolumeSwaps{ 0u };
     mutable std::atomic<uint32_t>                  mNeutralExposureSwaps{ 0u };
-    mutable std::atomic<uint32_t>                  mBeaconBeamSwaps{ 0u };
     mutable std::atomic<uint32_t>                  mOpaquePrepassDraws{ 0u };
     bool                                           mSkipVvComputeEnabled = true;
     std::atomic<uint32_t>                          mLoggedDispatchShapeCount{ 0u };
@@ -196,12 +210,13 @@ private:
     std::atomic<uint32_t>                          mClassifiedGfxPsos{ 0u };
     std::atomic<uint32_t>                          mClassifiedCsPsos{ 0u };
     std::atomic<uint32_t>                          mClassifiedActorPsos{ 0u };
+    std::atomic<uint64_t>                          mPsoMapVersion{ 1ull };
 
     mutable std::shared_mutex                                                     mPsoMutex;
     std::unordered_map<ID3D12PipelineState*, PsoClass>                            mPsoClasses;
     std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mNeutralPsoMap;
-    std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mBeaconPsoMap;
+    std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mSelectionPsoMap;
     std::array<CmdSkipEntry, kCmdSkipTableSize>    mCmdSkipTable{};
 };
 
-} // namespace vanillart::hook
+} // namespace vibrantpt::hook

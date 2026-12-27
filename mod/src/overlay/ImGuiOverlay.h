@@ -4,21 +4,22 @@
 #include <cstdint>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <mutex>
 #include <vector>
 #include <Windows.h>
 #include <wrl/client.h>
 
-namespace vanillart::overlay {
+namespace vibrantpt::overlay {
 
 /// In-game F8 D3D12 Dear ImGui Settings & Telemetry Overlay (Phase 1 Decoupling).
 /// Renders directly onto the DXGI swapchain backbuffer inside HookPresent and writes
-/// changes live to core::SettingsStore (vanillart_settings.json) with zero Arke shader reloads.
+/// changes live to core::SettingsStore (vibrantpt_settings.json) with zero RenderDragon shader reloads.
 class ImGuiOverlay {
 public:
     static ImGuiOverlay& Instance() noexcept;
 
     /// Lazily initializes ImGui D3D12 + Win32 WndProc hook and draws the overlay if visible.
-    /// Must be called inside D3D12ArkeHook's ScopedInternalGuard right before SwapChain::Present.
+    /// Must be called inside D3D12Runtime's ScopedInternalGuard right before SwapChain::Present.
     void RenderOnPresent(
         ID3D12Device*       device,
         ID3D12CommandQueue* cmdQueue,
@@ -31,9 +32,10 @@ public:
     /// Clean teardown on live mod unload (no-op when process is terminating under Alt-F4 Loader Lock).
     void Shutdown(bool processTerminating) noexcept;
 
-    [[nodiscard]] bool IsVisible() const noexcept { return mVisible.load(std::memory_order_relaxed); }
-    [[nodiscard]] bool IsMenuOpen() const noexcept { return mVisible.load(std::memory_order_relaxed); }
+    [[nodiscard]] bool IsVisible() const noexcept { return mVisible.load(std::memory_order_relaxed) || mLodVisible.load(std::memory_order_relaxed); }
+    [[nodiscard]] bool IsMenuOpen() const noexcept { return IsVisible(); }
     void SetVisible(bool visible) noexcept;
+    void SetLodVisible(bool visible) noexcept;
 
 private:
     ImGuiOverlay() = default;
@@ -41,7 +43,7 @@ private:
     bool EnsureWndProcLocked(IDXGISwapChain* swapChain);
     bool InitializeDx12Locked(ID3D12Device* device, ID3D12CommandQueue* cmdQueue, IDXGISwapChain* swapChain);
     bool EnsureAllocatorsLocked(IDXGISwapChain* swapChain);
-    void WaitForFenceValue(uint64_t val) noexcept;
+    bool WaitForFenceValue(uint64_t val, DWORD timeoutMs = 250u) noexcept;
     void DrawSettingsWindow();
 
     static LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -52,6 +54,7 @@ private:
         uint64_t                                       fenceValue = 0ull;
     };
 
+    std::mutex                                        mImGuiMutex;
     Microsoft::WRL::ComPtr<ID3D12Device>              mDevice;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue>        mQueue;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>      mSrvHeap;
@@ -67,10 +70,11 @@ private:
     float                                             mAppliedScale = 0.0f;
 
     HWND                                              mHwnd = nullptr;
-    WNDPROC                                           mOrigWndProc = nullptr;
+    std::atomic<WNDPROC>                              mOrigWndProc{ nullptr };
     bool                                              mInitialized = false;
     int                                               mAddedCursorShows = 0;
     std::atomic<bool>                                 mVisible{ false };
+    std::atomic<bool>                                 mLodVisible{ false };
 };
 
-} // namespace vanillart::overlay
+} // namespace vibrantpt::overlay

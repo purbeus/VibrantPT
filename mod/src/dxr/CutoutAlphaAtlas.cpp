@@ -10,7 +10,7 @@
 #include <wincodec.h>
 #include <windows.h>
 
-namespace vanillart::dxr {
+namespace vibrantpt::dxr {
 
 namespace {
 
@@ -207,6 +207,33 @@ void CutoutAlphaAtlas::InitializeFromHostExe(LogFn logFn) noexcept {
     mPackedMasks.assign(kWordsPerMask, 0xFFFFFFFFu);
     mMaskCount = 1u;
 
+    // Prefer shared active-pack cutout masks from priority-5 BedrockInjector.dll (BedrockHostApiV2)
+    // to eliminate duplicate .brarchive + WIC decoding and include active user resource packs!
+    if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+        if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV2>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV2"))) {
+            if (const BedrockHostApiV2* apiV2 = fn(BEDROCK_HOST_API_ABI_V2);
+                apiV2 != nullptr && apiV2->GetCutoutMaskBuffer != nullptr && apiV2->LookupCutoutMaskId != nullptr) {
+                const uint32_t* words = nullptr;
+                uint32_t wordCount = 0u, maskCount = 0u;
+                if (apiV2->GetCutoutMaskBuffer(&words, &wordCount, &maskCount) != 0 &&
+                    words != nullptr && wordCount >= kWordsPerMask && maskCount > 1u) {
+                    mPackedMasks.assign(words, words + wordCount);
+                    mMaskCount = maskCount;
+                    mHostApiV2 = apiV2;
+                    if (logFn != nullptr) {
+                        char buf[256]{};
+                        std::snprintf(buf, sizeof(buf),
+                                      "[CUTOUT_ATLAS] Adopted %u shared active-pack cutout masks (%u KB) from BedrockInjector.dll (zero duplicate decode)",
+                                      mMaskCount - 1u,
+                                      static_cast<uint32_t>((mPackedMasks.size() * sizeof(uint32_t) + 1023u) / 1024u));
+                        logFn(buf);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     const std::filesystem::path rpDir = FindResourcePacksDir();
     if (rpDir.empty()) return;
 
@@ -391,7 +418,12 @@ void CutoutAlphaAtlas::InitializeFromHostExe(LogFn logFn) noexcept {
 }
 
 uint32_t CutoutAlphaAtlas::LookupMaskId(std::string_view shortName) const noexcept {
-    if (shortName.empty() || mNameToMaskId.empty()) return 0u;
+    if (shortName.empty()) return 0u;
+    if (mHostApiV2 != nullptr && mHostApiV2->LookupCutoutMaskId != nullptr) {
+        std::string tmp(shortName);
+        return mHostApiV2->LookupCutoutMaskId(tmp.c_str());
+    }
+    if (mNameToMaskId.empty()) return 0u;
     std::string key(shortName);
     if (key.rfind("minecraft:", 0) == 0) key.erase(0, 10);
     if (key.rfind("waxed_", 0) == 0)     key.erase(0, 6);
@@ -459,9 +491,9 @@ uint32_t CutoutAlphaAtlas::LookupMaskId(std::string_view shortName) const noexce
 }
 
 void CutoutAlphaAtlas::EnsureGpuBuffer(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList) noexcept {
-    if (mGpuUploaded || device == nullptr || cmdList == nullptr) return;
+    if (mGpuUploaded.load(std::memory_order_acquire) || device == nullptr || cmdList == nullptr) return;
     std::lock_guard<std::mutex> lk(mMutex);
-    if (mGpuUploaded) return;
+    if (mGpuUploaded.load(std::memory_order_relaxed) && mUploadedWordCount == static_cast<uint32_t>(mPackedMasks.size())) return;
     if (mPackedMasks.empty()) {
         mPackedMasks.assign(kWordsPerMask, 0xFFFFFFFFu);
         mMaskCount = 1u;
@@ -482,22 +514,27 @@ void CutoutAlphaAtlas::EnsureGpuBuffer(ID3D12Device* device, ID3D12GraphicsComma
     desc.SampleDesc.Count = 1u;
     desc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
+    Microsoft::WRL::ComPtr<ID3D12Resource> newGpu;
+    Microsoft::WRL::ComPtr<ID3D12Resource> newUpload;
     if (FAILED(device->CreateCommittedResource(&hpDef, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&mGpuBuffer)))) {
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&newGpu)))) {
         return;
     }
     if (FAILED(device->CreateCommittedResource(&hpUp, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&mUploadBuffer)))) {
-        mGpuBuffer.Reset();
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&newUpload)))) {
         return;
     }
 
     void* mapped = nullptr;
     D3D12_RANGE rr{ 0u, 0u };
-    if (SUCCEEDED(mUploadBuffer->Map(0u, &rr, &mapped)) && mapped != nullptr) {
-        std::memcpy(mapped, mPackedMasks.data(), static_cast<size_t>(byteSize));
-        mUploadBuffer->Unmap(0u, nullptr);
+    if (FAILED(newUpload->Map(0u, &rr, &mapped)) || mapped == nullptr) {
+        return; // G-07: Abort upload if Map() fails — never copy uninitialized memory or mark uploaded
     }
+    std::memcpy(mapped, mPackedMasks.data(), static_cast<size_t>(byteSize));
+    newUpload->Unmap(0u, nullptr);
+
+    mGpuBuffer    = std::move(newGpu);
+    mUploadBuffer = std::move(newUpload);
 
     cmdList->CopyBufferRegion(mGpuBuffer.Get(), 0ull, mUploadBuffer.Get(), 0ull, byteSize);
     D3D12_RESOURCE_BARRIER b{};
@@ -509,7 +546,7 @@ void CutoutAlphaAtlas::EnsureGpuBuffer(ID3D12Device* device, ID3D12GraphicsComma
     cmdList->ResourceBarrier(1u, &b);
 
     mUploadedWordCount = static_cast<uint32_t>(mPackedMasks.size());
-    mGpuUploaded       = true;
+    mGpuUploaded.store(true, std::memory_order_release);
 }
 
 void CutoutAlphaAtlas::Shutdown() noexcept {
@@ -517,7 +554,7 @@ void CutoutAlphaAtlas::Shutdown() noexcept {
     mGpuBuffer.Reset();
     mUploadBuffer.Reset();
     mUploadedWordCount = 0u;
-    mGpuUploaded       = false;
+    mGpuUploaded.store(false, std::memory_order_release);
 }
 
-} // namespace vanillart::dxr
+} // namespace vibrantpt::dxr

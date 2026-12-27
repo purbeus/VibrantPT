@@ -9,7 +9,7 @@
 #include <vector>
 #include <wrl/client.h>
 
-namespace vanillart::dxr {
+namespace vibrantpt::dxr {
 
 struct ActorPsoLayout {
     uint32_t posSlot    = 0u;
@@ -95,7 +95,7 @@ public:
 private:
     ActorGeometryCapture() = default;
 
-    static constexpr uint32_t kBlasSlots = 3u;
+    static constexpr uint32_t kBlasSlots = 4u;
 
     Microsoft::WRL::ComPtr<ID3D12Device>        mDevice;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> mRootSig;
@@ -109,6 +109,7 @@ private:
 
     mutable std::shared_mutex                                   mPsoMutex;
     std::unordered_map<ID3D12PipelineState*, ActorPsoLayout>    mPsoLayouts;
+    std::atomic<uint64_t>                                       mPsoLayoutVersion{ 1ull };
 
     mutable std::shared_mutex                                   mCbvMutex;
     std::unordered_map<SIZE_T, D3D12_GPU_VIRTUAL_ADDRESS>       mCpuCbvMap;
@@ -119,8 +120,9 @@ private:
     };
     std::mutex                                                      mDrawsMutex;
     std::unordered_map<ID3D12GraphicsCommandList*, CmdListBucket>   mCmdListDraws;
+    std::vector<CapturedActorDraw>                                  mFrameDraws;
     std::atomic<uint32_t>                                           mFrameEpoch{ 1u };
     uint32_t                                                        mDiagLogCount = 0u;
 };
 
-} // namespace vanillart::dxr
+} // namespace vibrantpt::dxr

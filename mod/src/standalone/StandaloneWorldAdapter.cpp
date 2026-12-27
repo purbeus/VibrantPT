@@ -1,9 +1,11 @@
 #include "standalone/StandaloneWorldAdapter.h"
+#include "interop/BedrockHostApiV1.h"
 #include "standalone/StandaloneChunkStreamer.h"
+#include "interop/InteropHost.h"
 #include "core/BiomeAtmosphere.h"
 #include "core/CloudShapeStore.h"
 #include "core/SettingsStore.h"
-#include "hook/D3D12ArkeHook.h"
+#include "hook/D3D12Runtime.h"
 
 #include <MinHook.h>
 #include <Windows.h>
@@ -20,7 +22,7 @@
 #include "core/LogDir.h"
 #include <vector>
 
-namespace vanillart::standalone {
+namespace vibrantpt::standalone {
 
 namespace {
 
@@ -202,7 +204,7 @@ bool TryExtractCamera(
         if (out.fov > 3.2f) out.fov *= 0.0174532925f;
 
         // mWorldSpaceCamera often leaves scalar mFov/mAspectRatio/mZNear/mZFar zeroed;
-        // derive them directly from the validated perspective projection matrix (matching VanillaRTMod.cpp fallback).
+        // derive them directly from the validated perspective projection matrix (matching StandaloneEntry.cpp fallback).
         if (!std::isfinite(out.fov) || out.fov <= 0.15f || out.fov >= 3.1f) {
             const float derivedFov = 2.0f * std::atan(1.0f / std::max(std::abs(out.proj[5]), 1e-4f));
             out.fov = (std::isfinite(derivedFov) && derivedFov > 0.15f && derivedFov < 3.1f) ? derivedFov : 1.22173048f;
@@ -305,6 +307,32 @@ bool TryReadEnvironment(
         // Verified 1.26.7003.0 Dimension::mLevel (+0xC0) & ILevel::vtbl[133] (+0x428): int64_t(__fastcall*)(const void* level)
         const auto* level = *reinterpret_cast<const uint8_t* const*>(dim + st.dimLevel);
         if (level != nullptr) {
+            // Forward client Dimension*/ILevel* to priority-5 BedrockInjector.dll host runtime (zero competing hooks)
+            static const BedrockHostApiV1* sHostApi = nullptr;
+            static bool sHostQueried = false;
+            if (!sHostQueried) {
+                sHostQueried = true;
+                if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+                    if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV1>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV1"))) {
+                        sHostApi = fn(BEDROCK_HOST_API_ABI_V1);
+                    }
+                }
+            }
+            if (sHostApi != nullptr && sHostApi->NotifyActiveDimension != nullptr) {
+                static const void* sLastHostDim = nullptr;
+                static const void* sLastHostLvl = nullptr;
+                static int32_t     sLastHostDimId = -999;
+                if (dim != sLastHostDim || level != sLastHostLvl || outDimId != sLastHostDimId) {
+                    sLastHostDim   = dim;
+                    sLastHostLvl   = level;
+                    sLastHostDimId = outDimId;
+                    sHostApi->NotifyActiveDimension(
+                        const_cast<void*>(static_cast<const void*>(dim)),
+                        const_cast<void*>(static_cast<const void*>(level)),
+                        outDimId
+                    );
+                }
+            }
             using FnGetTime = int64_t(__fastcall*)(const void* level);
             void* const* lvlVtbl = *reinterpret_cast<void* const* const*>(level);
             if (lvlVtbl != nullptr && lvlVtbl[st.ilevelGetTimeVidx] != nullptr) {
@@ -381,6 +409,7 @@ void __fastcall DetourDimOnBlockChanged(
     int32_t bx = 0, by = 0, bz = 0;
     if (TryReadBlockPosSafe(pos, bx, by, bz)) {
         StandaloneChunkStreamer::Instance().NotifyBlockChanged(bx, by, bz);
+        interop::InteropHost::Instance().NotifyBlockChanged(bx, by, bz, src);
     }
 }
 
@@ -395,15 +424,15 @@ std::atomic<int32_t>     g_LrcPlayerOff{ -1 };
 std::atomic<uint32_t>    g_LrcPlayerProbeTries{ 0u };
 
 bool CheckActorAtNoSeh(const uint8_t* a, int32_t off, bool validatePages, float outAabb[6], float outPos[3], float& outYaw) noexcept {
-    if (validatePages && !vanillart::core::IsReadableUserMemory(a + off, 24u, 7u)) return false;
+    if (validatePages && !vibrantpt::core::IsReadableUserMemory(a + off, 24u, 7u)) return false;
     const auto* svc  = *reinterpret_cast<const float* const*>(a + off);
     const auto* aabb = *reinterpret_cast<const float* const*>(a + off + 8u);
     const auto* rot  = *reinterpret_cast<const float* const*>(a + off + 16u);
-    if (!vanillart::core::IsLikelyUserPtr(svc, 3u) || !vanillart::core::IsLikelyUserPtr(aabb, 3u) || !vanillart::core::IsLikelyUserPtr(rot, 3u)) return false;
+    if (!vibrantpt::core::IsLikelyUserPtr(svc, 3u) || !vibrantpt::core::IsLikelyUserPtr(aabb, 3u) || !vibrantpt::core::IsLikelyUserPtr(rot, 3u)) return false;
     if (validatePages) {
-        if (!vanillart::core::IsReadableUserMemory(svc, 12u, 3u) ||
-            !vanillart::core::IsReadableUserMemory(aabb, 24u, 3u) ||
-            !vanillart::core::IsReadableUserMemory(rot, 8u, 3u)) return false;
+        if (!vibrantpt::core::IsReadableUserMemory(svc, 12u, 3u) ||
+            !vibrantpt::core::IsReadableUserMemory(aabb, 24u, 3u) ||
+            !vibrantpt::core::IsReadableUserMemory(rot, 8u, 3u)) return false;
     }
     float p[3]{ svc[0], svc[1], svc[2] };
     float b[6]{ aabb[0], aabb[1], aabb[2], aabb[3], aabb[4], aabb[5] };
@@ -421,7 +450,7 @@ bool CheckActorAtNoSeh(const uint8_t* a, int32_t off, bool validatePages, float 
 }
 
 bool TryReadActorGeom(const void* actorPtr, const float camPos[3], float outAabb[6], float outPos[3], float& outYaw) noexcept {
-    if (!vanillart::core::IsLikelyUserPtr(actorPtr, 7u)) return false;
+    if (!vibrantpt::core::IsLikelyUserPtr(actorPtr, 7u)) return false;
     const auto* a = static_cast<const uint8_t*>(actorPtr);
     const int32_t cached = g_ActorCompOff.load(std::memory_order_acquire);
     if (cached >= 0) {
@@ -433,7 +462,7 @@ bool TryReadActorGeom(const void* actorPtr, const float camPos[3], float outAabb
     }
     if (g_ActorProbeAttempts.load(std::memory_order_relaxed) >= 64u) return false;
     g_ActorProbeAttempts.fetch_add(1u, std::memory_order_relaxed);
-    if (!vanillart::core::IsReadableUserMemory(a + 0x100, 0x390u, 7u)) return false;
+    if (!vibrantpt::core::IsReadableUserMemory(a + 0x100, 0x390u, 7u)) return false;
     for (int32_t off = 0x100; off <= 0x480; off += 8) {
         if (CheckActorAtNoSeh(a, off, true, outAabb, outPos, outYaw)) {
             const float rx = outPos[0] - camPos[0], rz = outPos[2] - camPos[2];
@@ -485,7 +514,7 @@ uint32_t TryCollectRawEntities(const void* dimPtr, const BedrockStructOffsets& s
     return rawCount;
 }
 
-void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffsets& st, const float camPos[3]) noexcept {
+void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffsets& st, const float camPos[3], int dimId) noexcept {
     if (g_Bridge == nullptr || dimPtr == nullptr || camPos == nullptr) return;
     struct PrevState { float x, y, z, yaw; };
     static std::unordered_map<uint64_t, PrevState> sGpuPrev;
@@ -496,7 +525,7 @@ void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffset
 
     // w81: Snapshot actor previous positions ONLY once per rendered GPU frame (when RenderDragonSplice consumes boxes),
     // preventing multi-tick preRenderUpdate calls from overwriting delta to ~0 before the GPU reads g_EntityMotionBoxes.
-    const uint64_t curGpuSeq = hook::D3D12ArkeHook::GetEntityMotionConsumedSeq();
+    const uint64_t curGpuSeq = hook::D3D12Runtime::GetEntityMotionConsumedSeq();
     if (curGpuSeq != sLastConsumedSeq) {
         sGpuPrev         = sLatest;
         sLastConsumedSeq = curGpuSeq;
@@ -509,6 +538,7 @@ void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffset
     struct MotCand { float d2; BridgeEntityMotionBox mb; };
     std::vector<EntCand> cands;
     std::vector<MotCand> mots;
+    std::vector<BridgeEmissiveLight> dynEmitters;
     std::unordered_set<uint64_t> seen;
     cands.reserve(64u);
     mots.reserve(128u);
@@ -560,6 +590,16 @@ void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffset
         }
         sLatest[eid] = PrevState{ cx, cy, cz, yaw };
 
+        if (dimId == 2 && dx >= 1.75f && dx <= 2.25f && dz >= 1.75f && dz <= 2.25f && dy >= 1.75f && dy <= 2.25f && dynEmitters.size() < 32u) {
+            BridgeEmissiveLight ecl{};
+            ecl.position[0] = std::floor(cx * 4.0f + 0.5f) * 0.25f;
+            ecl.position[1] = std::floor((cy + 0.35f) * 4.0f + 0.5f) * 0.25f;
+            ecl.position[2] = std::floor(cz * 4.0f + 0.5f) * 0.25f;
+            ecl.radius      = 18.0f;
+            ecl.radiance[0] = 14.0f; ecl.radiance[1] = 4.6f; ecl.radiance[2] = 17.0f;
+            ecl.blockTypeId = (1u << 24u);
+            dynEmitters.push_back(ecl);
+        }
         if (d2 <= 64.0f * 64.0f) {
             // w55: Armor stands (0.50x1.975, baby 0.25x0.9875) used by Actions & Stuff for shelf plushies get compact shadows (no 2m human wall silhouette!)
             const bool isArmorStand =
@@ -639,7 +679,7 @@ void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffset
             int32_t lpOff = g_LrcPlayerOff.load(std::memory_order_acquire);
             const auto* lrcB = static_cast<const uint8_t*>(lrcP);
             auto tryPtrAsLocalPlayer = [&](const void* candPtr) noexcept -> bool {
-                if (!vanillart::core::IsLikelyUserPtr(candPtr, 7u)) return false;
+                if (!vibrantpt::core::IsLikelyUserPtr(candPtr, 7u)) return false;
                 float b[6]{}, p[3]{}, y = 0.0f;
                 if (!CheckActorAtNoSeh(static_cast<const uint8_t*>(candPtr), compOff, true, b, p, y)) return false;
                 const float adx = b[3] - b[0], ady = b[4] - b[1], adz = b[5] - b[2];
@@ -651,11 +691,11 @@ void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffset
                 return true;
             };
             if (lpOff >= 0) {
-                if (vanillart::core::IsReadableUserMemory(lrcB + lpOff, 8u, 7u)) {
+                if (vibrantpt::core::IsReadableUserMemory(lrcB + lpOff, 8u, 7u)) {
                     lpFoundReal = tryPtrAsLocalPlayer(*reinterpret_cast<const void* const*>(lrcB + lpOff));
                 }
             } else if (g_LrcPlayerProbeTries.fetch_add(1u, std::memory_order_relaxed) < 120u) {
-                if (vanillart::core::IsReadableUserMemory(lrcB, 0x400u, 7u)) {
+                if (vibrantpt::core::IsReadableUserMemory(lrcB, 0x400u, 7u)) {
                     for (int32_t off = 0x08; off < 0x3F8; off += 8) {
                         const void* p0 = *reinterpret_cast<const void* const*>(lrcB + off);
                         if (tryPtrAsLocalPlayer(p0)) {
@@ -707,6 +747,7 @@ void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffset
         }
     }
     g_Bridge->UpdateEntityMotionBoxes(upMots.empty() ? nullptr : upMots.data(), static_cast<uint32_t>(upMots.size()));
+    g_Bridge->SetDynamicEntityEmitters(dynEmitters.empty() ? nullptr : dynEmitters.data(), static_cast<uint32_t>(dynEmitters.size()));
     if (cands.size() > 64u) {
         std::partial_sort(cands.begin(), cands.begin() + 64u, cands.end(), [](const EntCand& a, const EntCand& b) noexcept { return a.d2 < b.d2; });
         cands.resize(64u);
@@ -731,7 +772,7 @@ void SyncDynamicEntitiesStandalone(const void* dimPtr, const BedrockStructOffset
     }
 }
 
-void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfDay, float moonPhaseNorm, std::string_view biomeName = {}) noexcept {
+void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfDay, float moonPhaseNorm, std::string_view biomeName = {}, const float* camPosOpt = nullptr) noexcept {
     if (g_Bridge == nullptr) return;
     constexpr float kPi = 3.14159265359f;
     const float celAngle = timeOfDay * 2.0f * kPi;
@@ -776,7 +817,12 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
         sunDir[0] = -sx;
         sunDir[1] = -sy;
         sunDir[2] = -sz;
-        const float moonFade = smoothstepf(-0.06f, -0.20f, sy);
+        const auto mSnap = core::SettingsStore::Instance().Snapshot();
+        const uint32_t mPh = (mSnap.moonPhaseOverride >= 0)
+            ? static_cast<uint32_t>(mSnap.moonPhaseOverride & 7)
+            : (static_cast<uint32_t>(std::lround(std::clamp(moonPhaseNorm, 0.0f, 1.0f) * 8.0f)) & 7u);
+        static constexpr float kPhaseBright[8] = { 1.00f, 0.88f, 0.72f, 0.58f, 0.48f, 0.58f, 0.72f, 0.88f };
+        const float moonFade = smoothstepf(-0.06f, -0.20f, sy) * kPhaseBright[mPh];
         sunRad[0] = 0.09f * moonFade;
         sunRad[1] = 0.11f * moonFade;
         sunRad[2] = 0.18f * moonFade;
@@ -806,12 +852,26 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
 
     constexpr float kSunAngularRadiusRad = 0.00465f;
     g_Bridge->SetEnvironment(sunDir, kSunAngularRadiusRad, sunRad, envSunEl, skyZen, rain, skyHor, timeOfDay);
-    g_Bridge->SetMoonPhaseNorm(moonPhaseNorm);
 
     // Push BiomeAtmosphereStore + CloudShapeStore + todKeyframes + End Light Flash
     auto& biomeStore = core::BiomeArchetypeStore::Instance();
     auto& cloudStore = core::CloudShapeStore::Instance();
-    const core::VanillaRTSettings snapSettings = core::SettingsStore::Instance().Snapshot();
+    const core::VibrantPtSettings snapSettings = core::SettingsStore::Instance().Snapshot();
+    const uint32_t effMoonPh = (snapSettings.moonPhaseOverride >= 0)
+        ? static_cast<uint32_t>(snapSettings.moonPhaseOverride & 7)
+        : (static_cast<uint32_t>(std::lround(std::clamp(moonPhaseNorm, 0.0f, 1.0f) * 8.0f)) & 7u);
+    auto isColdStr = [](std::string_view bn) noexcept -> bool {
+        return bn.find("snow") != std::string_view::npos || bn.find("ice") != std::string_view::npos ||
+               bn.find("frozen") != std::string_view::npos || bn.find("taiga") != std::string_view::npos ||
+               bn.find("grove") != std::string_view::npos || bn.find("peaks") != std::string_view::npos ||
+               bn.find("tundra") != std::string_view::npos || bn.find("cold") != std::string_view::npos;
+    };
+    const uint32_t skySubCode =
+        (static_cast<uint32_t>(std::clamp(snapSettings.skyDitherMode, 0, 2)) & 3u) |
+        ((static_cast<uint32_t>(std::clamp(snapSettings.auroraMode, 0, 2)) & 3u) << 2u) |
+        ((isColdStr(biomeName) ? 1u : 0u) << 4u);
+    const float packedSkyMeta = (static_cast<float>(effMoonPh) / 8.0f) + (static_cast<float>(skySubCode) / 1024.0f);
+    g_Bridge->SetMoonPhaseNorm(packedSkyMeta);
     const int previewIdx      = snapSettings.biomePreviewOverride;
     const int cloudPreviewIdx = snapSettings.cloudPreviewOverride;
     const int profileCount    = biomeStore.Count();
@@ -848,7 +908,19 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
     float targetScaleXZ = 1.0f, targetWispy = 0.0f;
     core::GetCloudNoiseScaleAndWispy(usingCloudPreview ? cloudPreviewIdx : target.cloudNoiseType, targetScaleXZ, targetWispy);
 
-    static float sCloudWindPhase = 0.0f;
+    // v1.3 W2b: Smooth exponential temporal biome & cloud transitions (ported from legacy StandaloneEntry.cpp)
+    static core::BiomeAtmosphereProfile sBlended{};
+    static core::CloudShapePreset       sBlendedCloud{};
+    static float    sCloudScaleXZ    = 1.0f;
+    static float    sCloudWispy      = 0.0f;
+    static float    sCloudWindPhase  = 0.0f;
+    static bool     sAtmosInit       = false;
+    static int      sPrevDim         = -999;
+    static int      sPrevPreview     = -1;
+    static int      sPrevCloudPrev   = -1;
+    static uint64_t sPrevBiomeVer    = 0ull;
+    static uint64_t sPrevCloudVer    = 0ull;
+    static float    sPrevPos[3]{ 0.0f, 0.0f, 0.0f };
     static LARGE_INTEGER sPrevQpc{}, sFreqQpc{};
     LARGE_INTEGER nowQpc{};
     QueryPerformanceCounter(&nowQpc);
@@ -858,21 +930,93 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
         dt = std::clamp(static_cast<float>(static_cast<double>(nowQpc.QuadPart - sPrevQpc.QuadPart) / static_cast<double>(sFreqQpc.QuadPart)), 0.001f, 0.25f);
     }
     sPrevQpc = nowQpc;
-    sCloudWindPhase = std::fmod(sCloudWindPhase + dt * targetCloud.windSpeed * 0.05f, 4096.0f);
 
-    g_Bridge->SetCloudNoiseParams(targetScaleXZ, targetWispy);
+    const uint64_t curBiomeVer = biomeStore.Version();
+    const uint64_t curCloudVer = cloudStore.Version();
+    bool snap = !sAtmosInit || (dimId != sPrevDim) || (previewIdx != sPrevPreview) || (curBiomeVer != sPrevBiomeVer);
+    bool snapCloud = snap || (cloudPreviewIdx != sPrevCloudPrev) || (curCloudVer != sPrevCloudVer);
+    sPrevPreview   = previewIdx;
+    sPrevCloudPrev = cloudPreviewIdx;
+    sPrevBiomeVer  = curBiomeVer;
+    sPrevCloudVer  = curCloudVer;
+    if (camPosOpt != nullptr && sAtmosInit) {
+        const float dx = camPosOpt[0] - sPrevPos[0];
+        const float dy = camPosOpt[1] - sPrevPos[1];
+        const float dz = camPosOpt[2] - sPrevPos[2];
+        if ((dx * dx + dy * dy + dz * dz) > (64.0f * 64.0f)) {
+            snap = true;
+            snapCloud = true;
+        }
+    }
+    sPrevDim = dimId;
+    if (camPosOpt != nullptr) {
+        sPrevPos[0] = camPosOpt[0]; sPrevPos[1] = camPosOpt[1]; sPrevPos[2] = camPosOpt[2];
+    }
+
+    const float alpha = snap ? 1.0f : (1.0f - std::exp(-dt / 2.5f));
+    const float alphaCloud = snapCloud ? 1.0f : (usingCloudPreview ? (1.0f - std::exp(-dt / 0.15f)) : alpha);
+    sAtmosInit = true;
+    for (int i = 0; i < 3; ++i) {
+        sBlended.skyZenithTint[i]  = lerpf(sBlended.skyZenithTint[i],  target.skyZenithTint[i],  alpha);
+        sBlended.skyHorizonTint[i] = lerpf(sBlended.skyHorizonTint[i], target.skyHorizonTint[i], alpha);
+        sBlended.cloudTint[i]      = lerpf(sBlended.cloudTint[i],      target.cloudTint[i],      alphaCloud);
+        sBlended.fogColor[i]       = lerpf(sBlended.fogColor[i],       target.fogColor[i],       alpha);
+        sBlended.waterTint[i]      = lerpf(sBlended.waterTint[i],      target.waterTint[i],      alpha);
+        sBlended.ambientTint[i]    = lerpf(sBlended.ambientTint[i],    target.ambientTint[i],    alpha);
+    }
+    sBlended.ambientFloor = lerpf(sBlended.ambientFloor, target.ambientFloor, alpha);
+    for (int k = 0; k < 4; ++k) {
+        for (int i = 0; i < 3; ++i) {
+            sBlended.todKeyframes[k].skyTint[i] = lerpf(sBlended.todKeyframes[k].skyTint[i], target.todKeyframes[k].skyTint[i], alpha);
+            sBlended.todKeyframes[k].fogTint[i] = lerpf(sBlended.todKeyframes[k].fogTint[i], target.todKeyframes[k].fogTint[i], alpha);
+            sBlended.todKeyframes[k].sunTint[i] = lerpf(sBlended.todKeyframes[k].sunTint[i], target.todKeyframes[k].sunTint[i], alpha);
+        }
+        sBlended.todKeyframes[k].fogDensityMult   = lerpf(sBlended.todKeyframes[k].fogDensityMult,   target.todKeyframes[k].fogDensityMult,   alpha);
+        sBlended.todKeyframes[k].sunIntensityMult = lerpf(sBlended.todKeyframes[k].sunIntensityMult, target.todKeyframes[k].sunIntensityMult, alpha);
+    }
+    sBlended.cloudCoverage      = lerpf(sBlended.cloudCoverage,      target.cloudCoverage,      alphaCloud);
+    sBlended.cloudThickness     = lerpf(sBlended.cloudThickness,     target.cloudThickness,     alphaCloud);
+    sBlended.cloudAltitude      = lerpf(sBlended.cloudAltitude,      target.cloudAltitude,      alphaCloud);
+    sBlended.cloudUpperCoverage = lerpf(sBlended.cloudUpperCoverage, target.cloudUpperCoverage, alphaCloud);
+    sBlended.fogDensityScale    = lerpf(sBlended.fogDensityScale,    target.fogDensityScale,    alpha);
+    sBlended.groundMistDensity  = lerpf(sBlended.groundMistDensity,  target.groundMistDensity,  alpha);
+    sBlended.groundMistHeight   = lerpf(sBlended.groundMistHeight,   target.groundMistHeight,   alpha);
+    sBlended.waterClarityScale  = lerpf(sBlended.waterClarityScale,  target.waterClarityScale,  alpha);
+    sBlended.colorGradeTemp     = lerpf(sBlended.colorGradeTemp,     target.colorGradeTemp,     alpha);
+    sBlended.colorGradeSat      = lerpf(sBlended.colorGradeSat,      target.colorGradeSat,      alpha);
+    sCloudScaleXZ               = lerpf(sCloudScaleXZ,               targetScaleXZ,             alphaCloud);
+    sCloudWispy                 = lerpf(sCloudWispy,                 targetWispy,               alphaCloud);
+
+    sBlendedCloud.macroCumulusWeight  = lerpf(sBlendedCloud.macroCumulusWeight,  targetCloud.macroCumulusWeight,  alphaCloud);
+    sBlendedCloud.midClumpWeight      = lerpf(sBlendedCloud.midClumpWeight,      targetCloud.midClumpWeight,      alphaCloud);
+    sBlendedCloud.fineBreakupWeight   = lerpf(sBlendedCloud.fineBreakupWeight,   targetCloud.fineBreakupWeight,   alphaCloud);
+    sBlendedCloud.streakAnisotropy    = lerpf(sBlendedCloud.streakAnisotropy,    targetCloud.streakAnisotropy,    alphaCloud);
+    sBlendedCloud.verticalTaper       = lerpf(sBlendedCloud.verticalTaper,       targetCloud.verticalTaper,       alphaCloud);
+    sBlendedCloud.edgeBevel           = lerpf(sBlendedCloud.edgeBevel,           targetCloud.edgeBevel,           alphaCloud);
+    sBlendedCloud.selfShadowDepth     = lerpf(sBlendedCloud.selfShadowDepth,     targetCloud.selfShadowDepth,     alphaCloud);
+    sBlendedCloud.silverLiningSss     = lerpf(sBlendedCloud.silverLiningSss,     targetCloud.silverLiningSss,     alphaCloud);
+    sBlendedCloud.upperAltitudeOffset = lerpf(sBlendedCloud.upperAltitudeOffset, targetCloud.upperAltitudeOffset, alphaCloud);
+    sBlendedCloud.upperThickness      = lerpf(sBlendedCloud.upperThickness,      targetCloud.upperThickness,      alphaCloud);
+    sBlendedCloud.upperStreakWeight   = lerpf(sBlendedCloud.upperStreakWeight,   targetCloud.upperStreakWeight,   alphaCloud);
+    sBlendedCloud.upperOpacity        = lerpf(sBlendedCloud.upperOpacity,        targetCloud.upperOpacity,        alphaCloud);
+    sBlendedCloud.frontContrast       = lerpf(sBlendedCloud.frontContrast,       targetCloud.frontContrast,       alphaCloud);
+    sBlendedCloud.windSpeed           = lerpf(sBlendedCloud.windSpeed,           targetCloud.windSpeed,           alphaCloud);
+
+    sCloudWindPhase = std::fmod(sCloudWindPhase + dt * sBlendedCloud.windSpeed * 0.05f, 4096.0f);
+
+    g_Bridge->SetCloudNoiseParams(sCloudScaleXZ, sCloudWispy);
     const float cloudShape16[16] = {
-        targetCloud.macroCumulusWeight, targetCloud.midClumpWeight, targetCloud.fineBreakupWeight, targetCloud.streakAnisotropy,
-        targetCloud.verticalTaper, targetCloud.edgeBevel, targetCloud.selfShadowDepth, targetCloud.silverLiningSss,
-        targetCloud.upperAltitudeOffset, targetCloud.upperThickness, targetCloud.upperStreakWeight, targetCloud.upperOpacity,
-        sCloudWindPhase, targetCloud.frontContrast, snapSettings.cloudHorizonFade, 0.0f
+        sBlendedCloud.macroCumulusWeight, sBlendedCloud.midClumpWeight, sBlendedCloud.fineBreakupWeight, sBlendedCloud.streakAnisotropy,
+        sBlendedCloud.verticalTaper, sBlendedCloud.edgeBevel, sBlendedCloud.selfShadowDepth, sBlendedCloud.silverLiningSss,
+        sBlendedCloud.upperAltitudeOffset, sBlendedCloud.upperThickness, sBlendedCloud.upperStreakWeight, sBlendedCloud.upperOpacity,
+        sCloudWindPhase, sBlendedCloud.frontContrast, snapSettings.cloudHorizonFade, 0.0f
     };
     g_Bridge->SetCloudShape(cloudShape16);
 
-    float effZenithTint[3]{ target.skyZenithTint[0], target.skyZenithTint[1], target.skyZenithTint[2] };
-    float effHorizonTint[3]{ target.skyHorizonTint[0], target.skyHorizonTint[1], target.skyHorizonTint[2] };
-    float effFogColor[3]{ target.fogColor[0], target.fogColor[1], target.fogColor[2] };
-    float effFogDens = target.fogDensityScale;
+    float effZenithTint[3]{ sBlended.skyZenithTint[0], sBlended.skyZenithTint[1], sBlended.skyZenithTint[2] };
+    float effHorizonTint[3]{ sBlended.skyHorizonTint[0], sBlended.skyHorizonTint[1], sBlended.skyHorizonTint[2] };
+    float effFogColor[3]{ sBlended.fogColor[0], sBlended.fogColor[1], sBlended.fogColor[2] };
+    float effFogDens = sBlended.fogDensityScale;
     if (dimId == 0 && snapSettings.enableTodBiomeKeyframes) {
         const float wNoon     = smoothstepf(0.10f, 0.65f, sy);
         const float wMidnight = smoothstepf(-0.10f, -0.65f, sy);
@@ -882,7 +1026,7 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
         float skyM[3]{}, fogM[3]{};
         float fogDM = 0.0f;
         for (int k = 0; k < 4; ++k) {
-            const auto& kf = target.todKeyframes[k];
+            const auto& kf = sBlended.todKeyframes[k];
             for (int i = 0; i < 3; ++i) {
                 skyM[i] += kf.skyTint[i] * w[k];
                 fogM[i] += kf.fogTint[i] * w[k];
@@ -896,15 +1040,55 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
         }
         effFogDens = std::clamp(effFogDens * fogDM, 0.1f, 3.5f);
     }
+    // 1.2 Biome-Adaptive 5-Act Time-of-Day Color Script (purely multiplicative over each biome's user-tweakable palette)
+    if (dimId == 0 && snapSettings.renderType == 0 && snapSettings.enableTodColorScript && snapSettings.todColorScriptStr > 0.005f) {
+        const float csW   = std::clamp(snapSettings.todColorScriptStr, 0.0f, 1.5f) * (1.0f - 0.55f * rain);
+        const float riseW = smoothstepf(-0.15f, 0.15f, -sx);
+        const float wDawn = smoothstepf(-0.12f, 0.04f, sy) * (1.0f - smoothstepf(0.08f, 0.28f, sy)) * riseW;
+        const float wNoon = smoothstepf(0.22f, 0.58f, sy);
+        const float wGold = smoothstepf(-0.02f, 0.12f, sy) * (1.0f - smoothstepf(0.14f, 0.34f, sy)) * (1.0f - riseW);
+        const float wBlue = smoothstepf(-0.20f, -0.06f, sy) * (1.0f - smoothstepf(-0.04f, 0.08f, sy)) * (1.0f - riseW);
+        const float wNite = smoothstepf(-0.14f, -0.34f, sy);
+        const float wSum  = std::max(wDawn + wNoon + wGold + wBlue + wNite, 1e-4f);
+        static constexpr float kActZen[5][3] = {
+            { 0.88f, 1.06f, 1.12f }, { 0.98f, 1.02f, 1.04f }, { 1.16f, 0.94f, 0.84f },
+            { 0.92f, 0.82f, 1.26f }, { 0.82f, 0.98f, 1.14f }
+        };
+        static constexpr float kActHor[5][3] = {
+            { 1.08f, 1.06f, 0.96f }, { 1.00f, 1.02f, 1.00f }, { 1.24f, 0.96f, 0.78f },
+            { 1.12f, 0.84f, 1.20f }, { 0.84f, 1.04f, 1.12f }
+        };
+        const float aw[5] = { wDawn / wSum, wNoon / wSum, wGold / wSum, wBlue / wSum, wNite / wSum };
+        for (int i = 0; i < 3; ++i) {
+            float zM = 0.0f, hM = 0.0f;
+            for (int a = 0; a < 5; ++a) { zM += kActZen[a][i] * aw[a]; hM += kActHor[a][i] * aw[a]; }
+            effZenithTint[i]  *= lerpf(1.0f, zM, std::min(csW, 1.0f));
+            effHorizonTint[i] *= lerpf(1.0f, hM, std::min(csW, 1.0f));
+            effFogColor[i]    *= lerpf(1.0f, 0.5f * (zM + hM), std::min(csW * 0.75f, 1.0f));
+        }
+    }
+
+    auto isNoRainBiome = [](std::string_view bn) noexcept -> bool {
+        return bn.find("desert") != std::string_view::npos ||
+               bn.find("badlands") != std::string_view::npos ||
+               bn.find("mesa") != std::string_view::npos ||
+               bn.find("savanna") != std::string_view::npos ||
+               bn.find("snow") != std::string_view::npos ||
+               bn.find("ice") != std::string_view::npos ||
+               bn.find("frozen") != std::string_view::npos ||
+               bn.find("grove") != std::string_view::npos ||
+               bn.find("jagged_peaks") != std::string_view::npos;
+    };
+    const float rainWetLevel = (dimId == 0 && !isNoRainBiome(biomeName)) ? rain : 0.0f;
 
     const float packed28[28] = {
-        effZenithTint[0], effZenithTint[1], effZenithTint[2], rain,
+        effZenithTint[0], effZenithTint[1], effZenithTint[2], rainWetLevel,
         effHorizonTint[0], effHorizonTint[1], effHorizonTint[2], static_cast<float>(dimId),
-        target.cloudCoverage, target.cloudThickness, target.cloudAltitude, target.cloudUpperCoverage,
-        target.cloudTint[0], target.cloudTint[1], target.cloudTint[2], 0.0f,
+        sBlended.cloudCoverage, sBlended.cloudThickness, sBlended.cloudAltitude, sBlended.cloudUpperCoverage,
+        sBlended.cloudTint[0], sBlended.cloudTint[1], sBlended.cloudTint[2], 0.0f,
         effFogColor[0], effFogColor[1], effFogColor[2], effFogDens,
-        target.waterTint[0], target.waterTint[1], target.waterTint[2], target.waterClarityScale,
-        target.groundMistDensity, target.groundMistHeight, target.colorGradeTemp, target.colorGradeSat
+        sBlended.waterTint[0], sBlended.waterTint[1], sBlended.waterTint[2], sBlended.waterClarityScale,
+        sBlended.groundMistDensity, sBlended.groundMistHeight, sBlended.colorGradeTemp, sBlended.colorGradeSat
     };
     g_Bridge->SetBiomeAtmosphere(packed28);
 
@@ -940,10 +1124,11 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
             } else if (t < 0.42f) {
                 const float u = t - 0.10f;
                 flashIntensity = skyBurstGlow = 1.0f - 0.18f * std::sin(u * 28.0f) * std::exp(-u * 4.0f);
-            } else if (t < 2.40f) {
-                const float u = t - 0.42f;
-                flashIntensity = std::exp(-u * 2.4f);
-                skyBurstGlow   = std::exp(-u * 1.5f);
+            } else if (t < 3.00f) {
+                const float u     = t - 0.42f;
+                const float taper = 1.0f - smoothstepf(1.50f, 3.00f, t);
+                flashIntensity = std::exp(-u * 1.95f) * taper;
+                skyBurstGlow   = std::exp(-u * 1.25f) * (taper * taper);
             } else {
                 sFlashActive = false;
             }
@@ -999,12 +1184,15 @@ bool TryReadViewRenderDataSafe(const void* renderObj, const BedrockStructOffsets
     }
 }
 
-std::atomic<int> g_RenderRotLogs{ 0 };
-float            g_LastRenderFwd[3]{ 0.0f, 0.0f, 0.0f };
+std::atomic<int>  g_RenderRotLogs{ 0 };
+float             g_LastRenderFwd[3]{ 0.0f, 0.0f, 0.0f };
+std::atomic<bool> g_ProvisionalUnseenPe{ false };
+std::atomic<bool> g_ProvisionalArmed{ true };
 
 void OnRenderCameraBegin(void* lrcSelf, const void* renderObj, CamExtract& outPreCe, bool& outHasPre) noexcept {
     outHasPre = false;
     if (g_Bridge == nullptr || renderObj == nullptr) return;
+    if (!g_ProvisionalArmed.load(std::memory_order_acquire)) return;
     bool isShadow = false;
     float vdPos[3]{}, vdTgt[3]{};
     if (!TryReadViewRenderDataSafe(renderObj, g_Structs, isShadow, vdPos, vdTgt) || isShadow) {
@@ -1084,6 +1272,30 @@ void HandleCameraUpdate(const char* srcTag, void* lrcSelf, const void* fallbackP
     CamExtract ce{};
     CamDiag diag{};
     if (TryExtractCamera(fallbackPtr, worldCam, g_Structs, ce, g_WarnedCam ? nullptr : &diag)) {
+        int dimId = 0;
+        float rain = 0.0f, thunder = 0.0f, tod = 0.25f, moon = 0.0f;
+        void* chunkSrc = nullptr;
+        const bool envOk = TryReadEnvironment(lrcSelf, g_Structs, dimId, rain, thunder, tod, moon, chunkSrc);
+
+        // S-03: On an unseen PE, require finite camera + plausible FOV [0.2..2.8] + dim 0..2 before arming.
+        if (g_ProvisionalUnseenPe.load(std::memory_order_acquire) && !g_ProvisionalArmed.load(std::memory_order_acquire)) {
+            const bool camPlausible =
+                IsFinite3(ce.pos) &&
+                std::isfinite(ce.fov) && ce.fov >= 0.2f && ce.fov <= 2.8f &&
+                std::isfinite(ce.aspect) && ce.aspect >= 0.25f && ce.aspect <= 6.0f &&
+                envOk && dimId >= 0 && dimId <= 2;
+            if (!camPlausible) {
+                return;
+            }
+            if (!g_ProvisionalArmed.exchange(true, std::memory_order_acq_rel) && g_Log != nullptr) {
+                char abuf[192]{};
+                std::snprintf(abuf, sizeof(abuf),
+                    "[StandaloneWorldAdapter] Unseen PE sanity gate PASSED (fov=%.3f dim=%d); arming live world hooks.",
+                    ce.fov, dimId);
+                g_Log(abuf);
+            }
+        }
+
         CamRingEntry entry{};
         entry.ce = ce;
         float tpos[3]{};
@@ -1103,14 +1315,10 @@ void HandleCameraUpdate(const char* srcTag, void* lrcSelf, const void* fallbackP
         }
         if (!g_RenderMatchActive.load(std::memory_order_acquire)) {
             g_Bridge->UpdateCamera(ce.view, ce.proj, ce.pos, ce.nearP, ce.farP, ce.fov, ce.aspect, ce.depthInverted);
-        g_LatestCamYaw.store(std::atan2(-ce.view[2], -ce.view[10]), std::memory_order_relaxed);
+            g_LatestCamYaw.store(std::atan2(-ce.view[2], -ce.view[10]), std::memory_order_relaxed);
         }
         g_WorldActive.store(true, std::memory_order_release);
 
-        int dimId = 0;
-        float rain = 0.0f, thunder = 0.0f, tod = 0.25f, moon = 0.0f;
-        void* chunkSrc = nullptr;
-        TryReadEnvironment(lrcSelf, g_Structs, dimId, rain, thunder, tod, moon, chunkSrc);
         if (chunkSrc != nullptr) {
             StandaloneChunkStreamer::Instance().SetFallbackChunkSource(chunkSrc);
         }
@@ -1120,8 +1328,8 @@ void HandleCameraUpdate(const char* srcTag, void* lrcSelf, const void* fallbackP
         std::string liveBiome = StandaloneChunkStreamer::Instance().SampleBiomeName(ce.pos);
         if (!liveBiome.empty()) { sLastValidBiome = liveBiome; }
         else if (!sLastValidBiome.empty()) { liveBiome = sLastValidBiome; }
-        PushEnvironmentToBridge(dimId, rain, thunder, tod, moon, liveBiome);
-        SyncDynamicEntitiesStandalone(TryReadDimPtrSafe(lrcSelf, g_Structs.lrcDimension), g_Structs, ce.pos);
+        PushEnvironmentToBridge(dimId, rain, thunder, tod, moon, liveBiome, ce.pos);
+        SyncDynamicEntitiesStandalone(TryReadDimPtrSafe(lrcSelf, g_Structs.lrcDimension), g_Structs, ce.pos, dimId);
 
         if ((g_CamFrameCount % 600u) == 0u && g_Log != nullptr) {
             char buf[320]{};
@@ -1183,7 +1391,7 @@ void HandleCameraUpdate(const char* srcTag, void* lrcSelf, const void* fallbackP
         void* chunkSrc = nullptr;
         TryReadEnvironment(self, g_Structs, dimId, rain, thunder, tod, moon, chunkSrc);
         const std::string scBio = StandaloneChunkStreamer::Instance().SampleBiomeName(ce.pos);
-        PushEnvironmentToBridge(dimId, rain, thunder, tod, moon, scBio);
+        PushEnvironmentToBridge(dimId, rain, thunder, tod, moon, scBio, ce.pos);
 
         if ((g_CamFrameCount % 600u) == 0u && g_Log != nullptr) {
             char buf[224]{};
@@ -1298,17 +1506,30 @@ bool StandaloneWorldAdapter::Install(
     g_Structs = mStructs;
     g_Log     = logFn;
 
-    if (!mOffsetsVerified) {
+    const bool provisional = (!mOffsetsVerified && offsets.IsProvisionalUnseenPe());
+    g_ProvisionalUnseenPe.store(provisional, std::memory_order_release);
+    g_ProvisionalArmed.store(!provisional, std::memory_order_release);
+
+    if (!mOffsetsVerified && !provisional) {
         if (logFn) {
             char buf[256]{};
             std::snprintf(
                 buf, sizeof(buf),
-                "[StandaloneWorldAdapter] Host %s offsetsVerified=false; skipping Stage 1 hooks safely (sigscan logged to %%TEMP%%\\vanillart_sigscan.log)",
+                "[StandaloneWorldAdapter] Host %s offsetsVerified=false; skipping Stage 1 hooks safely (sigscan logged to vibrantpt_sigscan.log)",
                 offsets.HostPeKey().c_str()
             );
             logFn(buf);
         }
         return false;
+    }
+    if (provisional && logFn) {
+        char buf[256]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            "[StandaloneWorldAdapter] Host %s unseen PE provisional hooks installed; awaiting finite camera/FOV/dim gate before arming.",
+            offsets.HostPeKey().c_str()
+        );
+        logFn(buf);
     }
 
     InstallDetour(
@@ -1367,4 +1588,4 @@ void StandaloneWorldAdapter::Uninstall() noexcept {
     mBridge  = nullptr;
 }
 
-} // namespace vanillart::standalone
+} // namespace vibrantpt::standalone

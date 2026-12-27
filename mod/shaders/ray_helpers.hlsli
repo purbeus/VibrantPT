@@ -1,5 +1,5 @@
-#ifndef VANILLART_RAY_HELPERS_HLSLI
-#define VANILLART_RAY_HELPERS_HLSLI
+#ifndef VIBRANTPT_RAY_HELPERS_HLSLI
+#define VIBRANTPT_RAY_HELPERS_HLSLI
 
 #include "contract_abi.hlsli"
 
@@ -22,7 +22,7 @@ static const float3 kMatFallbackAlbedo[64] = {
     float3(0.09, 0.09, 0.11), // 6: Deepslate / blackstone / obsidian / basalt
     float3(0.30, 0.30, 0.29), // 7: Stone bricks
     float3(0.26, 0.26, 0.26), // 8: Stone / cobble / andesite / tuff
-    float3(0.36, 0.22, 0.10), // 9: Oak / birch / bamboo planks / chests
+    float3(0.36, 0.22, 0.10), // 9: Oak planks / chests / barrels
     float3(0.20, 0.13, 0.07), // 10: Logs / bark
     float3(0.68, 0.22, 0.10), // 11: Raw / fresh copper
     float3(0.66, 0.58, 0.34), // 12: Sand / sandstone / end_stone
@@ -78,11 +78,11 @@ static const float3 kMatFallbackAlbedo[64] = {
     // 58..59: Nether / red sand
     float3(0.58, 0.20, 0.07), // 58: Red sand / red sandstone
     float3(0.26, 0.07, 0.07), // 59: Netherrack / nether bricks
-    // 60..63: Reserved
-    float3(0.32, 0.30, 0.28),
-    float3(0.32, 0.30, 0.28),
-    float3(0.32, 0.30, 0.28),
-    float3(0.32, 0.30, 0.28)
+    // 60..63: Bamboo wood, Birch wood, Mud bricks/packed mud, Dark prismarine/sculk
+    float3(0.66, 0.56, 0.16), // 60: Bamboo wood (planks, mosaic, stripped bamboo, hay)
+    float3(0.60, 0.52, 0.32), // 61: Birch wood (pale tan planks/stairs/slabs)
+    float3(0.46, 0.34, 0.24), // 62: Packed mud / mud bricks
+    float3(0.10, 0.28, 0.28)  // 63: Dark prismarine / sculk
 };
 
 float3 GetMaterialFallbackAlbedo(uint matId, uint instFlags) {
@@ -91,6 +91,20 @@ float3 GetMaterialFallbackAlbedo(uint matId, uint instFlags) {
         if ((instFlags & 2u) != 0u) return kMatFallbackAlbedo[2];
     }
     return kMatFallbackAlbedo[min(matId, 63u)];
+}
+
+// Decodes active resource-pack + biome-tinted RGB15 packed in uv.y (>= 3.5) by StandaloneChunkStreamer (zero ABI change).
+float3 DecodePackVertexAlbedo(float2 uv, float3 fallbackAlbedo) {
+    if (uv.y >= 3.5) {
+        uint pk = uint(floor(uv.y)) - 4u;
+        float3 srgb = float3(
+            float((pk >> 10u) & 31u) * (1.0 / 31.0),
+            float((pk >> 5u)  & 31u) * (1.0 / 31.0),
+            float( pk         & 31u) * (1.0 / 31.0)
+        );
+        return clamp(SrgbToLinear(srgb), 0.02, 0.99);
+    }
+    return fallbackAlbedo;
 }
 
 bool IsFoliageMaterial(uint hitInstanceFlags) {
@@ -146,9 +160,10 @@ float EvalProceduralCutoutAlpha(float2 uv, float3 hitWorldPos, bool hasRealAtlas
         g_CutoutAlphaMasks.GetDimensions(wordCount, stride);
         uint maxMasks = wordCount >> 3u;
         if (maskId > 0u && maskId < maxMasks) {
-            float2 luv = saturate(float2(frac(uv.x), uv.y));
-            uint   ix  = min(uint(floor(luv.x * 16.0)), 15u);
-            uint   iy  = min(uint(floor(luv.y * 16.0)), 15u);
+            float  luvV = (uv.y >= 3.5) ? frac(uv.y) : uv.y;
+            float2 luv  = saturate(float2(frac(uv.x), luvV));
+            uint   ix   = min(uint(floor(luv.x * 16.0)), 15u);
+            uint   iy   = min(uint(floor(luv.y * 16.0)), 15u);
             uint   w   = g_CutoutAlphaMasks[maskId * 8u + (iy >> 1u)];
             uint   bit = ((iy & 1u) * 16u) + ix;
             return ((w >> bit) & 1u) != 0u ? 1.0 : 0.0;
@@ -156,7 +171,8 @@ float EvalProceduralCutoutAlpha(float2 uv, float3 hitWorldPos, bool hasRealAtlas
         return 1.0;
     }
     if (uv.x >= 1.5) {
-        float2 luv = saturate(float2(uv.x - 2.0, uv.y));
+        float  luvV = (uv.y >= 3.5) ? frac(uv.y) : uv.y;
+        float2 luv  = saturate(float2(uv.x - 2.0, luvV));
         uint   ix  = min(uint(floor(luv.x * 16.0)), 15u);
         uint   iy  = min(uint(floor(luv.y * 16.0)), 15u);
         int3   blk = int3(floor(hitWorldPos));
@@ -209,7 +225,9 @@ float TraceShadowVisibility(
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(g_SceneTLAS, flags, instanceMask, ray);
 
-    while (q.Proceed()) {
+    uint cutoutSteps = 0u;
+    while (cutoutSteps < 64u && q.Proceed()) {
+        ++cutoutSteps;
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             float  candT = q.CandidateTriangleRayT();
             float2 uv    = FetchHitUV(
@@ -258,7 +276,9 @@ float TraceLocalShadowVisibility(
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(g_SceneTLAS, flags, instanceMask, ray);
 
-    while (q.Proceed()) {
+    uint cutoutSteps = 0u;
+    while (cutoutSteps < 64u && q.Proceed()) {
+        ++cutoutSteps;
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             float  candT = q.CandidateTriangleRayT();
             float2 uv    = FetchHitUV(
@@ -284,7 +304,7 @@ float TraceLocalShadowVisibility(
     return (q.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
 }
 
-// Milestone 4: Two-query sequential first-hit tinted shadow traversal (CONTRACT.md �4.7: single live RayQuery)
+// Milestone 4: Two-query sequential first-hit tinted shadow traversal (CONTRACT.md §4.7: single live RayQuery)
 float3 DecodeTransmissiveTint(uint tintId) {
     static const float3 kTintPalette[20] = {
         float3(0.68, 0.90, 0.98), // 0: Water (crystal aqua light transmission >= 0.85 luma)
@@ -311,6 +331,80 @@ float3 DecodeTransmissiveTint(uint tintId) {
     return kTintPalette[min(tintId, 19u)];
 }
 
+// Soft physical sun shadow ray with translucent grass/foliage transmission (~0.18..0.26 tinted transmission
+// through grass blades & leaves; solid walls, terrain & structural cutouts still cast 100% opaque shadows!).
+float3 TraceSoftFoliageShadowVisibility(
+    float3 origin,
+    float3 dir,
+    float  tMin,
+    float  tMax,
+    uint   instanceMask,
+    bool   hasRealAtlas
+) {
+    RayDesc ray;
+    ray.Origin    = origin;
+    ray.Direction = dir;
+    ray.TMin      = tMin;
+    ray.TMax      = tMax;
+
+    const uint flags = RAY_FLAG_CULL_BACK_FACING_TRIANGLES |
+                       RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
+    RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(g_SceneTLAS, flags, instanceMask, ray);
+
+    float3 foliageTrans = float3(1.0, 1.0, 1.0);
+    uint   foliageHits  = 0u;
+    uint   cutoutSteps  = 0u;
+    while (cutoutSteps < 64u && q.Proceed()) {
+        ++cutoutSteps;
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            float  candT  = q.CandidateTriangleRayT();
+            uint   instId = q.CandidateInstanceID();
+            uint   primId = q.CandidatePrimitiveIndex();
+            float2 uv     = FetchHitUV(instId, primId, q.CandidateTriangleBarycentrics());
+            // Distant upright cross-quad flora (>26m) is sub-pixel: skip cleanly
+            if (uv.x >= 1.5 && uv.x < 2099.5 && candT > 26.0) {
+                continue;
+            }
+            const bool isStructuralCutout = (uv.x >= 4095.5);
+            if (!isStructuralCutout && ((uv.x >= 2099.5 && uv.x < 4095.5) || uv.x <= -2.5) && candT > 44.0) {
+                // Far porous canopy leaves: partial soft shadow transmission (solid shadow after 3 layers)
+                foliageTrans *= float3(0.20, 0.25, 0.16);
+                ++foliageHits;
+                if (foliageHits >= 3u) {
+                    q.CommitNonOpaqueTriangleHit();
+                    break;
+                }
+                continue;
+            }
+            float3 candW = g_CameraPos.xyz + origin + dir * candT;
+            if (EvalProceduralCutoutAlpha(uv, candW, hasRealAtlas) >= 0.5) {
+                if (isStructuralCutout) {
+                    // Doors, trapdoors, copper grates: 100% solid opaque shadow
+                    q.CommitNonOpaqueTriangleHit();
+                    break;
+                }
+                // Grass, ferns, flowers & leaves: physically plausible foliage-tinted translucent transmission (~0.18..0.26)
+                uint instFlags = g_InstanceMetadata[instId].instanceFlags;
+                uint matId     = FetchHitMaterialId(instId, primId);
+                float3 fAlb    = DecodePackVertexAlbedo(uv, GetMaterialFallbackAlbedo(matId, instFlags));
+                float3 layerT  = lerp(float3(0.18, 0.23, 0.17), clamp(fAlb * 0.50, 0.10, 0.32), 0.42);
+                foliageTrans  *= layerT;
+                ++foliageHits;
+                if (foliageHits >= 3u) {
+                    q.CommitNonOpaqueTriangleHit();
+                    break;
+                }
+            }
+        }
+    }
+
+    if (q.CommittedStatus() != COMMITTED_NOTHING) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    return foliageTrans;
+}
+
 float3 TraceTintedShadowVisibility(
     float3 origin,
     float3 dir,
@@ -319,8 +413,8 @@ float3 TraceTintedShadowVisibility(
     uint   opaqueMask,
     bool   hasRealAtlas
 ) {
-    float opaqueVis = TraceShadowVisibility(origin, dir, tMin, tMax, opaqueMask, hasRealAtlas);
-    if (opaqueVis <= 0.0) {
+    float3 baseVis = TraceSoftFoliageShadowVisibility(origin, dir, tMin, tMax, opaqueMask, hasRealAtlas);
+    if (max(baseVis.r, max(baseVis.g, baseVis.b)) <= 1e-4) {
         return 0.0;
     }
 
@@ -334,7 +428,9 @@ float3 TraceTintedShadowVisibility(
                        RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qTrans;
     qTrans.TraceRayInline(g_SceneTLAS, flags, RAY_MASK_WATER, ray);
-    while (qTrans.Proceed()) {
+    uint transSteps = 0u;
+    while (transSteps < 64u && qTrans.Proceed()) {
+        ++transSteps;
         if (qTrans.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             qTrans.CommitNonOpaqueTriangleHit();
             break;
@@ -348,9 +444,9 @@ float3 TraceTintedShadowVisibility(
             qTrans.CommittedTriangleBarycentrics()
         );
         uint tintId = (uv.x < -0.5) ? (uint)round(-uv.x) : 0u;
-        return DecodeTransmissiveTint(tintId);
+        return baseVis * DecodeTransmissiveTint(tintId);
     }
-    return 1.0;
+    return baseVis;
 }
 
 bool TraceClosestHitOpaque(
@@ -395,13 +491,13 @@ bool TraceClosestHitOpaque(
     }
     uint instFlags = g_InstanceMetadata[instId].instanceFlags;
     uint matId     = FetchHitMaterialId(instId, q.CommittedPrimitiveIndex());
-    float3 fallbackAlbedo = GetMaterialFallbackAlbedo(matId, instFlags);
+    float3 fallbackAlbedo = DecodePackVertexAlbedo(uv, GetMaterialFallbackAlbedo(matId, instFlags));
 
     outHit.valid         = true;
     outHit.t             = q.CommittedRayT();
     outHit.worldPos      = origin + dir * outHit.t;
     outHit.worldNormal   = worldNormal;
-    outHit.albedo        = (hasRealAtlas && uv.x >= 0.0 && uv.x < 1.5 && uv.y >= 0.0)
+    outHit.albedo        = (hasRealAtlas && uv.x >= 0.0 && uv.x < 1.5 && uv.y >= 0.0 && uv.y < 3.5)
         ? clamp(SrgbToLinear(g_BlockAtlas.SampleLevel(g_PointClamp, uv, 0).rgb), 0.02, 0.99)
         : fallbackAlbedo;
     outHit.instanceFlags = (instFlags & 0xFFu) | ((matId & 0xFFu) << 8u);
@@ -428,7 +524,9 @@ bool TraceClosestHit(
     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(g_SceneTLAS, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, instanceMask, ray);
 
-    while (q.Proceed()) {
+    uint cutoutSteps = 0u;
+    while (cutoutSteps < 64u && q.Proceed()) {
+        ++cutoutSteps;
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             float  candT = q.CandidateTriangleRayT();
             float2 uv    = FetchHitUV(
@@ -476,7 +574,7 @@ bool TraceClosestHit(
     th             = (th ^ (th >> 13u)) * 1274126177u;
     float tNoise   = float((th ^ (th >> 16u)) & 0xFFu) * (1.0 / 255.0);
 
-    float3 fallbackAlbedo = GetMaterialFallbackAlbedo(matId, instFlags);
+    float3 fallbackAlbedo = DecodePackVertexAlbedo(uv, GetMaterialFallbackAlbedo(matId, instFlags));
     if (matId != 2u && (matId < 15u || matId > 20u)) {
         fallbackAlbedo *= (0.90 + 0.20 * tNoise);
     }
@@ -485,7 +583,7 @@ bool TraceClosestHit(
     outHit.t             = q.CommittedRayT();
     outHit.worldPos      = origin + dir * outHit.t;
     outHit.worldNormal   = worldNormal;
-    outHit.albedo        = (hasRealAtlas && uv.x >= 0.0 && uv.x < 1.5 && uv.y >= 0.0)
+    outHit.albedo        = (hasRealAtlas && uv.x >= 0.0 && uv.x < 1.5 && uv.y >= 0.0 && uv.y < 3.5)
         ? clamp(SrgbToLinear(g_BlockAtlas.SampleLevel(g_PointClamp, uv, 0).rgb), 0.02, 0.99)
         : fallbackAlbedo;
     outHit.instanceFlags = (instFlags & 0xFFu) | ((matId & 0xFFu) << 8u);
@@ -571,4 +669,4 @@ float TraceEmitterBlockOpaqueVis(EmissiveLight l, float3 originRel, float3 L, fl
     return TraceOpaqueShadowVisibility(originRel, L, 0.01, tMax, instanceMask);
 }
 
-#endif // VANILLART_RAY_HELPERS_HLSLI
+#endif // VIBRANTPT_RAY_HELPERS_HLSLI

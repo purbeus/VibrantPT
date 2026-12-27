@@ -1,5 +1,5 @@
-#ifndef VANILLART_CONTRACT_ABI_HLSLI
-#define VANILLART_CONTRACT_ABI_HLSLI
+#ifndef VIBRANTPT_CONTRACT_ABI_HLSLI
+#define VIBRANTPT_CONTRACT_ABI_HLSLI
 
 // ============================================================================
 // CONTRACT.md §2.3 Material & Emissive Flags
@@ -57,6 +57,13 @@ static const uint TEXEL_CACHE_FLAG_ENTITY_SELF_SHADOW = (1u << 16u);
 static const uint TEXEL_CACHE_FLAG_HALF_RATE_GI     = (1u << 17u);
 static const uint TEXEL_CACHE_FLAG_HAS_FORWARD_HDR  = (1u << 18u);
 static const uint TEXEL_CACHE_FLAG_FREEZE_SHARC_WRITES = (1u << 19u);
+static const uint TEXEL_CACHE_FLAG_PHYSICAL_ATMO       = (1u << 20u);
+static const uint TEXEL_CACHE_FLAG_VALLEY_MIST         = (1u << 21u);
+static const uint TEXEL_CACHE_FLAG_ALPENGLOW           = (1u << 22u);
+static const uint TEXEL_CACHE_FLAG_CLOUD_SHADOWS       = (1u << 23u);
+static const uint TEXEL_CACHE_FLAG_LOD_WATER_REFL      = (1u << 24u);
+static const uint TEXEL_CACHE_FLAG_DISTANT_TERRAIN_SHD = (1u << 25u);
+static const uint TEXEL_CACHE_FLAG_PRE_DLSS_SKY_PAD    = (1u << 26u);
 
 // ============================================================================
 // CONTRACT.md §4.2 Shared Structs (32 bytes each)
@@ -268,4 +275,4 @@ uint FetchHitMaterialId(uint instanceId, uint primIndex) {
     return (g_ChunkVertices.Load(v0Off + 20u) >> 24u) & 0xFFu;
 }
 
-#endif // VANILLART_CONTRACT_ABI_HLSLI
+#endif // VIBRANTPT_CONTRACT_ABI_HLSLI

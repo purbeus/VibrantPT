@@ -6,12 +6,13 @@
 #endif
 #include <Windows.h>
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 
-namespace vanillart::style {
+namespace vibrantpt::style {
 
 namespace {
 
@@ -58,7 +59,7 @@ bool ExtractJsonFloat(const std::string& text, const std::string& key, float& ou
     while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos]))) ++pos;
     char* endPtr = nullptr;
     const float v = std::strtof(text.c_str() + pos, &endPtr);
-    if (endPtr == text.c_str() + pos) return false;
+    if (endPtr == text.c_str() + pos || !std::isfinite(v)) return false;
     out = v;
     return true;
 }
@@ -99,7 +100,9 @@ void ParseFlatFloatMap(const std::string& objBody, std::unordered_map<std::strin
         char* endPtr = nullptr;
         const float v = std::strtof(objBody.c_str() + vPos, &endPtr);
         if (endPtr != objBody.c_str() + vPos) {
-            outMap[k] = v;
+            if (std::isfinite(v)) {
+                outMap[k] = v;
+            }
             pos = static_cast<size_t>(endPtr - objBody.c_str());
         } else {
             pos = vPos + 1;
@@ -114,11 +117,25 @@ bool IsSafeRelativePath(const std::string& rel) noexcept {
     return true;
 }
 
+bool IsValidPackId(const std::string& id) noexcept {
+    if (id.empty() || id.size() > 48u) return false;
+    for (unsigned char c : id) {
+        if (!std::isalnum(c) && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+std::string ToLowerAscii(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
 } // namespace
 
 StylePackManager& StylePackManager::Instance() noexcept {
-    static StylePackManager sInstance;
-    return sInstance;
+    static StylePackManager* sInstance = new StylePackManager();
+    return *sInstance;
 }
 
 void StylePackManager::ResolveDirectoriesLocked() noexcept {
@@ -151,6 +168,12 @@ std::filesystem::path StylePackManager::SdkDirectory() const noexcept {
 
 bool StylePackManager::ParsePackJson(const std::filesystem::path& jsonPath, StylePackInfo& outInfo, std::string& outErr) const noexcept {
     try {
+        std::error_code szEc;
+        const auto fSz = std::filesystem::file_size(jsonPath, szEc);
+        if (szEc || fSz == 0u || fSz > 262144u) {
+            outErr = "Invalid or oversized pack.json (>256KB): " + jsonPath.string();
+            return false;
+        }
         std::ifstream ifs(jsonPath, std::ios::in | std::ios::binary);
         if (!ifs.is_open()) {
             outErr = "Failed to open " + jsonPath.string();
@@ -170,6 +193,10 @@ bool StylePackManager::ParsePackJson(const std::filesystem::path& jsonPath, Styl
         outInfo.folderPath = jsonPath.parent_path();
         if (!ExtractJsonString(text, "id", outInfo.id) || outInfo.id.empty()) {
             outInfo.id = outInfo.folderPath.filename().string();
+        }
+        if (!IsValidPackId(outInfo.id)) {
+            outErr = "Rejected invalid or overlong pack id (>48 chars or illegal chars): " + outInfo.id;
+            return false;
         }
         if (!ExtractJsonString(text, "name", outInfo.name) || outInfo.name.empty()) {
             outInfo.name = outInfo.id;
@@ -239,6 +266,8 @@ void StylePackManager::ScanPacks() noexcept {
     std::error_code ec;
     if (!mPacksDir.empty() && std::filesystem::exists(mPacksDir, ec) && std::filesystem::is_directory(mPacksDir, ec)) {
         std::vector<StylePackInfo> discovered;
+        std::unordered_map<std::string, bool> seenIds;
+        seenIds["vibrantpt_core"] = true;
         for (const auto& entry : std::filesystem::directory_iterator(mPacksDir, ec)) {
             if (!entry.is_directory(ec)) continue;
             const auto jsonPath = entry.path() / L"pack.json";
@@ -246,6 +275,14 @@ void StylePackManager::ScanPacks() noexcept {
             StylePackInfo info{};
             std::string err;
             if (ParsePackJson(jsonPath, info, err)) {
+                const std::string lowerId = ToLowerAscii(info.id);
+                if (seenIds.find(lowerId) != seenIds.end()) {
+                    const std::string dupErr = "Rejected duplicate pack id: " + info.id;
+                    mLastError = dupErr;
+                    core::AsyncLogger::Instance().LogCalibration(("[STYLE_PACK] WARN: " + dupErr).c_str());
+                    continue;
+                }
+                seenIds[lowerId] = true;
                 discovered.push_back(std::move(info));
             } else {
                 mLastError = err;
@@ -279,20 +316,24 @@ bool StylePackManager::LoadSlotShader(
     }
     const auto fullPath = pack.folderPath / std::filesystem::path(rel);
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(fullPath, ec)) {
-        outErr = "Missing shader file: " + rel;
+    const auto canonBase = std::filesystem::weakly_canonical(pack.folderPath, ec);
+    const auto canonFile = std::filesystem::weakly_canonical(fullPath, ec);
+    const auto relCheck  = std::filesystem::relative(canonFile, canonBase, ec);
+    if (ec || relCheck.empty() || relCheck.wstring().rfind(L"..", 0) == 0u || !std::filesystem::is_regular_file(canonFile, ec)) {
+        outErr = "Rejected missing or escaped shader file: " + rel;
         return false;
     }
-    const std::string ext = fullPath.extension().string();
+    // S-10: Always inspect and open the canonicalized path canonFile (never the uncanonicalized fullPath)
+    const std::string ext = canonFile.extension().string();
     if (_stricmp(ext.c_str(), ".cso") == 0 || _stricmp(ext.c_str(), ".dxil") == 0) {
-        std::ifstream ifs(fullPath, std::ios::binary | std::ios::ate);
+        std::ifstream ifs(canonFile, std::ios::binary | std::ios::ate);
         if (!ifs.is_open()) { outErr = "Cannot open " + rel; return false; }
         const std::streamsize sz = ifs.tellg();
-        if (sz < 64) { outErr = "Invalid DXIL/CSO size (<64B): " + rel; return false; }
+        if (sz < 64 || sz > (4 * 1024 * 1024)) { outErr = "Invalid DXIL/CSO size (64B..4MB): " + rel; return false; }
         ifs.seekg(0, std::ios::beg);
         outBytes.resize(static_cast<size_t>(sz));
         ifs.read(reinterpret_cast<char*>(outBytes.data()), sz);
-        if (std::memcmp(outBytes.data(), "DXBC", 4u) != 0) {
+        if (!ifs || std::memcmp(outBytes.data(), "DXBC", 4u) != 0) {
             outBytes.clear();
             outErr = "Invalid DXBC header in " + rel;
             return false;
@@ -303,7 +344,7 @@ bool StylePackManager::LoadSlotShader(
     return false;
 }
 
-bool StylePackManager::ActivatePack(const std::string& packId, core::VanillaRTSettings& settings) noexcept {
+bool StylePackManager::ActivatePack(const std::string& packId, core::VibrantPtSettings& settings) noexcept {
     std::lock_guard<std::mutex> lock(mMutex);
     if (mPacks.empty()) {
         // Ensure core pack exists
@@ -348,8 +389,10 @@ bool StylePackManager::ActivatePack(const std::string& packId, core::VanillaRTSe
         settings.skyDitherSize            = st.skyDitherSize;
 
         // Step 3: Apply optional overrides map
-        for (const auto& [k, v] : target->overrides) {
-            if (k == "sunIntensity" || k == "sunBrightness") settings.sunBrightness = v;
+        for (const auto& [k, rawV] : target->overrides) {
+            if (!std::isfinite(rawV)) continue;
+            const float v = std::clamp(rawV, -4.0f, 16.0f);
+            if (k == "sunIntensity" || k == "sunBrightness") settings.sunBrightness = std::clamp(v, 0.0f, 4.0f);
             else if (k == "ambientScale" || k == "ambientFloorScale") settings.ambientFloorScale = v;
             else if (k == "giBounceStrength") settings.giBounceStrength = v;
             else if (k == "fogDensity" || k == "distFogDensity") settings.distFogDensity = v;
@@ -368,7 +411,7 @@ bool StylePackManager::ActivatePack(const std::string& packId, core::VanillaRTSe
             else if (k == "colorTemp") settings.colorTemp = v;
             else if (k == "colorTint") settings.colorTint = v;
             else if (k == "vignetteStrength") settings.vignetteStrength = v;
-            else if (k == "toneMapMode") settings.toneMapMode = static_cast<int>(v);
+            else if (k == "toneMapMode") settings.toneMapMode = std::clamp(static_cast<int>(v), 0, 2);
             else if (k == "purkinjeStrength") settings.purkinjeStrength = v;
             else if (k == "starGlareStrength") settings.starGlareStrength = v;
             else if (k == "blocklightWarmth" || k == "blocklightR") settings.blocklightR = v;
@@ -393,7 +436,7 @@ bool StylePackManager::ActivatePack(const std::string& packId, core::VanillaRTSe
     return true;
 }
 
-bool StylePackManager::ReloadActivePack(core::VanillaRTSettings& settings) noexcept {
+bool StylePackManager::ReloadActivePack(core::VibrantPtSettings& settings) noexcept {
     const std::string curId = ActivePackId();
     ScanPacks();
     return ActivatePack(curId, settings);
@@ -424,4 +467,4 @@ std::vector<uint8_t> StylePackManager::GetShaderBytecode(StyleShaderSlot slot) c
     return mSlotBytecodes[static_cast<size_t>(slot)];
 }
 
-} // namespace vanillart::style
+} // namespace vibrantpt::style

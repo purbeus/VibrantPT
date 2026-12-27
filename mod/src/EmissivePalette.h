@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace vanillart {
+namespace vibrantpt {
 
 struct RevoxEmitterSpec {
     float srgb[3]{};
@@ -37,11 +37,11 @@ inline RevoxEmitterSpec LookupRevoxEmitter(
 
     // Redstone BEFORE generic lamp/torch
     if (has("redstone_lamp"))  return { { 1.00f, 0.70f, 0.40f }, 22.0f, false };
-    if (has("redstone_torch")) return { { 1.00f, 0.05f, 0.05f }, 16.0f, true  };
+    if (has("redstone_torch")) return { { 1.00f, 0.05f, 0.05f }, 18.0f, true  };
     if (has("redstone_block")) return { { 1.00f, 0.05f, 0.05f }, 20.0f, false };
     if (has("redstone_ore"))   return { { 1.00f, 0.05f, 0.05f }, 16.0f, false };
     if (has("redstone_wire") || has("repeater") || has("comparator")) {
-        return { { 1.00f, 0.05f, 0.05f }, 5.0f, true };
+        return { { 1.00f, 0.05f, 0.05f }, 13.0f, true };
     }
 
     // Lantern / Torch / Fire / Campfire / Jack o'Lantern
@@ -50,11 +50,11 @@ inline RevoxEmitterSpec LookupRevoxEmitter(
     if (has("lantern"))                                return { { 1.00f, 0.60f, 0.05f }, 22.0f, true  };
     if (has("torch"))                                  return { { 1.00f, 0.60f, 0.05f }, 20.0f, true  };
     if (has("campfire"))                               return { { 1.00f, 0.55f, 0.10f }, 20.0f, true  };
-    if (has("fire"))                                   return { { 1.00f, 0.55f, 0.10f }, 23.0f, true  };
+    if (has("fire"))                                   return { { 1.00f, 0.58f, 0.10f }, 24.0f, true  };
 
     // Lava / Magma / Glowstone / Shroomlight / Furnaces / Copper Bulb
-    if (has("lava_cauldron"))          return { { 1.00f, 0.35f, 0.10f }, 20.0f, false };
-    if (has("lava"))                   return { { 1.00f, 0.35f, 0.10f }, 24.0f, false };
+    if (has("lava_cauldron"))          return { { 1.00f, 0.49f, 0.08f }, 21.0f, false };
+    if (has("lava"))                   return { { 1.00f, 0.49f, 0.08f }, 24.0f, false };
     if (has("magma"))                  return { { 0.90f, 0.40f, 0.05f }, 17.0f, false };
     if (has("glowstone"))              return { { 1.00f, 0.60f, 0.40f }, 22.0f, false };
     if (has("shroomlight"))            return { { 1.00f, 0.50f, 0.20f }, 22.0f, false };
@@ -68,11 +68,12 @@ inline RevoxEmitterSpec LookupRevoxEmitter(
     // End / Beacon / Conduit / Portal / Amethyst / Nether
     if (has("beacon"))         return { { 0.35f, 1.00f, 0.95f }, 24.0f, false };
     if (has("conduit"))        return { { 0.60f, 0.95f, 1.00f }, 16.0f, true  };
-    if (has("end_rod"))        return { { 1.00f, 0.90f, 0.85f }, 12.5f, true  };
-    if (has("end_portal"))     return { { 0.70f, 1.00f, 0.80f }, 10.0f, false };
-    if (has("ender_chest"))    return { { 0.70f, 1.00f, 0.80f },  9.5f, false };
-    if (has("dragon_egg"))     return { { 0.50f, 0.05f, 0.60f }, 15.0f, true  };
-    if (has("chorus_flower"))  return { { 1.00f, 0.65f, 1.00f }, 18.0f, true  };
+    if (has("end_rod"))        return { { 0.96f, 0.90f, 1.00f }, 16.5f, true  };
+    if (has("end_gateway"))    return { { 0.62f, 0.92f, 1.00f }, 14.0f, false };
+    if (has("end_portal"))     return { { 0.68f, 1.00f, 0.86f }, 14.0f, false };
+    if (has("ender_chest"))    return { { 0.70f, 1.00f, 0.80f }, 10.5f, false };
+    if (has("dragon_egg"))     return { { 0.68f, 0.12f, 0.95f }, 16.0f, true  };
+    if (has("chorus_flower"))  return { { 0.92f, 0.55f, 1.00f }, 14.0f, true  };
     if (has("respawn_anchor") || has("portal")) return { { 0.55f, 0.15f, 1.00f }, 16.0f, false };
     if (has("crying_obsidian")) return { { 0.55f, 0.15f, 1.00f }, 12.0f, false };
     if (has("amethyst"))       return { { 0.75f, 0.45f, 1.00f }, 10.0f, true  };
@@ -115,4 +116,4 @@ inline RevoxEmitterSpec LookupRevoxEmitter(
     };
 }
 
-} // namespace vanillart
+} // namespace vibrantpt

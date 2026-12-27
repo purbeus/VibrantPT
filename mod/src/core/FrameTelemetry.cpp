@@ -1,12 +1,13 @@
 #include "core/FrameTelemetry.h"
 #include "core/AsyncLogger.h"
 #include "core/LogDir.h"
+#include "overlay/ImGuiOverlay.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 
-namespace vanillart::core {
+namespace vibrantpt::core {
 
 namespace {
 
@@ -23,8 +24,8 @@ double DeltaMs(UINT64 tStart, UINT64 tEnd, double invFreqMs) noexcept {
 } // namespace
 
 FrameTelemetry& FrameTelemetry::Instance() noexcept {
-    static FrameTelemetry sInstance;
-    return sInstance;
+    static FrameTelemetry* sInstance = new FrameTelemetry();
+    return *sInstance;
 }
 
 void FrameTelemetry::ReleaseCachedVramAdapter() noexcept {
@@ -177,7 +178,7 @@ void FrameTelemetry::StartBenchCaptureDelayed(uint32_t frameCount, float delaySe
     } else {
         char logDir[MAX_PATH]{};
         DWORD n = GetLogDirA(MAX_PATH, logDir);
-        mBenchCsvPath = (n > 0u) ? (std::string(logDir, n) + "vanillart_bench.csv") : "vanillart_bench.csv";
+        mBenchCsvPath = (n > 0u) ? (std::string(logDir, n) + "vibrantpt_bench.csv") : "vibrantpt_bench.csv";
     }
     mBenchRows.clear();
     mBenchRows.reserve(mBenchTargetFrames);
@@ -197,8 +198,8 @@ void FrameTelemetry::FlushBenchmarkCsv() noexcept {
     csv.reserve(mBenchRows.size() * 220u + 512u);
     csv += "frame,present_ms,total_vpt_gpu_ms,unpack_ms,actor_skin_ms,tlas_ms,trans_unpack_ms,"
            "b0_ms,b1_b3_ms,b4v_ms,b4a_ms,b4b_ms,rayquery_ms,dlss_rr_ms,c2_trans_ms,"
-           "hdr_blit_ms,glass_ms,post_ms,prehud_ms,mojang_pre_ms,mojang_fwd_ms,present_wait_ms,"
-           "cpu_predxr_ms,cpu_dxr_ms,cpu_present_ms,cpu_streamer_ms,"
+           "hdr_blit_ms,glass_ms,post_ms,prehud_ms,mojang_pre_ms,mojang_mid_ms,mojang_fwd_ms,mojang_post_ms,present_wait_ms,"
+           "cpu_predxr_ms,cpu_dxr_ms,cpu_present_ms,cpu_streamer_ms,cpu_reflex_ms,cpu_hooks_ms,cpu_gamelogic_ms,"
            "tlas_instances,active_emitters,actor_draws,actor_tris,"
            "vram_used_mb,vram_budget_mb,render_w,render_h,out_w,out_h,render_type\n";
     char line[512]{};
@@ -206,12 +207,12 @@ void FrameTelemetry::FlushBenchmarkCsv() noexcept {
         const int len = std::snprintf(
             line, sizeof(line),
             "%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
-            "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
-            "%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d\n",
+            "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+            "%.3f,%.3f,%.3f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d\n",
             r.frame, r.presentMs, r.totalVptGpuMs, r.unpackMs, r.actorSkinMs, r.tlasMs, r.transUnpackMs,
             r.b0Ms, r.b1B3Ms, r.b4vMs, r.b4aMs, r.b4bMs, r.rayqueryMs, r.dlssRrMs, r.c2TransMs,
-            r.hdrBlitMs, r.glassMs, r.postMs, r.prehudMs, r.mojangPreMs, r.mojangFwdMs, r.presentWaitMs,
-            r.cpuPreDxrMs, r.cpuDxrMs, r.cpuPresentMs, r.cpuStreamerMs,
+            r.hdrBlitMs, r.glassMs, r.postMs, r.prehudMs, r.mojangPreMs, r.mojangMidMs, r.mojangFwdMs, r.mojangPostMs, r.presentWaitMs,
+            r.cpuPreDxrMs, r.cpuDxrMs, r.cpuPresentMs, r.cpuStreamerMs, r.cpuReflexMs, r.cpuHooksMs, r.cpuGameLogicMs,
             r.tlasInstances, r.activeEmitters, r.actorDraws, r.actorTris,
             r.vramUsedMb, r.vramBudgetMb, r.renderW, r.renderH, r.outW, r.outH, r.renderType
         );
@@ -258,10 +259,14 @@ void FrameTelemetry::OnPresent(
     TelemetrySnapshot snap = SettingsStore::Instance().Telemetry();
     snap.presentMs     = presentMs;
     snap.fps           = (presentMs > 0.05) ? (1000.0 / presentMs) : 0.0;
-    snap.cpuPreDxrMs   = mLastCpuPreDxrMs;
-    snap.cpuDxrMs      = mLastCpuDxrMs;
-    snap.cpuPresentMs  = mLastCpuPresentMs;
-    snap.streamerMs    = mLastStreamerMs.load(std::memory_order_relaxed);
+    snap.cpuPreDxrMs    = mLastCpuPreDxrMs;
+    snap.cpuDxrMs       = mLastCpuDxrMs;
+    snap.cpuPresentMs   = mLastCpuPresentMs;
+    snap.streamerMs     = mLastStreamerMs.load(std::memory_order_relaxed);
+    snap.cpuReflexMs    = mLastCpuReflexMs;
+    const int64_t hTicks = mCpuHookQpcTicks.exchange(0, std::memory_order_relaxed);
+    snap.cpuHooksMs     = (mQpcFreq.QuadPart > 0 && hTicks > 0) ? (static_cast<double>(hTicks) * 1000.0 / static_cast<double>(mQpcFreq.QuadPart)) : 0.0;
+    snap.cpuGameLogicMs = std::max(0.0, presentMs - snap.cpuPresentMs - snap.cpuReflexMs - snap.cpuPreDxrMs - snap.cpuDxrMs - snap.streamerMs - snap.cpuHooksMs);
     snap.activeTlas    = mTlasInstances.load(std::memory_order_relaxed);
     snap.activeEmit    = mActiveEmitters.load(std::memory_order_relaxed);
     snap.actorDraws    = mActorDraws.load(std::memory_order_relaxed);
@@ -283,6 +288,14 @@ void FrameTelemetry::OnPresent(
 
     // Readback oldest completed timestamp slot (mWriteCursor points to oldest slot)
     const uint32_t readSlot = mWriteCursor % kTimestampRingSlots;
+    if (IsBypassToVibrantVisuals() && !mSlotExecuted[readSlot]) {
+        snap.unpackMs = 0.0; snap.actorSkinMs = 0.0; snap.tlasMs = 0.0; snap.transUnpackMs = 0.0;
+        snap.b0Ms = 0.0; snap.b1VisMs = 0.0; snap.b2TraceMs = 0.0; snap.b3ResMs = 0.0; snap.b1B3Ms = 0.0;
+        snap.b4vMs = 0.0; snap.b4aMs = 0.0; snap.b4bMs = 0.0; snap.b4CompMs = 0.0; snap.rayqueryMs = 0.0;
+        snap.dlssMs = 0.0; snap.c2TransMs = 0.0; snap.hdrBlitMs = 0.0; snap.glassMs = 0.0;
+        snap.postMs = 0.0; snap.prehudMs = 0.0; snap.finalMs = 0.0; snap.mojangPreMs = 0.0;
+        snap.mojangMidMs = 0.0; snap.mojangFwdMs = 0.0; snap.mojangPostMs = 0.0; snap.totalVptGpuMs = 0.0; snap.presentWaitMs = presentMs;
+    }
     if (mTimestampReadback && mGpuTimestampFreq > 0ull && mSlotExecuted[readSlot]) {
         const double invFreqMs = 1000.0 / static_cast<double>(mGpuTimestampFreq);
         D3D12_RANGE readRange{
@@ -316,14 +329,14 @@ void FrameTelemetry::OnPresent(
             snap.finalMs       = snap.postMs;
 
             snap.mojangPreMs   = DeltaMs(ts[kQ_A1End], ts[kQ_A2Start], invFreqMs);
-            snap.mojangFwdMs   = mSlotHasFwdSplice[readSlot]
-                ? DeltaMs(ts[kQ_CPreEnd], ts[kQ_CStart], invFreqMs)
-                : DeltaMs(ts[kQ_PostC2],  ts[kQ_CStart], invFreqMs);
+            snap.mojangMidMs   = mSlotHasFwdSplice[readSlot] ? DeltaMs(ts[kQ_PostC2], ts[kQ_CPreStart], invFreqMs) : 0.0;
+            snap.mojangFwdMs   = mSlotHasFwdSplice[readSlot] ? DeltaMs(ts[kQ_CPreEnd], ts[kQ_CStart], invFreqMs) : DeltaMs(ts[kQ_PostC2], ts[kQ_CStart], invFreqMs);
+            snap.mojangPostMs  = mSlotHasFwdSplice[readSlot] ? DeltaMs(ts[kQ_PostFinalPost], ts[kQ_BStart], invFreqMs) : DeltaMs(ts[kQ_PostC2], ts[kQ_BStart], invFreqMs);
 
             snap.totalVptGpuMs = snap.unpackMs + snap.actorSkinMs + snap.tlasMs + snap.transUnpackMs +
                                  snap.rayqueryMs + snap.dlssMs + snap.c2TransMs + snap.hdrBlitMs +
                                  snap.glassMs + snap.postMs + snap.prehudMs;
-            snap.presentWaitMs = std::max(0.0, presentMs - (snap.totalVptGpuMs + snap.mojangPreMs + snap.mojangFwdMs));
+            snap.presentWaitMs = std::max(0.0, presentMs - (snap.totalVptGpuMs + snap.mojangPreMs + snap.mojangMidMs + snap.mojangFwdMs + snap.mojangPostMs));
 
             D3D12_RANGE emptyRange{ 0u, 0u };
             mTimestampReadback->Unmap(0u, &emptyRange);
@@ -331,7 +344,10 @@ void FrameTelemetry::OnPresent(
         mSlotExecuted[readSlot] = false;
     }
 
-    // Update 240-frame rolling history & compute P50/P95/P99/1%-low FPS
+    // Update 240-frame rolling history & compute P50/P95/P99/1%-low FPS (copy out of mutex; skip sort when idle)
+    const bool needPercentiles = mBenchActive || overlay::ImGuiOverlay::Instance().IsMenuOpen();
+    std::array<float, kHistorySize> sorted{};
+    uint32_t histCount = 0u;
     {
         std::lock_guard<std::mutex> lock(mHistoryMutex);
         const uint32_t idx = mHistory.offset;
@@ -345,17 +361,17 @@ void FrameTelemetry::OnPresent(
         if (mHistory.count < kHistorySize) {
             ++mHistory.count;
         }
-
-        if (mHistory.count >= 4u) {
-            std::array<float, kHistorySize> sorted{};
-            const uint32_t n = mHistory.count;
-            std::copy_n(mHistory.presentMs.begin(), n, sorted.begin());
-            std::sort(sorted.begin(), sorted.begin() + n);
-            snap.p50Ms = sorted[(n * 50u) / 100u];
-            snap.p95Ms = sorted[std::min(n - 1u, (n * 95u) / 100u)];
-            snap.p99Ms = sorted[std::min(n - 1u, (n * 99u) / 100u)];
-            snap.onePctLowFps = (snap.p99Ms > 0.05) ? (1000.0 / snap.p99Ms) : 0.0;
+        if (needPercentiles && mHistory.count >= 4u) {
+            histCount = mHistory.count;
+            std::copy_n(mHistory.presentMs.begin(), histCount, sorted.begin());
         }
+    }
+    if (histCount >= 4u) {
+        std::sort(sorted.begin(), sorted.begin() + histCount);
+        snap.p50Ms = sorted[(histCount * 50u) / 100u];
+        snap.p95Ms = sorted[std::min(histCount - 1u, (histCount * 95u) / 100u)];
+        snap.p99Ms = sorted[std::min(histCount - 1u, (histCount * 99u) / 100u)];
+        snap.onePctLowFps = (snap.p99Ms > 0.05) ? (1000.0 / snap.p99Ms) : 0.0;
     }
 
     SettingsStore::Instance().UpdateTelemetry(snap);
@@ -408,12 +424,17 @@ void FrameTelemetry::OnPresent(
         row.postMs         = snap.postMs;
         row.prehudMs       = snap.prehudMs;
         row.mojangPreMs    = snap.mojangPreMs;
+        row.mojangMidMs    = snap.mojangMidMs;
         row.mojangFwdMs    = snap.mojangFwdMs;
+        row.mojangPostMs   = snap.mojangPostMs;
         row.presentWaitMs  = snap.presentWaitMs;
         row.cpuPreDxrMs    = snap.cpuPreDxrMs;
         row.cpuDxrMs       = snap.cpuDxrMs;
         row.cpuPresentMs   = snap.cpuPresentMs;
         row.cpuStreamerMs  = snap.streamerMs;
+        row.cpuReflexMs    = snap.cpuReflexMs;
+        row.cpuHooksMs     = snap.cpuHooksMs;
+        row.cpuGameLogicMs = snap.cpuGameLogicMs;
         row.tlasInstances  = snap.activeTlas;
         row.activeEmitters = snap.activeEmit;
         row.actorDraws     = snap.actorDraws;
@@ -438,4 +459,4 @@ FrameTelemetry::HistorySnapshot FrameTelemetry::GetHistory() const noexcept {
     return mHistory;
 }
 
-} // namespace vanillart::core
+} // namespace vibrantpt::core

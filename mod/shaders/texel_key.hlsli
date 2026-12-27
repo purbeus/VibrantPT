@@ -1,5 +1,5 @@
-#ifndef VANILLART_TEXEL_KEY_HLSLI
-#define VANILLART_TEXEL_KEY_HLSLI
+#ifndef VIBRANTPT_TEXEL_KEY_HLSLI
+#define VIBRANTPT_TEXEL_KEY_HLSLI
 #include "contract_abi.hlsli"
 
 cbuffer TexelCacheParamsCB : register(b1, space0) {
@@ -45,15 +45,26 @@ cbuffer TexelCacheParamsCB : register(b1, space0) {
     float4 g_WeatherOpticsA;
     float4 g_WaterOpticsA;
     float4 g_PbrOpticsA;
+    float4 g_ArtColorA;
+    float4 g_ArtColorB;
+    float4 g_ArtStyleC;
+    float4 g_ArtStyleD;
+    float4 g_LodClipParams;          // x=clipOriginX, y=clipOriginZ, z=clipSizeBlocks, w=shadowRadiusBlocks
+    float4 g_LodAtmoParams;          // x=valleyMistStrength, y=biomeHumidity, z=hasClipmaps, w=hasShadowMap
+    row_major float4x4 g_LodSunViewProj;
+    float4 g_LodShadowOrigin;        // xyz=world shadow origin locked to g_LodSunViewProj, w=0
 };
 
-static const uint SHARC_MAX_WORK_ITEMS = 131072u;
+static const uint SHARC_MAX_WORK_ITEMS = 262144u;
 static const uint SHARC_WORK_COUNT_IDX = SHARC_MAX_WORK_ITEMS;
 
 Texture2D<uint>                     g_InTexelSlot       : register(t14, space0);
 Texture2D<float4>                   g_PrevVolumetric    : register(t15, space0);
 Texture2D<float4>                   g_CurrVolumetricSrv : register(t16, space0);
 StructuredBuffer<uint>              g_CutoutAlphaMasks  : register(t17, space0);
+Texture2D<float>                    g_LodHeightClipmap  : register(t18, space0);
+Texture2D<float4>                   g_LodColorClipmap   : register(t19, space0);
+Texture2D<float>                    g_LodShadowMap      : register(t20, space0);
 RWTexture2D<uint>                   g_OutTexelSlot      : register(u5, space0);
 RWStructuredBuffer<TexelCacheEntry> g_TexelCache        : register(u6, space0);
 RWStructuredBuffer<uint2>           g_SharcWorkList     : register(u7, space0);
@@ -64,6 +75,9 @@ uint GetDirectLightQuality() { return (g_PerfFlags >> 0u) & 3u; } // 0=Fast(2+2)
 uint GetVolumetricQuality()  { return (g_PerfFlags >> 2u) & 3u; } // 0=Off, 1=Perf(2-step), 2=High(4-step)
 uint GetReflectionQuality()  { return (g_PerfFlags >> 4u) & 3u; } // 0=SpecOnly, 1=Perf(48m), 2=High(72m)
 uint GetSharcUpdateRate()    { return (g_PerfFlags >> 6u) & 3u; } // 0=1/8, 1=1/4, 2=1/2
+bool IsWorldTexelRTMode()       { return ((g_PerfFlags >> 9u) & 1u) != 0u; }
+uint GetWorldTexelResTier()     { return (g_PerfFlags >> 10u) & 3u; } // 0=8x8, 1=16x16, 2=32x32
+bool IsWorldTexelSmoothFilter() { return ((g_PerfFlags >> 12u) & 1u) != 0u; }
 
 float3 SampleVolumetricBilateralUv(float2 uv, float curDist) {
     if (GetVolumetricQuality() == 0u) return float3(0.0, 0.0, 0.0);
@@ -160,6 +174,16 @@ float3 EvalVibrantCaustic16RGB(float3 relPos, float3 sunDir, float waterDepth, f
     float  wt        = timeSec * 0.55 * max(g_WaterTuningA.y, 0.01);
 
     float  cWeb      = EvalCausticWebScalar16(pSnap, wt);
+    // 1.2 W3: Crisp 16x16 world-texel-locked underwater caustic lattice (crossed wave-grid intersections)
+    if (g_ArtStyleD.z > 0.005) {
+        float2 p16 = floor((camFrac + relPos.xz + sunDir.xz * (effDepth * rcp(max(sunDir.y, 0.32)) * 0.38)) * 16.0) * (1.0 / 16.0);
+        float2 w16 = p16 - floor(p16 * (1.0 / 32.0)) * 32.0;
+        float  a1  = abs(sin((w16.x * 3.1 + w16.y * 2.4) + wt * 1.15) * cos((w16.x * 2.3 - w16.y * 3.2) - wt * 0.92));
+        float  a2  = abs(sin((w16.x * 4.2 - w16.y * 1.9) - wt * 0.85) + cos((w16.x * 1.7 + w16.y * 4.4) + wt * 1.05)) * 0.5;
+        float  lat = saturate(1.0 - min(a1 * 2.6, a2 * 2.2));
+        float  qLat = (lat >= 0.72) ? 1.00 : ((lat >= 0.44) ? 0.42 : 0.00);
+        cWeb = lerp(cWeb, max(cWeb * 0.45, qLat), saturate(g_ArtStyleD.z * 0.85));
+    }
     // Calm shoreline fade-in (no bleached chalk-white ankle-deep beaches) + gentle depth decay
     float  depthFade = smoothstep(0.22, 1.05, effDepth) * exp(-max(effDepth - 1.2, 0.0) * 0.13);
     // Subtle sunlit warm-aqua tint (natural sunlight, never neon mint)
@@ -314,6 +338,57 @@ TexelKey BuildTexelKeyFromWorld(float3 worldPos, float3 geomNormal, uint lod) {
     uint res = max(16u >> lod, 1u);
     return MakeTexelKey(bp, face, min(uint2(floor(uv * float(res))), uint2(res - 1u, res - 1u)), lod);
 }
+uint RtResFromLod(uint rtLod) { return max(32u >> min(rtLod, 5u), 1u); }
+uint SelectRtTexelLod(float distToCam, uint tier, uint2 px) {
+    // Distance-stable RT LOD bands (zero 17m walking resets; tier 2 supersamples 32x32 inside 16x16)
+    (void)px;
+    uint baseLod = (tier >= 1u) ? 1u : 2u;
+    if (distToCam < 28.0) return baseLod;
+    if (distToCam < 56.0) return min(baseLod + 1u, 3u);
+    return 3u;
+}
+float3 SnapToRtTexelCenter(float3 worldPos, uint face, uint rtLod) {
+    int3 blockPos; float2 faceUv;
+    FacePlaneCoords(worldPos, face, blockPos, faceUv);
+    float fRes = float(RtResFromLod(rtLod));
+    float2 cc  = (floor(faceUv * fRes) + 0.5) / fRes;
+    float3 s   = float3(blockPos);
+    if (face <= 1u)      { s.x = worldPos.x; s.z += cc.x; s.y += cc.y; }
+    else if (face <= 3u) { s.y = worldPos.y; s.x += cc.x; s.z += cc.y; }
+    else                 { s.z = worldPos.z; s.x += cc.x; s.y += cc.y; }
+    return s;
+}
+TexelKey MakeRtTexelKey(int3 bp, uint face, uint2 cell, uint rtLod) {
+    uint h0   = HashMix32(uint(bp.x) * 73856093u ^ uint(bp.y) * 19349663u ^ uint(bp.z) * 83492791u);
+    uint meta = (face & 7u) | ((rtLod & 7u) << 3u) | ((cell.x & 31u) << 6u) | ((cell.y & 31u) << 11u) | 0x10000u;
+    TexelKey k;
+    k.bucket = HashMix32(h0 ^ (meta * 0x9E3779B9u));
+    k.tag    = HashMix32((h0 * 0x85EBCA6Bu) ^ (meta * 0xC2B2AE35u) ^ 0x5A5A5A5Au);
+    if (k.tag == 0u) k.tag = 1u;
+    k.posKey = PackBlockCoords32(bp);
+    return k;
+}
+TexelKey BuildRtTexelKeyFromWorld(float3 worldPos, float3 geomNormal, uint rtLod) {
+    uint face = DominantFaceIndex(geomNormal);
+    int3 bp; float2 uv; FacePlaneCoords(worldPos, face, bp, uv);
+    uint res = RtResFromLod(rtLod);
+    return MakeRtTexelKey(bp, face, min(uint2(floor(uv * float(res))), uint2(res - 1u, res - 1u)), rtLod);
+}
+TexelKey BuildRtCoarseGiKeyFromWorld(float3 worldPos, float3 geomNormal) {
+    uint face = DominantFaceIndex(geomNormal);
+    int3 bp; float2 uv; FacePlaneCoords(worldPos, face, bp, uv);
+    uint2 cell = min(uint2(floor(uv * 4.0)), uint2(3u, 3u));
+    uint h0   = HashMix32(uint(bp.x) * 73856093u ^ uint(bp.y) * 19349663u ^ uint(bp.z) * 83492791u);
+    uint meta = (face & 7u) | (2u << 3u) | ((cell.x & 15u) << 6u) | ((cell.y & 15u) << 10u) | 0x20000u;
+    TexelKey k;
+    k.bucket = HashMix32(h0 ^ (meta * 0x9E3779B9u));
+    k.tag    = HashMix32((h0 * 0x85EBCA6Bu) ^ (meta * 0xC2B2AE35u) ^ 0x3C3C3C3Cu);
+    if (k.tag == 0u) k.tag = 1u;
+    k.posKey = PackBlockCoords32(bp);
+    return k;
+}
+
+
 
 uint TexelCacheInsert(RWStructuredBuffer<TexelCacheEntry> table, TexelKey k, uint tableMask, uint maxProbes, uint frameIndex, uint evictFrames) {
     uint base = k.bucket & tableMask, staleSlot = TEXEL_SLOT_INVALID, staleTag = 0u;
@@ -331,7 +406,7 @@ uint TexelCacheInsert(RWStructuredBuffer<TexelCacheEntry> table, TexelKey k, uin
     }
     if (staleSlot != TEXEL_SLOT_INVALID) {
         uint prev = 0u; InterlockedCompareExchange(table[staleSlot].keyLo, staleTag, k.tag, prev);
-        if (prev == staleTag || prev == k.tag) { table[staleSlot].keyHi = k.posKey; table[staleSlot].historyRGB9E5 = 0u; table[staleSlot].age16_lastFrame16 = PackAgeLastFrame(0u, frameIndex); return staleSlot; }
+        if (prev == staleTag || prev == k.tag) { table[staleSlot].keyHi = k.posKey; table[staleSlot].accumR = 0u; table[staleSlot].accumG = 0u; table[staleSlot].accumB = 0u; table[staleSlot].sampleCount = 0u; table[staleSlot].historyRGB9E5 = 0u; table[staleSlot].age16_lastFrame16 = PackAgeLastFrame(0u, frameIndex); return staleSlot; }
     }
     return TEXEL_SLOT_INVALID;
 }

@@ -1,16 +1,20 @@
 #include "dxr/FinalPostPass.h"
+#include "hook/D3D12Runtime.h"
 #include "hook/RenderDragonFrontend.h"
+#include "interop/InteropHost.h"
 #include "dxr/FinalPostDXIL.h"
 #include "dxr/BloomPrefilterDXIL.h"
 #include "dxr/BloomDownsampleDXIL.h"
 #include "dxr/BloomUpsampleDXIL.h"
+#include "dxr/PostAaDXIL.h"
 #include "dxr/HdrBlitVSDXIL.h"
 #include "dxr/HdrBlitPSDXIL.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
-namespace vanillart::dxr {
+namespace vibrantpt::dxr {
 
 namespace {
 
@@ -43,9 +47,19 @@ struct alignas(16) FinalPostCBData {
     float    postOpticsB[4]{ 0.80f, 1.00f, 0.65f, 3.50f }; // x=heatShimmerStr, y=heatShimmerSpd, z=starGlareStr, w=starGlareThresh
     float    postGradeC[4]{ 0.20f, 0.98f, 1.00f, 0.00f };  // x=vibrance, y=lowerCurve, z=upperCurve, w=colorTint
     float    postGradeD[4]{ 0.00f, 0.26f, 1.00f, 0.00f };  // x=colorTemp, y=highlightDesat, z=toneMapMode, w=sunEl
+    float    postArtA[4]{ 1.00f, 0.75f, 0.55f, 0.00f };    // x=hueShiftStr, y=biomeSplitToneStr, z=shadowHueRampStr, w=biomeTempSign
+    float    postArtB[4]{ 0.80f, 0.90f, 1.18f, 0.00f };    // xyz=biomeShadowTint, w=ditherPenumbraStr
+    float    postArtC[4]{ 0.80f, 0.85f, 0.75f, 0.00f };    // x=matAwareBevelStr, y=pixelHeatShimmerStr, z=hybridBloomCoreStr, w=reserved
+    float    lodParams[4]{ 0.0f, 0.0f, 0.0f, 0.0f };       // x=fadeStart, y=fadeEnd, z=maxLodDist, w=fogDensity
+    float    lodFogColor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };     // rgb=fogColor, a=active(fogStart)
+    float    sunDirAndRain[4]{ 0.35f, 0.85f, 0.38f, 0.0f };// xyz=unit sunDir, w=rainLevel
+    float    sunRadAndMist[4]{ 1.0f, 0.95f, 0.85f, 1.0f }; // rgb=sunRadiance, w=valleyMistStrength
+    float    skyZenithAndHum[4]{ 0.2f, 0.4f, 0.8f, 0.5f }; // rgb=skyZenith, w=biomeHumidity
+    float    lodClipParams[4]{ 0.0f, 0.0f, 4096.0f, 0.0f };// x=clipOriginX, y=clipOriginZ, z=clipSizeBlocks, w=hasClipmap
+    float    lodShadowParams[4]{ 1280.0f, 0.0f, 0.25f, 1.6f }; // x=shadowRadius, y=hasShadowMap, z=timeOfDayNorm, w=sunsetWarmth
 };
-static_assert(sizeof(FinalPostCBData) == 368u, "FinalPostCBData ABI mismatch");
-static_assert(sizeof(FinalPostCBData) <= 512u, "FinalPostCBData must fit within 512-byte CB slice");
+static_assert(sizeof(FinalPostCBData) == 528u, "FinalPostCBData ABI mismatch");
+static_assert(sizeof(FinalPostCBData) <= 768u, "FinalPostCBData must fit within 768-byte CB slice");
 static_assert(sizeof(FinalPostCBData) % 16u == 0u, "FinalPostCBData must be 16-byte aligned");
 
 DXGI_FORMAT ResolveDepthSrvFmt(DXGI_FORMAT fmt) noexcept {
@@ -141,7 +155,7 @@ bool FinalPostPass::Initialize(ID3D12Device* device) {
 
     D3D12_DESCRIPTOR_RANGE srvRange{};
     srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors                    = 12u; // t0..t11
+    srvRange.NumDescriptors                    = kSrvCountPerSub; // t0..t18
     srvRange.BaseShaderRegister                = 0u;
     srvRange.RegisterSpace                     = 0u;
     srvRange.OffsetInDescriptorsFromTableStart = 0u;
@@ -208,7 +222,8 @@ bool FinalPostPass::Initialize(ID3D12Device* device) {
     if (!makePso(kFinalPostDXIL,       sizeof(kFinalPostDXIL),       mPipelineState) ||
         !makePso(kBloomPrefilterDXIL,  sizeof(kBloomPrefilterDXIL),  mBloomPrefilterPSO) ||
         !makePso(kBloomDownsampleDXIL, sizeof(kBloomDownsampleDXIL), mBloomDownsamplePSO) ||
-        !makePso(kBloomUpsampleDXIL,   sizeof(kBloomUpsampleDXIL),   mBloomUpsamplePSO)) {
+        !makePso(kBloomUpsampleDXIL,   sizeof(kBloomUpsampleDXIL),   mBloomUpsamplePSO) ||
+        !makePso(kPostAaDXIL,          sizeof(kPostAaDXIL),          mPostAaPSO)) {
         Shutdown();
         return false;
     }
@@ -341,9 +356,12 @@ void FinalPostPass::Shutdown() noexcept {
         mMappedCb = nullptr;
     }
     mHdrTarget.Reset();
+    mDeferredHdrSnap.Reset();
+    mHasValidPreBlitSnap = false;
     mBloomQtrA.Reset();
     mBloomEighth.Reset();
     mBloomQtrB.Reset();
+    mPostAaScratch.Reset();
     mDummyTex.Reset();
     mCbUpload.Reset();
     mBlitRtvHeap.Reset();
@@ -351,6 +369,7 @@ void FinalPostPass::Shutdown() noexcept {
     mDescriptorHeap.Reset();
     mBlitPSO.Reset();
     mBlitRootSignature.Reset();
+    mPostAaPSO.Reset();
     mBloomUpsamplePSO.Reset();
     mBloomDownsamplePSO.Reset();
     mBloomPrefilterPSO.Reset();
@@ -366,24 +385,33 @@ void FinalPostPass::Shutdown() noexcept {
     mDescriptorSize = 0u;
     mSlotCursor     = 0u;
     mBlitSlotCursor = 0u;
+    mPrebakedBloomA = nullptr;
+    mPrebakedW      = 0u;
+    mPrebakedH      = 0u;
     mInitialized    = false;
 }
 
 void FinalPostPass::DeferReleaseSizedResources() noexcept {
     mHdrTarget.Reset();
+    mDeferredHdrSnap.Reset();
+    mHasValidPreBlitSnap = false;
     mBloomQtrA.Reset();
     mBloomEighth.Reset();
     mBloomQtrB.Reset();
+    mPostAaScratch.Reset();
     mScratchW     = 0u;
     mScratchH     = 0u;
     mBloomQtrW    = 0u;
     mBloomQtrH    = 0u;
     mBloomEighthW = 0u;
     mBloomEighthH = 0u;
+    mPrebakedBloomA = nullptr;
+    mPrebakedW      = 0u;
+    mPrebakedH      = 0u;
 }
 
 bool FinalPostPass::EnsureSizedResources(uint32_t width, uint32_t height) {
-    if (mHdrTarget && mBloomQtrA && mBloomEighth && mBloomQtrB && mScratchW == width && mScratchH == height) {
+    if (mHdrTarget && mDeferredHdrSnap && mBloomQtrA && mBloomEighth && mBloomQtrB && mScratchW == width && mScratchH == height) {
         return true;
     }
     DeferReleaseSizedResources();
@@ -397,6 +425,7 @@ bool FinalPostPass::EnsureSizedResources(uint32_t width, uint32_t height) {
 
     const bool ok =
         CreateUavTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,           mHdrTarget) &&
+        CreateUavTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R11G11B10_FLOAT,    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mDeferredHdrSnap) &&
         CreateUavTex2D(mDevice.Get(), qW,    qH,     DXGI_FORMAT_R11G11B10_FLOAT,    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,    mBloomQtrA) &&
         CreateUavTex2D(mDevice.Get(), eW,    eH,     DXGI_FORMAT_R11G11B10_FLOAT,    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,    mBloomEighth) &&
         CreateUavTex2D(mDevice.Get(), qW,    qH,     DXGI_FORMAT_R11G11B10_FLOAT,    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,    mBloomQtrB);
@@ -440,6 +469,7 @@ bool FinalPostPass::BlitHdrToRenderTarget(
     const uint32_t blitSlot = mBlitSlotCursor % kFrameSlots;
     mBlitSlotCursor         = (mBlitSlotCursor + 1u) % kFrameSlots;
 
+    const bool canSnap = (mDeferredHdrSnap != nullptr && dstRt->GetDesc().Format == DXGI_FORMAT_R11G11B10_FLOAT);
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = mBlitSrvHeap->GetCPUDescriptorHandleForHeapStart();
     srvCpu.ptr += static_cast<SIZE_T>(blitSlot) * mDescriptorSize;
     D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = mBlitSrvHeap->GetGPUDescriptorHandleForHeapStart();
@@ -452,13 +482,26 @@ bool FinalPostPass::BlitHdrToRenderTarget(
     rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     mDevice->CreateRenderTargetView(dstRt, &rtvDesc, rtvCpu);
 
-    D3D12_RESOURCE_BARRIER pre[2]{};
-    uint32_t preCount = 0u;
-    if (dstRtInitialState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-        pre[preCount++] = MakeTransition(dstRt, dstRtInitialState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (canSnap) {
+        D3D12_RESOURCE_BARRIER cpPre[2]{};
+        uint32_t cpPreN = 0u;
+        if (dstRtInitialState != D3D12_RESOURCE_STATE_COPY_SOURCE) cpPre[cpPreN++] = MakeTransition(dstRt, dstRtInitialState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cpPre[cpPreN++] = MakeTransition(mDeferredHdrSnap.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmdList->ResourceBarrier(cpPreN, cpPre);
+        cmdList->CopyResource(mDeferredHdrSnap.Get(), dstRt);
+        mHasValidPreBlitSnap = true;
+        D3D12_RESOURCE_BARRIER pre[3]{};
+        pre[0] = MakeTransition(dstRt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        pre[1] = MakeTransition(mDeferredHdrSnap.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        pre[2] = MakeTransition(mHdrTarget.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmdList->ResourceBarrier(3u, pre);
+    } else {
+        D3D12_RESOURCE_BARRIER pre[2]{};
+        uint32_t preCount = 0u;
+        if (dstRtInitialState != D3D12_RESOURCE_STATE_RENDER_TARGET) pre[preCount++] = MakeTransition(dstRt, dstRtInitialState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        pre[preCount++] = MakeTransition(mHdrTarget.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        cmdList->ResourceBarrier(preCount, pre);
     }
-    pre[preCount++] = MakeTransition(mHdrTarget.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    cmdList->ResourceBarrier(preCount, pre);
 
     D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
     D3D12_RECT     sc{ 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
@@ -486,18 +529,22 @@ bool FinalPostPass::BlitHdrToRenderTarget(
 
 void FinalPostPass::Dispatch(
     ID3D12GraphicsCommandList*          cmdList,
-    const abi::ArkeFrameResources&      nativeRes,
+    const abi::VibrantPtFrameResources&      nativeRes,
     ID3D12Resource*                     rawHdrColor0,
     bool                                hdrAlreadyInInternalTarget,
     const camera::CameraHistoryTracker& camera,
-    const core::VanillaRTSettings&      settings,
+    const core::VibrantPtSettings&      settings,
     int                                 eyeMedium,
     float                               frameTimeSec,
     float                               biomeGradeTemp,
     float                               biomeGradeSat,
     ID3D12Resource*                     specAlbedoRes,
     ID3D12Resource*                     externalHdrInput,
-    ID3D12Resource*                     handDepthInput
+    ID3D12Resource*                     handDepthInput,
+    const camera::JitterSample&         gbufJitter,
+    ID3D12Resource*                     nativeAlbedoInput,
+    ID3D12Resource*                     nativeDepthInput,
+    const BedrockLodOutputsV1*          lodOutputs
 ) {
     if (!mInitialized || cmdList == nullptr || !nativeRes.IsComplete()) {
         return;
@@ -570,15 +617,34 @@ void FinalPostPass::Dispatch(
     cb.gbufSize[1]  = gbufDesc.Height;
     cb.depthInverted = fc.depthInverted;
     const bool smoothPt = (settings.renderType == 1);
+    const bool hasLod = (lodOutputs != nullptr && lodOutputs->hasValidOutput != 0u &&
+                         lodOutputs->lodColor != nullptr && lodOutputs->lodLinearDepth != nullptr &&
+                         lodOutputs->lodColor->GetDesc().Width == outW && lodOutputs->lodColor->GetDesc().Height == outH &&
+                         lodOutputs->lodLinearDepth->GetDesc().Width == outW && lodOutputs->lodLinearDepth->GetDesc().Height == outH);
+    const bool hasLodClip = hasLod && (lodOutputs->structSize >= sizeof(BedrockLodOutputsV1)) &&
+                            (lodOutputs->heightClipmapTex != nullptr) && (lodOutputs->clipSizeBlocks > 64.0f);
+    const bool hasLodShad = hasLod && (lodOutputs->structSize >= sizeof(BedrockLodOutputsV1)) &&
+                            (lodOutputs->distantShadowMapTex != nullptr);
     cb.flags =
-        ((!smoothPt && settings.enablePostDlssSnap)     ? (1u << 0) : 0u) |
+        ((!smoothPt && settings.lightingPipeline == 0 && settings.enablePostDlssSnap) ? (1u << 0) : 0u) |
         ((!smoothPt && settings.enableGeneratedNormals) ? (1u << 1) : 0u) |
         (settings.enableBloom            ? (1u << 2) : 0u) |
         (settings.enableUnderwaterFx     ? (1u << 3) : 0u) |
         (settings.showVersionBadge       ? (1u << 4) : 0u) |
-        ((!smoothPt && settings.bayerCrush)             ? (1u << 5) : 0u) |
+        ((!smoothPt && settings.lightingPipeline == 0 && settings.bayerCrush) ? (1u << 5) : 0u) |
         (hook::RenderDragonFrontend::Instance().IsRenderDragonPrimary() ? abi::kFinalPostFlagD3D12YDown : 0u) |
-        (bindPreFwdHdr ? (1u << 7) : 0u) | ((handDepthInput != nullptr) ? (1u << 8) : 0u);
+        (bindPreFwdHdr ? (1u << 7) : 0u) | ((handDepthInput != nullptr) ? (1u << 8) : 0u) |
+        ((static_cast<uint32_t>(std::clamp(settings.postAaMode, 0, 2)) & 3u) << 9u) |
+        ((static_cast<uint32_t>(std::clamp(settings.selectionOutlineMode, 0, 3)) & 3u) << 11u) |
+        ((!smoothPt && settings.enableHueShift && settings.hueShiftStrength > 0.005f) ? (1u << 13) : 0u) |
+        ((static_cast<uint32_t>(std::clamp(settings.hueShiftStrength * 127.5f + 0.5f, 0.0f, 255.0f)) & 0xFFu) << 14u) |
+        ((nativeAlbedoInput != nullptr && nativeDepthInput != nullptr && nativeAlbedoInput->GetDesc().Width == outW && nativeAlbedoInput->GetDesc().Height == outH && nativeDepthInput->GetDesc().Width == outW && nativeDepthInput->GetDesc().Height == outH) ? (1u << 22) : 0u) |
+        (hasLod ? (1u << 23) : 0u) |
+        ((hasLod && settings.lodEdgeDecontaminate) ? abi::kFinalPostFlagLodEdgeDecontam : 0u) |
+        ((hasLod && settings.enablePhysicalAtmosphere) ? abi::kFinalPostFlagPhysicalAtmo : 0u) |
+        ((hasLod && settings.enableValleyMist) ? abi::kFinalPostFlagValleyMist : 0u) |
+        ((hasLod && settings.enableAlpenglow) ? abi::kFinalPostFlagAlpenglow : 0u) |
+        ((hasLod && settings.enableLodGodrays && hasLodClip) ? abi::kFinalPostFlagLodGodrays : 0u);
     cb.bloomQuality       = static_cast<uint32_t>(std::clamp(settings.bloomQuality, 0, 2));
     cb.debugView          = static_cast<uint32_t>(std::clamp(settings.debugView, 0, 7));
     cb.eyeMedium          = static_cast<uint32_t>(std::clamp(eyeMedium, 0, 2));
@@ -595,8 +661,8 @@ void FinalPostPass::Dispatch(
     cb.bloomEighthSize[1]  = mBloomEighthH;
     cb.biomeGradeParams[0] = biomeGradeTemp;
     cb.biomeGradeParams[1] = biomeGradeSat;
-    cb.biomeGradeParams[2] = 0.0f;
-    cb.biomeGradeParams[3] = 0.0f;
+    cb.biomeGradeParams[2] = gbufJitter.xPx;
+    cb.biomeGradeParams[3] = gbufJitter.yPx;
     cb.postGradeA[0] = settings.contrastPct;
     cb.postGradeA[1] = settings.agxPunch;
     cb.postGradeA[2] = settings.bloomThreshold;
@@ -621,6 +687,150 @@ void FinalPostPass::Dispatch(
     cb.postOpticsB[1] = settings.heatShimmerSpeed;
     cb.postOpticsB[2] = settings.starGlareStrength;
     cb.postOpticsB[3] = settings.starGlareThreshold;
+    auto lerpF = [](float a, float b, float t) noexcept { return a + (b - a) * t; };
+    cb.postArtA[0] = (!smoothPt && settings.enableHueShift)       ? settings.hueShiftStrength  : 0.0f;
+    cb.postArtA[1] = (!smoothPt && settings.enableBiomeSplitTone) ? settings.biomeSplitToneStr : 0.0f;
+    cb.postArtA[2] = (!smoothPt && settings.enableShadowHueRamp)  ? settings.shadowHueRampStr  : 0.0f;
+    cb.postArtA[3] = std::clamp(biomeGradeTemp * 5.0f, -1.0f, 1.0f);
+    const float bWarm  = std::clamp(biomeGradeTemp * 5.0f, -1.0f, 1.0f);
+    const float bDesat = std::clamp((1.0f - biomeGradeSat) * 2.5f, 0.0f, 1.0f);
+    cb.postArtB[0] = lerpF(lerpF(0.76f, 0.82f, 0.5f + 0.5f * bWarm), 0.88f, bDesat * 0.55f);
+    cb.postArtB[1] = lerpF(lerpF(0.88f, 0.96f, 0.5f + 0.5f * bWarm), 0.84f, bDesat * 0.55f);
+    cb.postArtB[2] = lerpF(lerpF(1.22f, 1.10f, 0.5f + 0.5f * bWarm), 1.14f, bDesat * 0.55f);
+    cb.postArtB[3] = 0.0f;
+    cb.postArtC[0] = (!smoothPt && settings.enableMatAwareBevels)   ? settings.matAwareBevelStr    : 0.0f;
+    cb.postArtC[1] = (!smoothPt && settings.enablePixelHeatShimmer) ? settings.pixelHeatShimmerStr : 0.0f;
+    cb.postArtC[2] = (!smoothPt && settings.enableHybridBloom)      ? settings.hybridBloomCoreStr  : 0.0f;
+    cb.postArtC[3] = static_cast<float>(core::SettingsStore::Instance().Telemetry().activeDimensionId);
+    if (hasLod) {
+        float baLive[28]{};
+        hook::D3D12Runtime::GetLiveBiomeAtmosphere(baLive);
+        const int dimId = core::SettingsStore::Instance().Telemetry().activeDimensionId;
+        const float bFogDens = std::clamp(baLive[19], 0.40f, 1.80f);
+        auto smoothF = [](float e0, float e1, float x) noexcept {
+            const float u = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+            return u * u * (3.0f - 2.0f * u);
+        };
+
+        float fogCol[3]{ lodOutputs->fogColor[0], lodOutputs->fogColor[1], lodOutputs->fogColor[2] };
+        const float detNatBlks      = std::clamp(interop::InteropHost::Instance().DetectedNativeDistBlocks(), 96.0f, 1024.0f);
+        const float lodRain         = std::clamp(fc.skyZenith[3], 0.0f, 1.0f);
+        const float lodRainFogBoost = 1.0f + lodRain * 0.85f;
+        float fogStart      = std::max(48.0f, detNatBlks * 0.40f);
+        float effAerialDens = settings.distanceFog ? (std::max(lodOutputs->fogDensity, 0.0f) * lodRainFogBoost * bFogDens) : 0.0f;
+
+        if (dimId == 1) {
+            // Exact Nether dome haze parity with ApplyOutdoorFog (composite_shared.hlsli)
+            fogCol[0] = baLive[16] * 0.145f * 1.08f;
+            fogCol[1] = baLive[17] * 0.145f * 1.08f;
+            fogCol[2] = baLive[18] * 0.145f * 1.08f;
+            fogStart  = 16.0f;
+            const float nBFogD = std::clamp(0.66f + (baLive[19] - 1.0f) * 0.40f, 0.35f, 1.32f);
+            const float nDistS = nBFogD * std::clamp(0.62f + settings.distFogDensity * 0.36f, 0.30f, 1.45f);
+            effAerialDens      = 0.0080f * nDistS;
+        } else if (dimId == 2) {
+            // Exact End horizon haze parity with ApplyOutdoorFog (composite_shared.hlsli)
+            fogCol[0] = 0.0095f;
+            fogCol[1] = 0.0035f;
+            fogCol[2] = 0.0210f;
+            fogStart  = 24.0f;
+            const float eDistS = std::clamp(baLive[19], 0.40f, 1.50f) * std::clamp(0.65f + settings.distFogDensity * 0.32f, 0.35f, 1.35f);
+            effAerialDens      = 0.0062f * eDistS;
+        } else {
+            // Exact Overworld EvaluateSkyNoCloudsEx(horizon, d.y=0.02) + rain overcast parity with ApplyOutdoorFog!
+            const float sunEl  = fc.sunRadiance[3];
+            const float rain   = lodRain;
+            const float noonT  = smoothF(0.14f, 0.62f, sunEl);
+            const float invNoon = 1.0f - noonT;
+            const float nightF = std::clamp((-sunEl - 0.02f) / 0.14f, 0.0f, 1.0f);
+            const float twilight = std::clamp(1.0f - std::fabs(sunEl - 0.03f) / 0.20f, 0.0f, 1.0f) *
+                                   smoothF(-0.15f, -0.02f, sunEl) * (1.0f - 0.60f * rain);
+            const float dayFactor = std::clamp(sunEl * 2.5f + 0.35f, 0.0f, 1.0f);
+            const float sw = settings.sunsetWarmth;
+
+            float zenCol[3] = { fc.skyZenith[0] * 0.92f, fc.skyZenith[1] * 1.02f, fc.skyZenith[2] * 1.18f };
+            const float twiW = invNoon * 0.45f * (1.0f - 0.70f * rain);
+            float horCol[3] = {
+                lerpF(fc.skyHorizon[0] * 1.08f, 1.38f * sw, twiW),
+                lerpF(fc.skyHorizon[1] * 1.04f, 0.86f * sw, twiW),
+                lerpF(fc.skyHorizon[2] * 1.06f, 0.50f * sw, twiW)
+            };
+            const float zLuma = zenCol[0] * 0.2126f + zenCol[1] * 0.7152f + zenCol[2] * 0.0722f;
+            const float hLuma = horCol[0] * 0.2126f + horCol[1] * 0.7152f + horCol[2] * 0.0722f;
+            constexpr float kBlueTinge[3]{ 0.32f, 0.54f, 1.00f };
+            for (int i = 0; i < 3; ++i) {
+                const float bZen = lerpF(baLive[0 + i], kBlueTinge[i], 0.15f) * std::max(zLuma * 1.45f, 0.18f * (1.0f - 0.65f * rain));
+                const float bHor = baLive[4 + i] * std::max(hLuma * 1.15f, 0.12f * (1.0f - 0.65f * rain));
+                zenCol[i] = lerpF(zenCol[i], bZen, 0.85f * dayFactor * (1.0f - 0.55f * rain));
+                horCol[i] = lerpF(horCol[i], bHor, 0.85f * dayFactor * (1.0f - 0.55f * rain));
+            }
+            // Horizon elevation d.y = 0.02 -> vGrad = 0.98^1.85 ≈ 0.963, hGrad = 0.98^3.4 ≈ 0.934
+            // Tamed warm golden-peach / muted-rose twilight palette (1:1 parity with sky.hlsli)
+            constexpr float kTwiZen[3]{ 0.036f, 0.044f, 0.235f };
+            constexpr float kTwiMid[3]{ 0.340f, 0.190f, 0.285f };
+            const float kTwiHor[3]{ 1.120f * sw, 0.500f * sw, 0.215f * sw };
+            constexpr float kNightZen[3]{ 0.0009f, 0.0030f, 0.0076f };
+            constexpr float kNightMid[3]{ 0.0042f, 0.0105f, 0.0198f };
+            constexpr float kNightHor[3]{ 0.0150f, 0.0275f, 0.0425f };
+            const float dayMidW = smoothF(0.06f, 0.35f, sunEl);
+            const float bFogLuma = std::max(baLive[16] * 0.2126f + baLive[17] * 0.7152f + baLive[18] * 0.0722f, 0.05f);
+            const float nightMist = std::clamp((-sunEl - 0.01f) / 0.14f, 0.0f, 1.0f);
+            for (int i = 0; i < 3; ++i) {
+                const float dayMid = lerpF(zenCol[i] * 1.18f, horCol[i] * 0.98f, 0.52f);
+                const float daySky = lerpF(lerpF(zenCol[i], dayMid, 0.963f), horCol[i], 0.934f);
+                const float twiSky = lerpF(lerpF(kTwiZen[i], kTwiMid[i], 0.969f), kTwiHor[i], 0.937f);
+                const float nitSky = lerpF(lerpF(kNightZen[i], kNightMid[i], 0.965f), kNightHor[i], 0.930f);
+                float c = lerpF(lerpF(daySky, nitSky, nightF), twiSky, twilight * 0.92f);
+                const float bFogTint = baLive[16 + i] / bFogLuma;
+                c = lerpF(c, c * bFogTint, 0.22f * dayMidW);
+                if (nightMist > 0.01f) {
+                    c = lerpF(c, kNightHor[i] * baLive[16 + i], 0.35f * nightMist);
+                }
+                fogCol[i] = std::max(c, 0.0f);
+            }
+            if (rain > 0.01f) {
+                const float fLuma = fogCol[0] * 0.2126f + fogCol[1] * 0.7152f + fogCol[2] * 0.0722f;
+                const float rainDark = 1.0f - 0.38f * rain;
+                fogCol[0] = lerpF(fogCol[0], fLuma * 0.92f, 0.55f * rain) * rainDark;
+                fogCol[1] = lerpF(fogCol[1], fLuma * 0.97f, 0.55f * rain) * rainDark;
+                fogCol[2] = lerpF(fogCol[2], fLuma * 1.06f, 0.55f * rain) * rainDark;
+            }
+            if (nightMist > 0.01f) {
+                const float nmDens = std::max(effAerialDens * 2.0f, 0.0018f);
+                effAerialDens = lerpF(effAerialDens, std::max(effAerialDens, nmDens * 0.55f), nightMist);
+            }
+        }
+
+        cb.lodParams[0]   = lodOutputs->fadeStartBlocks;
+        cb.lodParams[1]   = lodOutputs->fadeEndBlocks;
+        cb.lodParams[2]   = lodOutputs->maxLodDistBlocks;
+        cb.lodParams[3]   = effAerialDens;
+        cb.lodFogColor[0] = fogCol[0];
+        cb.lodFogColor[1] = fogCol[1];
+        cb.lodFogColor[2] = fogCol[2];
+        cb.lodFogColor[3] = fogStart; // >= 16.0f (active > 0.5 AND exact shared fogStart!)
+
+        cb.sunDirAndRain[0]   = fc.sunDir[0];
+        cb.sunDirAndRain[1]   = fc.sunDir[1];
+        cb.sunDirAndRain[2]   = fc.sunDir[2];
+        cb.sunDirAndRain[3]   = lodRain;
+        cb.sunRadAndMist[0]   = fc.sunRadiance[0];
+        cb.sunRadAndMist[1]   = fc.sunRadiance[1];
+        cb.sunRadAndMist[2]   = fc.sunRadiance[2];
+        cb.sunRadAndMist[3]   = std::clamp(settings.valleyMistStrength, 0.0f, 2.5f);
+        cb.skyZenithAndHum[0] = fc.skyZenith[0];
+        cb.skyZenithAndHum[1] = fc.skyZenith[1];
+        cb.skyZenithAndHum[2] = fc.skyZenith[2];
+        cb.skyZenithAndHum[3] = std::clamp(baLive[24] * 0.5f, 0.0f, 1.0f);
+        cb.lodClipParams[0]   = hasLodClip ? lodOutputs->clipOriginX : 0.0f;
+        cb.lodClipParams[1]   = hasLodClip ? lodOutputs->clipOriginZ : 0.0f;
+        cb.lodClipParams[2]   = hasLodClip ? lodOutputs->clipSizeBlocks : 4096.0f;
+        cb.lodClipParams[3]   = hasLodClip ? 1.0f : 0.0f;
+        cb.lodShadowParams[0] = hasLodShad ? lodOutputs->shadowRadiusBlocks : 1280.0f;
+        cb.lodShadowParams[1] = hasLodShad ? 1.0f : 0.0f;
+        cb.lodShadowParams[2] = std::clamp(baLive[10], 140.0f, 250.0f); // Exact lower cloud deck altitude Y for 3D cloud-vs-LOD depth test
+        cb.lodShadowParams[3] = settings.sunsetWarmth;
+    }
 
     const uint64_t cbOffset = static_cast<uint64_t>(slot) * kCbSlotBytes;
     std::memcpy(mMappedCb + cbOffset, &cb, sizeof(cb));
@@ -649,32 +859,52 @@ void FinalPostPass::Dispatch(
     cmdList->SetComputeRootSignature(mRootSignature.Get());
     cmdList->SetComputeRootConstantBufferView(0u, cbGpuVa);
 
+    if (mBloomQtrA && mBloomEighth && mBloomQtrB && mDummyTex &&
+        (mPrebakedBloomA != mBloomQtrA.Get() || mPrebakedW != mBloomQtrW || mPrebakedH != mBloomQtrH)) {
+        mPrebakedBloomA = mBloomQtrA.Get(); mPrebakedW = mBloomQtrW; mPrebakedH = mBloomQtrH;
+        const D3D12_CPU_DESCRIPTOR_HANDLE h0 = mDescriptorHeap->GetCPUDescriptorHandleForHeapStart();
+        for (uint32_t sl = 0u; sl < kFrameSlots; ++sl) {
+            auto at = [&](uint32_t sub, uint32_t idx) noexcept {
+                D3D12_CPU_DESCRIPTOR_HANDLE h = h0;
+                h.ptr += static_cast<SIZE_T>(sl * kDescriptorsPerSlot + sub * kDescriptorsPerSub + idx) * mDescriptorSize;
+                return h;
+            };
+            for (uint32_t sub = 0u; sub <= 2u; ++sub) {
+                for (uint32_t k = 0u; k < kSrvCountPerSub; ++k) CreateTexSRV(mDevice.Get(), mDummyTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, at(sub, k));
+            }
+            CreateTexUAV(mDevice.Get(), mBloomQtrA.Get(),   DXGI_FORMAT_R11G11B10_FLOAT, at(0u, kSrvCountPerSub));
+            CreateTexSRV(mDevice.Get(), mBloomQtrA.Get(),   DXGI_FORMAT_R11G11B10_FLOAT, at(1u, 0u));
+            CreateTexUAV(mDevice.Get(), mBloomEighth.Get(), DXGI_FORMAT_R11G11B10_FLOAT, at(1u, kSrvCountPerSub));
+            CreateTexSRV(mDevice.Get(), mBloomEighth.Get(), DXGI_FORMAT_R11G11B10_FLOAT, at(2u, 0u));
+            CreateTexSRV(mDevice.Get(), mBloomQtrA.Get(),   DXGI_FORMAT_R11G11B10_FLOAT, at(2u, 9u));
+            CreateTexUAV(mDevice.Get(), mBloomQtrB.Get(),   DXGI_FORMAT_R11G11B10_FLOAT, at(2u, kSrvCountPerSub));
+        }
+    }
     // 3. 1/4-res Dual-Kawase Bloom Pyramid (only when bloom is enabled, strength > 0, and not in G-buffer debug view)
     const bool runBloom = settings.enableBloom && (cb.bloomQuality > 0u) && (cb.bloomStrength > 0.001f) && (cb.debugView <= 2u);
     if (runBloom) {
-        // Sub-table 0: CSBloomPrefilter (srcHdrRes + c0Res + c7Res + depth0 + handDepth -> mBloomQtrA)
+        // Sub-table 0: CSBloomPrefilter (srcHdrRes + c0Res + c1Res + c7Res + depth0 + handDepth -> mBloomQtrA)
         CreateTexSRV(mDevice.Get(), srcHdrRes,           srcHdrFmt,                      cpuAt(0u, 0u));
         CreateTexSRV(mDevice.Get(), c0Res,               DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(0u, 1u));
-        for (uint32_t k = 2u; k <= 6u; ++k) CreateTexSRV(mDevice.Get(), mDummyTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, k));
+        CreateTexSRV(mDevice.Get(), nativeRes.colortex1, DXGI_FORMAT_R8G8B8A8_UNORM,     cpuAt(0u, 2u));
         CreateTexSRV(mDevice.Get(), c7Res,               c7Res->GetDesc().Format,        cpuAt(0u, 7u));
         CreateTexSRV(mDevice.Get(), nativeRes.depthtex0, depthFmt,                       cpuAt(0u, 8u));
-        CreateTexSRV(mDevice.Get(), mDummyTex.Get(),     DXGI_FORMAT_R8G8B8A8_UNORM,     cpuAt(0u, 9u));
-        CreateTexSRV(mDevice.Get(), mDummyTex.Get(),     DXGI_FORMAT_R8G8B8A8_UNORM,     cpuAt(0u, 10u));
         CreateTexSRV(mDevice.Get(), handDepthInput ? handDepthInput : mDummyTex.Get(),
                      handDepthInput ? ResolveDepthSrvFmt(handDepthInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 11u));
-        CreateTexUAV(mDevice.Get(), mBloomQtrA.Get(),    DXGI_FORMAT_R11G11B10_FLOAT,    cpuAt(0u, 12u));
+        const bool hasNatGbB = ((cb.flags & (1u << 22)) != 0u);
+        CreateTexSRV(mDevice.Get(), hasNatGbB ? nativeDepthInput : mDummyTex.Get(),
+                     hasNatGbB ? ResolveDepthSrvFmt(nativeDepthInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 14u));
+        CreateTexSRV(mDevice.Get(), hasLod ? lodOutputs->lodLinearDepth : mDummyTex.Get(),
+                     hasLod ? lodOutputs->lodLinearDepth->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 16u));
 
         D3D12_RESOURCE_BARRIER bPre = MakeTransition(mBloomQtrA.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmdList->ResourceBarrier(1u, &bPre);
         cmdList->SetPipelineState(mBloomPrefilterPSO.Get());
         cmdList->SetComputeRootDescriptorTable(1u, gpuAt(0u, 0u));
-        cmdList->SetComputeRootDescriptorTable(2u, gpuAt(0u, 12u));
+        cmdList->SetComputeRootDescriptorTable(2u, gpuAt(0u, kSrvCountPerSub));
         cmdList->Dispatch((mBloomQtrW + 7u) / 8u, (mBloomQtrH + 7u) / 8u, 1u);
 
-        // Sub-table 1: CSBloomDownsample (mBloomQtrA -> mBloomEighth)
-        CreateTexSRV(mDevice.Get(), mBloomQtrA.Get(),   DXGI_FORMAT_R11G11B10_FLOAT, cpuAt(1u, 0u));
-        for (uint32_t k = 1u; k <= 11u; ++k) CreateTexSRV(mDevice.Get(), mDummyTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(1u, k));
-        CreateTexUAV(mDevice.Get(), mBloomEighth.Get(), DXGI_FORMAT_R11G11B10_FLOAT, cpuAt(1u, 12u));
+        // Sub-table 1: CSBloomDownsample (pre-baked static descriptors)
 
         D3D12_RESOURCE_BARRIER bDown[2] = {
             MakeTransition(mBloomQtrA.Get(),   D3D12_RESOURCE_STATE_UNORDERED_ACCESS,         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
@@ -683,16 +913,10 @@ void FinalPostPass::Dispatch(
         cmdList->ResourceBarrier(2u, bDown);
         cmdList->SetPipelineState(mBloomDownsamplePSO.Get());
         cmdList->SetComputeRootDescriptorTable(1u, gpuAt(1u, 0u));
-        cmdList->SetComputeRootDescriptorTable(2u, gpuAt(1u, 12u));
+        cmdList->SetComputeRootDescriptorTable(2u, gpuAt(1u, kSrvCountPerSub));
         cmdList->Dispatch((mBloomEighthW + 7u) / 8u, (mBloomEighthH + 7u) / 8u, 1u);
 
-        // Sub-table 2: CSBloomUpsample (mBloomEighth + mBloomQtrA -> mBloomQtrB)
-        CreateTexSRV(mDevice.Get(), mBloomEighth.Get(), DXGI_FORMAT_R11G11B10_FLOAT, cpuAt(2u, 0u));
-        for (uint32_t k = 1u; k <= 8u; ++k) CreateTexSRV(mDevice.Get(), mDummyTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(2u, k));
-        CreateTexSRV(mDevice.Get(), mBloomQtrA.Get(),   DXGI_FORMAT_R11G11B10_FLOAT, cpuAt(2u, 9u));
-        CreateTexSRV(mDevice.Get(), mDummyTex.Get(),     DXGI_FORMAT_R8G8B8A8_UNORM,  cpuAt(2u, 10u));
-        CreateTexSRV(mDevice.Get(), mDummyTex.Get(),     DXGI_FORMAT_R8G8B8A8_UNORM,  cpuAt(2u, 11u));
-        CreateTexUAV(mDevice.Get(), mBloomQtrB.Get(),   DXGI_FORMAT_R11G11B10_FLOAT, cpuAt(2u, 12u));
+        // Sub-table 2: CSBloomUpsample (pre-baked static descriptors)
 
         D3D12_RESOURCE_BARRIER bUp[2] = {
             MakeTransition(mBloomEighth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
@@ -701,14 +925,14 @@ void FinalPostPass::Dispatch(
         cmdList->ResourceBarrier(2u, bUp);
         cmdList->SetPipelineState(mBloomUpsamplePSO.Get());
         cmdList->SetComputeRootDescriptorTable(1u, gpuAt(2u, 0u));
-        cmdList->SetComputeRootDescriptorTable(2u, gpuAt(2u, 12u));
+        cmdList->SetComputeRootDescriptorTable(2u, gpuAt(2u, kSrvCountPerSub));
         cmdList->Dispatch((mBloomQtrW + 7u) / 8u, (mBloomQtrH + 7u) / 8u, 1u);
 
         D3D12_RESOURCE_BARRIER bDone = MakeTransition(mBloomQtrB.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         cmdList->ResourceBarrier(1u, &bDone);
     }
 
-    // 4. Sub-table 3: CSFinalPost (srcHdrRes + mBloomQtrB + G-buffers -> nativeRes.colortex5)
+    // 4. Sub-table 3: CSFinalPost (srcHdrRes + mBloomQtrB + G-buffers + LOD clipmaps -> nativeRes.colortex5)
     ID3D12Resource* specAlbRes = specAlbedoRes ? specAlbedoRes : nativeRes.colortex2;
     CreateTexSRV(mDevice.Get(), srcHdrRes,           srcHdrFmt,                      cpuAt(3u, 0u));
     CreateTexSRV(mDevice.Get(), c0Res,               DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(3u, 1u));
@@ -724,12 +948,49 @@ void FinalPostPass::Dispatch(
     CreateTexSRV(mDevice.Get(), specAlbRes,          DXGI_FORMAT_R8G8B8A8_UNORM,     cpuAt(3u, 10u));
     CreateTexSRV(mDevice.Get(), handDepthInput ? handDepthInput : mDummyTex.Get(),
                  handDepthInput ? ResolveDepthSrvFmt(handDepthInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 11u));
-    CreateTexUAV(mDevice.Get(), nativeRes.colortex5, nativeRes.colortex5->GetDesc().Format, cpuAt(3u, 12u));
+    bool runPostAa = (settings.postAaMode > 0) && (cb.debugView == 0u) && (mPostAaPSO != nullptr);
+    if (runPostAa && !mPostAaScratch) {
+        runPostAa = CreateUavTex2D(mDevice.Get(), outW, outH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, mPostAaScratch);
+    }
+    const bool bindSelSnap = (bindPreFwdHdr && mHasValidPreBlitSnap && mDeferredHdrSnap != nullptr);
+    CreateTexSRV(mDevice.Get(), bindSelSnap ? mDeferredHdrSnap.Get() : mDummyTex.Get(), bindSelSnap ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 12u));
+    const bool hasNatGb = ((cb.flags & (1u << 22)) != 0u);
+    CreateTexSRV(mDevice.Get(), hasNatGb ? nativeAlbedoInput : mDummyTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 13u));
+    CreateTexSRV(mDevice.Get(), hasNatGb ? nativeDepthInput  : mDummyTex.Get(), hasNatGb ? ResolveDepthSrvFmt(nativeDepthInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 14u));
+    CreateTexSRV(mDevice.Get(), hasLod ? lodOutputs->lodColor       : mDummyTex.Get(), hasLod ? lodOutputs->lodColor->GetDesc().Format       : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 15u));
+    CreateTexSRV(mDevice.Get(), hasLod ? lodOutputs->lodLinearDepth : mDummyTex.Get(), hasLod ? lodOutputs->lodLinearDepth->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 16u));
+    CreateTexSRV(mDevice.Get(), hasLodClip ? lodOutputs->heightClipmapTex    : mDummyTex.Get(), hasLodClip ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 17u));
+    CreateTexSRV(mDevice.Get(), hasLodShad ? lodOutputs->distantShadowMapTex : mDummyTex.Get(), hasLodShad ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 18u));
+    mHasValidPreBlitSnap = false;
+    ID3D12Resource* finalOutRes = runPostAa ? mPostAaScratch.Get() : nativeRes.colortex5;
+    CreateTexUAV(mDevice.Get(), finalOutRes, finalOutRes->GetDesc().Format, cpuAt(3u, kSrvCountPerSub));
 
     cmdList->SetPipelineState(mStyleOverridePso ? mStyleOverridePso : mPipelineState.Get());
     cmdList->SetComputeRootDescriptorTable(1u, gpuAt(3u, 0u));
-    cmdList->SetComputeRootDescriptorTable(2u, gpuAt(3u, 12u));
+    cmdList->SetComputeRootDescriptorTable(2u, gpuAt(3u, kSrvCountPerSub));
     cmdList->Dispatch((outW + 7u) / 8u, (outH + 7u) / 8u, 1u);
+
+    if (runPostAa) {
+        D3D12_RESOURCE_BARRIER aaToSrv = MakeTransition(mPostAaScratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmdList->ResourceBarrier(1u, &aaToSrv);
+        CreateTexSRV(mDevice.Get(), mPostAaScratch.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(4u, 0u));
+        for (uint32_t k = 1u; k < kSrvCountPerSub; ++k) CreateTexSRV(mDevice.Get(), mDummyTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(4u, k));
+        CreateTexSRV(mDevice.Get(), nativeRes.colortex3,  DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(4u, 4u));
+        CreateTexSRV(mDevice.Get(), nativeRes.depthtex0,  depthFmt,                       cpuAt(4u, 8u));
+        if (handDepthInput != nullptr) {
+            CreateTexSRV(mDevice.Get(), handDepthInput, ResolveDepthSrvFmt(handDepthInput->GetDesc().Format), cpuAt(4u, 11u));
+        }
+        if (hasNatGb) {
+            CreateTexSRV(mDevice.Get(), nativeDepthInput, ResolveDepthSrvFmt(nativeDepthInput->GetDesc().Format), cpuAt(4u, 14u));
+        }
+        CreateTexUAV(mDevice.Get(), nativeRes.colortex5, nativeRes.colortex5->GetDesc().Format, cpuAt(4u, kSrvCountPerSub));
+        cmdList->SetPipelineState(mPostAaPSO.Get());
+        cmdList->SetComputeRootDescriptorTable(1u, gpuAt(4u, 0u));
+        cmdList->SetComputeRootDescriptorTable(2u, gpuAt(4u, kSrvCountPerSub));
+        cmdList->Dispatch((outW + 7u) / 8u, (outH + 7u) / 8u, 1u);
+        D3D12_RESOURCE_BARRIER aaToUav = MakeTransition(mPostAaScratch.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmdList->ResourceBarrier(1u, &aaToUav);
+    }
 
     // 5. Restore mHdrTarget -> UNORDERED_ACCESS for next frame's DLSS-RR + CSTranslucent
     if (externalHdrInput == nullptr || bindPreFwdHdr) {
@@ -740,4 +1001,4 @@ void FinalPostPass::Dispatch(
     }
 }
 
-} // namespace vanillart::dxr
+} // namespace vibrantpt::dxr

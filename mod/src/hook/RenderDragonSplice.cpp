@@ -1,4 +1,5 @@
 #include "hook/RenderDragonSplice.h"
+#include "interop/InteropHost.h"
 #include "dxr/AccelerationStructureManager.h"
 #include "dxr/ActorGeometryCapture.h"
 #include "style/StylePackManager.h"
@@ -16,9 +17,9 @@
 #include <cstdio>
 #include <cstring>
 
-namespace vanillart::hook {
+namespace vibrantpt::hook {
 
-void D3D12ArkeHook::ReleaseRdSpliceResources() noexcept {
+void D3D12Runtime::ReleaseRdSpliceResources() noexcept {
     for (uint32_t i = 0u; i < kRdSpliceSlots; ++i) {
         mRdSpliceRing[i].listA0.Reset();
         mRdSpliceRing[i].listA.Reset();
@@ -46,11 +47,14 @@ void D3D12ArkeHook::ReleaseRdSpliceResources() noexcept {
     mRdC7.Reset();
     mRdOpaqueDepthCopy.Reset();
     mPreActorDepth.Reset();
+    mActiveStyleFinalPostPso.Reset();
+    mRetiredStylePsos.clear();
+    mAppliedStyleShaderGen = 0ull;
     mRdOutputW = 0u;
     mRdOutputH = 0u;
 }
 
-bool D3D12ArkeHook::EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexcept {
+bool D3D12Runtime::EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexcept {
     if (mDevice == nullptr || outW == 0u || outH == 0u) return false;
 
     if (!mRdSpliceFence) {
@@ -87,55 +91,63 @@ bool D3D12ArkeHook::EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexce
             if (FAILED(mDevice->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocA0.Get(), nullptr, IID_PPV_ARGS(&s.listA0)))) {
                 return false;
             }
-            s.listA0->SetName(L"VanillaRT_listA0");
+            s.listA0->SetName(L"VibrantPT_listA0");
             s.listA0->Close();
         }
         if (!s.listA) {
             if (FAILED(mDevice->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocA.Get(), nullptr, IID_PPV_ARGS(&s.listA)))) {
                 return false;
             }
-            s.listA->SetName(L"VanillaRT_listA1");
+            s.listA->SetName(L"VibrantPT_listA1");
             s.listA->Close();
         }
         if (!s.listA2) {
             if (FAILED(mDevice->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocA2.Get(), nullptr, IID_PPV_ARGS(&s.listA2)))) {
                 return false;
             }
-            s.listA2->SetName(L"VanillaRT_listA2");
+            s.listA2->SetName(L"VibrantPT_listA2");
             s.listA2->Close();
         }
         if (!s.listB) {
             if (FAILED(mDevice->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocB.Get(), nullptr, IID_PPV_ARGS(&s.listB)))) {
                 return false;
             }
-            s.listB->SetName(L"VanillaRT_listB");
+            s.listB->SetName(L"VibrantPT_listB");
             s.listB->Close();
         }
         if (!s.listCPre) {
             if (FAILED(mDevice->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocCPre.Get(), nullptr, IID_PPV_ARGS(&s.listCPre)))) {
                 return false;
             }
-            s.listCPre->SetName(L"VanillaRT_listCPre");
+            s.listCPre->SetName(L"VibrantPT_listCPre");
             s.listCPre->Close();
         }
         if (!s.listC) {
             if (FAILED(mDevice->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocC.Get(), nullptr, IID_PPV_ARGS(&s.listC)))) {
                 return false;
             }
-            s.listC->SetName(L"VanillaRT_listC");
+            s.listC->SetName(L"VibrantPT_listC");
             s.listC->Close();
         }
     }
 
+    static uint32_t sLastCommittedSpliceW = 0u;
+    static uint32_t sLastCommittedSpliceH = 0u;
     if (!mRdOutputLdr || !mRdC6 || !mRdC7 || !mRdOpaqueDepthCopy || !mPreActorDepth || mRdOutputW != outW || mRdOutputH != outH) {
-        if (mRdOutputW != 0u && (mRdOutputW != outW || mRdOutputH != outH)) {
-            // w57/w64/w77: Bedrock resizes its deferred MRT 1-2 frames AFTER ResizeBuffers; flush GPU idle and reset
-            // DLSS-RR + camera queue/history + actor captures + volumetric history while KEEPING world-space SHaRC warm!
+        const bool anyExisting = (mRdOutputLdr != nullptr || mRdC6 != nullptr || mRdC7 != nullptr ||
+                                  mRdOpaqueDepthCopy != nullptr || mPreActorDepth != nullptr);
+        const bool prevMismatch = (mRdOutputW != 0u && (mRdOutputW != outW || mRdOutputH != outH)) || (sLastCommittedSpliceW != 0u && (sLastCommittedSpliceW != outW || sLastCommittedSpliceH != outH));
+        if (prevMismatch || anyExisting) {
             FlushCommandQueueIdle(mDevice, mCommandQueue);
+        }
+        if (prevMismatch) {
+            interop::InteropHost::Instance().NotifyBeforeResize();
             dxr::ActorGeometryCapture::Instance().ResetAllCaptures();
             g_FinalPostPass.DeferReleaseSizedResources();
             if (mStateTracker != nullptr) {
                 mStateTracker->DeferReleaseScaledResources();
+                mStateTracker->DeferReleaseResources();
+                for (uint32_t ti = 0u; ti < 4u; ++ti) mStateTracker->TickDeferredReleases();
                 mStateTracker->RequestVolumetricReset();
             }
             if (mStreamline != nullptr) {
@@ -208,13 +220,13 @@ bool D3D12ArkeHook::EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexce
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&mPreActorDepth)))) {
             return false;
         }
-        mRdOutputW = outW;
-        mRdOutputH = outH;
+        mRdOutputW = outW; mRdOutputH = outH;
+        sLastCommittedSpliceW = outW; sLastCommittedSpliceH = outH;
     }
     return true;
 }
 
-bool D3D12ArkeHook::RecordRdSpliceLists(
+bool D3D12Runtime::RecordRdSpliceLists(
     ID3D12GraphicsCommandList4*     listA0,
     ID3D12GraphicsCommandList4*     listA1,
     ID3D12GraphicsCommandList4*     listA2,
@@ -230,11 +242,11 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
     uint32_t                        opaqueDoneIdx
 ) {
     if ((hasPreActorCopy && listA0 == nullptr) ||
-        listA1 == nullptr || (hasTranslucentSplice && listA2 == nullptr) ||
-        (hasForwardSplice && (listCPre == nullptr || listC == nullptr || targets.deferredHdr == nullptr)) ||
+        listA1 == nullptr || (hasTranslucentSplice && (listA2 == nullptr || !targets.translucentSeenThisFrame)) ||
+        (hasForwardSplice && (listCPre == nullptr || listC == nullptr || targets.deferredHdr == nullptr || !targets.deferredHdrSeenThisFrame)) ||
         listB == nullptr ||
         mDevice == nullptr || mStateTracker == nullptr || mStreamline == nullptr ||
-        !targets.HasOpaqueGBuffer() || targets.preHudLdr == nullptr) {
+        !targets.HasOpaqueGBuffer() || targets.preHudLdr == nullptr || !targets.preHudSeenThisFrame) {
         return false;
     }
     // w65: Hard round-trip resize guard — verify all locked targets match targets.width x targets.height
@@ -284,6 +296,7 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
         }
     }
     ID3D12GraphicsCommandList4* mainList = hasTranslucentSplice ? listA2 : listA1;
+    g_FinalPostPass.ClearPreBlitSnapFlag();
     LARGE_INTEGER rdCpuStart{};
     QueryPerformanceCounter(&rdCpuStart);
     double rdPreDxrMs = 0.0;
@@ -363,14 +376,18 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
 
     uint32_t scaledW = targets.width;
     uint32_t scaledH = targets.height;
+    const auto ltSpl = GetLiveTuning();
     const sl::DLSSMode activeMode = mStreamline->QualityMode();
-    if (mStreamline->IsDLSSRRSupported() && activeMode != sl::DLSSMode::eDLAA && activeMode != sl::DLSSMode::eOff) {
+    const bool useSrUpscaler = mStreamline->UseSrMode();
+    const bool upscalerSupported = mStreamline->IsActiveUpscalerSupported();
+    const bool wantUpscaler = (useSrUpscaler ? ltSpl.enableRtDlssSr : ltSpl.enableDlssRr) && (activeMode != sl::DLSSMode::eOff);
+    if (wantUpscaler && upscalerSupported && activeMode != sl::DLSSMode::eDLAA) {
         uint32_t qW = targets.width, qH = targets.height;
         mStreamline->QueryOptimalSettings(targets.width, targets.height, qW, qH);
         scaledW = std::clamp(qW & ~1u, 16u, targets.width);
         scaledH = std::clamp(qH & ~1u, 16u, targets.height);
     }
-    const bool srOff = !GetLiveTuning().enableDlssRr || (activeMode == sl::DLSSMode::eOff);
+    const bool srOff = !wantUpscaler || !upscalerSupported;
 
     if (!mStateTracker->EnsureScaledResources(mDevice, scaledW, scaledH) ||
         !mStateTracker->EnsureAuxiliaryResources(mDevice, scaledW, scaledH) ||
@@ -404,8 +421,8 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
     }
 
     // 2. Unpack Mojang's 3 RenderDragon MRTs + opaqueDepth into ScaledColor1..4 + ScaledDepth
-    if (hasTranslucentSplice) {
-        // Snapshot opaqueDepth (DEPTH_WRITE at opaqueIdx) into the mod-owned copy BEFORE the unpack transitions it.
+    if (mRdOpaqueDepthCopy) {
+        // v1.3 W3b: Waterless End/Nether also snapshot opaqueDepth for native-4K analytical sky bypass and DXR glass/grates.
         D3D12_RESOURCE_BARRIER copyOpq[2]{};
         copyOpq[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         copyOpq[0].Transition.pResource   = targets.opaqueDepth;
@@ -426,7 +443,30 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
     if (liveTuning.entityMotionVectors) {
         std::lock_guard<std::mutex> elk(g_EntityMotionMutex);
         entSnap = g_EntityMotionBoxes;
-        D3D12ArkeHook::NotifyEntityMotionConsumed();
+        D3D12Runtime::NotifyEntityMotionConsumed();
+    }
+    uint32_t subOx = 0u, subOy = 0u;
+    bool useExactSubPx = false;
+    if (core::SettingsStore::Instance().Snapshot().subpixelUnpackJitter &&
+        !srOff && mStreamline->IsActiveUpscalerSupported() && !resetHist &&
+        scaledW > 0u && scaledH > 0u && scaledW < targets.width && scaledH < targets.height) {
+        if (targets.width == scaledW * 3u && targets.height == scaledH * 3u) {
+            static constexpr uint32_t kSub3[9][2] = {
+                {1u,1u}, {0u,0u}, {2u,2u}, {0u,2u}, {2u,0u}, {1u,0u}, {2u,1u}, {0u,1u}, {1u,2u}
+            };
+            const uint32_t sIdx = frameIdx % 9u;
+            subOx = kSub3[sIdx][0]; subOy = kSub3[sIdx][1];
+            jitter.xPx = 0.5f - (static_cast<float>(subOx) + 0.5f) / 3.0f;
+            jitter.yPx = 0.5f - (static_cast<float>(subOy) + 0.5f) / 3.0f;
+            useExactSubPx = true;
+        } else if (targets.width == scaledW * 2u && targets.height == scaledH * 2u) {
+            static constexpr uint32_t kSub2[4][2] = { {0u,0u}, {1u,1u}, {1u,0u}, {0u,1u} };
+            const uint32_t sIdx = frameIdx % 4u;
+            subOx = kSub2[sIdx][0]; subOy = kSub2[sIdx][1];
+            jitter.xPx = 0.5f - (static_cast<float>(subOx) + 0.5f) / 2.0f;
+            jitter.yPx = 0.5f - (static_cast<float>(subOy) + 0.5f) / 2.0f;
+            useExactSubPx = true;
+        }
     }
     g_RdUnpackPass.Dispatch(
         listA1,
@@ -441,7 +481,8 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
         liveTuning.entityMotionVectors,
         targets.width, targets.height,
         scaledW, scaledH,
-        (hasPreActorCopy && mPreActorDepth != nullptr) ? mPreActorDepth.Get() : nullptr
+        (hasPreActorCopy && mPreActorDepth != nullptr) ? mPreActorDepth.Get() : nullptr,
+        useExactSubPx, subOx, subOy
     );
 
     mStateTracker->TransitionPostRenderDragonUnpack(listA1, targets.opaqueDepth);
@@ -508,46 +549,31 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
         }
         if (doTel) tel.WriteTimestamp(mainList, telSlot, core::FrameTelemetry::kQ_PostTlas);
 
-        // translucentDepth is ALREADY DEPTH_READ|NON_PIXEL_SHADER_RESOURCE|PIXEL_SHADER_RESOURCE (Mojang cmds[50]).
-        D3D12_RESOURCE_BARRIER preTrans[2]{};
-        preTrans[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        preTrans[0].Transition.pResource   = mRdOpaqueDepthCopy.Get();
-        preTrans[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        preTrans[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        preTrans[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        mainList->ResourceBarrier(1u, preTrans);
+    }
+    if (mRdOpaqueDepthCopy && mRdC6 && mRdC7) {
+        D3D12_RESOURCE_BARRIER preTrans{};
+        preTrans.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        preTrans.Transition.pResource   = mRdOpaqueDepthCopy.Get();
+        preTrans.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        preTrans.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        preTrans.Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        mainList->ResourceBarrier(1u, &preTrans);
 
+        ID3D12Resource* transDepthSrv = hasTranslucentSplice ? targets.translucentDepth : mRdOpaqueDepthCopy.Get();
         g_RdUnpackPass.DispatchTranslucent(
-            mainList,
-            targets.gbuf1Unorm8,
-            targets.gbuf0Uint16,
-            targets.gbuf2Fp16,
-            targets.translucentDepth,
-            mRdOpaqueDepthCopy.Get(),
-            mRdC6.Get(),
-            mRdC7.Get(),
-            camSnap,
-            targets.width,
-            targets.height
+            mainList, targets.gbuf1Unorm8, targets.gbuf0Uint16, targets.gbuf2Fp16,
+            transDepthSrv, mRdOpaqueDepthCopy.Get(), mRdC6.Get(), mRdC7.Get(), camSnap, targets.width, targets.height
         );
 
         D3D12_RESOURCE_BARRIER postTrans[2]{};
-        postTrans[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        postTrans[0].Transition.pResource   = mRdC6.Get();
-        postTrans[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        postTrans[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        postTrans[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        postTrans[1].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        postTrans[1].Transition.pResource   = mRdC7.Get();
-        postTrans[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        postTrans[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        postTrans[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        postTrans[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; postTrans[0].Transition.pResource = mRdC6.Get(); postTrans[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; postTrans[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; postTrans[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        postTrans[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; postTrans[1].Transition.pResource = mRdC7.Get(); postTrans[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; postTrans[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; postTrans[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         mainList->ResourceBarrier(2u, postTrans);
     }
     if (doTel) tel.WriteTimestamp(mainList, telSlot, core::FrameTelemetry::kQ_PostTransUnp);
 
     // 3. Stage B: RayQuery cs_6_5 compute pass
-    abi::ArkeFrameResources execRes{};
+    abi::VibrantPtFrameResources execRes{};
     execRes.colortex0    = mStateTracker->ScaledColor0();
     execRes.colortex1    = mStateTracker->ScaledColor1();
     execRes.colortex2    = mStateTracker->ScaledColor2();
@@ -609,16 +635,16 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
     if (doTel) tel.WriteTimestamp(mainList, telSlot, core::FrameTelemetry::kQ_PostDlss);
 
     // 4.5. Stage C2: Translucent Water / Glass / Portal composite onto hdrTarget
-    if (hasTranslucentSplice) {
+    if (mRdOpaqueDepthCopy && mRdC6 && mRdC7) {
         D3D12_RESOURCE_BARRIER uavHdr{};
         uavHdr.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavHdr.UAV.pResource = hdrTarget;
         if (mTranslucentCb) {
             mainList->ResourceBarrier(1u, &uavHdr);
-            abi::ArkeFrameResources transRes = execRes;
+            abi::VibrantPtFrameResources transRes = execRes;
             transRes.colortex6 = mRdC6.Get();
             transRes.colortex7 = mRdC7.Get();
-            transRes.depthtex0 = targets.translucentDepth;
+            transRes.depthtex0 = hasTranslucentSplice ? targets.translucentDepth : mRdOpaqueDepthCopy.Get();
             mTranslucentCb(mainList, transRes, mRdOpaqueDepthCopy.Get());
             mainList->ResourceBarrier(1u, &uavHdr);
         }
@@ -652,38 +678,35 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
     const bool finalPostReady = g_FinalPostPass.Initialize(mDevice);
     // w61: Live Tier 2 Style Pack PSO hot-swap with 4-frame deferred release
     if (finalPostReady) {
-        static uint64_t sAppliedShaderGen = 0ull;
-        static Microsoft::WRL::ComPtr<ID3D12PipelineState> sActiveStyleFinalPostPso;
-        static std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12PipelineState>, uint32_t>> sRetiredStylePsos;
-        for (auto it = sRetiredStylePsos.begin(); it != sRetiredStylePsos.end(); ) {
-            if (it->second <= 1u) it = sRetiredStylePsos.erase(it);
+        for (auto it = mRetiredStylePsos.begin(); it != mRetiredStylePsos.end(); ) {
+            if (it->second <= 1u) it = mRetiredStylePsos.erase(it);
             else { --it->second; ++it; }
         }
         auto& spm = style::StylePackManager::Instance();
         const uint64_t curGen = spm.ShaderGeneration();
-        if (curGen != sAppliedShaderGen) {
-            sAppliedShaderGen = curGen;
-            if (sActiveStyleFinalPostPso) {
-                sRetiredStylePsos.emplace_back(std::move(sActiveStyleFinalPostPso), 4u);
+        if (curGen != mAppliedStyleShaderGen) {
+            mAppliedStyleShaderGen = curGen;
+            if (mActiveStyleFinalPostPso) {
+                mRetiredStylePsos.emplace_back(std::move(mActiveStyleFinalPostPso), 4u);
             }
             const auto bc = spm.GetShaderBytecode(style::StyleShaderSlot::FinalPost);
             if (!bc.empty() && g_FinalPostPass.RootSignature() != nullptr) {
                 D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
                 pd.pRootSignature = g_FinalPostPass.RootSignature();
                 pd.CS             = { bc.data(), bc.size() };
-                if (FAILED(mDevice->CreateComputePipelineState(&pd, IID_PPV_ARGS(&sActiveStyleFinalPostPso)))) {
-                    sActiveStyleFinalPostPso.Reset();
+                if (FAILED(mDevice->CreateComputePipelineState(&pd, IID_PPV_ARGS(&mActiveStyleFinalPostPso)))) {
+                    mActiveStyleFinalPostPso.Reset();
                     spm.SetSlotError("FinalPost custom PSO failed CreateComputePipelineState (root signature mismatch); reverted to core.");
                 }
             }
-            g_FinalPostPass.SetStyleOverridePso(sActiveStyleFinalPostPso.Get());
+            g_FinalPostPass.SetStyleOverridePso(mActiveStyleFinalPostPso.Get());
         }
     }
-    abi::ArkeFrameResources postRes = execRes;
+    abi::VibrantPtFrameResources postRes = execRes;
     postRes.colortex5 = mRdOutputLdr.Get();
-    if (hasTranslucentSplice) { postRes.colortex6 = mRdC6.Get(); postRes.colortex7 = mRdC7.Get(); }
+    if (mRdC6 && mRdC7) { postRes.colortex6 = mRdC6.Get(); postRes.colortex7 = mRdC7.Get(); }
     float frameTimeSec = 0.0f;
-    core::VanillaRTSettings postSettings{};
+    core::VibrantPtSettings postSettings{};
     int eyeMedium = 0;
     float ba[28]{};
     if (finalPostReady) {
@@ -697,13 +720,13 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
         GetLiveBiomeAtmosphere(ba);
     }
 
-    if (!hasForwardSplice && hasTranslucentSplice && mGlassCompositeCb && mRdOpaqueDepthCopy && mRdC7) {
-        // w48: Run CSGlassComposite BEFORE Stage D FinalPost and mainList->Close() when F1 hides forward pass
+    if (!hasForwardSplice && mGlassCompositeCb && mRdOpaqueDepthCopy && mRdC7) {
+        // w48/W3b: Run CSGlassComposite BEFORE Stage D FinalPost when F1 hides forward pass (incl. waterless End/Nether)
         D3D12_RESOURCE_BARRIER opqSrv{}; opqSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         opqSrv.Transition.pResource = mRdOpaqueDepthCopy.Get(); opqSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         opqSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; opqSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         mainList->ResourceBarrier(1u, &opqSrv);
-        abi::ArkeFrameResources glassRes = execRes; glassRes.colortex5 = hdrTarget; glassRes.colortex7 = mRdC7.Get(); glassRes.depthtex0 = targets.translucentDepth;
+        abi::VibrantPtFrameResources glassRes = execRes; glassRes.colortex5 = hdrTarget; glassRes.colortex7 = mRdC7.Get(); glassRes.depthtex0 = hasTranslucentSplice ? targets.translucentDepth : mRdOpaqueDepthCopy.Get();
         mGlassCompositeCb(mainList, glassRes, execRes.colortex1, mRdOpaqueDepthCopy.Get(), nullptr);
         D3D12_RESOURCE_BARRIER pG[2]{};
         pG[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; pG[0].UAV.pResource = hdrTarget;
@@ -712,14 +735,128 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
         pG[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
         mainList->ResourceBarrier(2u, pG);
     }
+    // Helper: synchronously hand the exact GPU-frame camSnap & environment to BedrockLOD right before RecordLodPasses
+    // so distant LOD terrain renders with 0-frame lag and sub-pixel matrix parity during fast camera pans.
+    auto syncLodCameraAndEnv = [&]() noexcept {
+        abi::FrameConstants lodFc{};
+        camSnap.FillFrameConstants(lodFc, camera::JitterSample{}, frameIdx,
+                                   targets.width, targets.height, targets.width, targets.height, 0u);
+        BedrockLodFrameInputV1 lodIn{};
+        lodIn.structSize = sizeof(BedrockLodFrameInputV1);
+        lodIn.abiVersion = BEDROCK_MOD_INTEROP_ABI_V1;
+        std::memcpy(lodIn.viewMatrix, camSnap.View(), sizeof(lodIn.viewMatrix));
+        std::memcpy(lodIn.projMatrixUnjittered, camSnap.Proj(), sizeof(lodIn.projMatrixUnjittered));
+        std::memcpy(lodIn.cameraPos, camSnap.CameraPos(), sizeof(lodIn.cameraPos));
+        lodIn.nearPlane       = camSnap.NearPlane();
+        lodIn.farPlane        = camSnap.FarPlane();
+        lodIn.fovRadians      = camSnap.FovRadians();
+        lodIn.aspectRatio     = (targets.height > 0u)
+            ? (static_cast<float>(targets.width) / static_cast<float>(targets.height))
+            : camSnap.AspectRatio();
+        lodIn.depthInverted   = camSnap.IsDepthInverted() ? 1u : 0u;
+        const auto curTel     = core::SettingsStore::Instance().Telemetry();
+        lodIn.dimensionId     = curTel.activeDimensionId;
+        lodIn.sunDir[0]       = lodFc.sunDir[0];
+        lodIn.sunDir[1]       = lodFc.sunDir[1];
+        lodIn.sunDir[2]       = lodFc.sunDir[2];
+        lodIn.sunRadiance[0]  = lodFc.sunRadiance[0];
+        lodIn.sunRadiance[1]  = lodFc.sunRadiance[1];
+        lodIn.sunRadiance[2]  = lodFc.sunRadiance[2];
+        lodIn.sunElevationSin = lodFc.sunRadiance[3];
+        lodIn.skyZenith[0]    = lodFc.skyZenith[0];
+        lodIn.skyZenith[1]    = lodFc.skyZenith[1];
+        lodIn.skyZenith[2]    = lodFc.skyZenith[2];
+        lodIn.rainLevel       = lodFc.skyZenith[3];
+        lodIn.skyHorizon[0]   = lodFc.skyHorizon[0];
+        lodIn.skyHorizon[1]   = lodFc.skyHorizon[1];
+        lodIn.skyHorizon[2]   = lodFc.skyHorizon[2];
+        lodIn.fogColor[0]     = lodFc.skyHorizon[0];
+        lodIn.fogColor[1]     = lodFc.skyHorizon[1];
+        lodIn.fogColor[2]     = lodFc.skyHorizon[2];
+        lodIn.timeOfDayNorm   = lodFc.skyHorizon[3];
+        lodIn.thunderLevel    = curTel.activeThunderLevel;
+        lodIn.detectedNativeRenderDistBlocks = std::clamp(interop::InteropHost::Instance().DetectedNativeDistBlocks(), 96.0f, 1024.0f);
+        lodIn.vramTier        = (postSettings.simulate4GbVram || interop::InteropHost::Instance().VramTier() != 0u) ? 1u : 0u;
+        lodIn.preExposure     = 0.31f;
+        lodIn.frameIndex      = frameIdx;
+        lodIn.frameTimeSec    = frameTimeSec;
+        lodIn.bypassToNativeVv = 0u;
+        float lodCs[16]{};
+        GetLiveCloudShape(lodCs);
+        const float windDrift = lodCs[12] * 0.55f;
+        lodIn.cloudWindOffsetX    = windDrift;
+        lodIn.cloudWindOffsetZ    = windDrift * 0.14f;
+        lodIn.cloudScale          = 1.0f;
+        lodIn.cloudCoverage       = std::clamp(ba[8], 0.0f, 1.0f);
+        lodIn.cloudShadowStrength = postSettings.enableCloudShadows ? postSettings.cloudShadowStrength : 0.0f;
+        lodIn.animTimeSec         = frameTimeSec;
+        lodIn.biomeHumidity       = std::clamp(ba[24] * 0.5f, 0.0f, 1.0f);
+        uint32_t packShiftBits = 0u;
+        {
+            uint32_t gShift24 = 0u, fShift24 = 0u;
+            if (dxr::RenderDragonUnpackPass::TryGetLivePackShiftRgb24(gShift24, fShift24)) {
+                const bool sendFol = ((frameIdx & 1u) != 0u);
+                const uint32_t payload24 = sendFol ? fShift24 : gShift24;
+                packShiftBits = (1u << 6u) | (sendFol ? (1u << 7u) : 0u) | ((payload24 & 0xFFFFFFu) << 8u);
+            }
+        }
+        lodIn.visualFlags         =
+            (postSettings.enableCloudShadows       ? BEDROCK_LOD_VFLAG_CLOUD_SHADOWS       : 0u) |
+            ((postSettings.renderType == 0)        ? BEDROCK_LOD_VFLAG_DITHER_TRACER       : 0u) |
+            (postSettings.enablePhysicalAtmosphere ? BEDROCK_LOD_VFLAG_PHYSICAL_ATMOSPHERE : 0u) |
+            (postSettings.enableValleyMist         ? BEDROCK_LOD_VFLAG_VALLEY_MIST         : 0u) |
+            (postSettings.enableAlpenglow          ? BEDROCK_LOD_VFLAG_ALPENGLOW           : 0u) |
+            (postSettings.enableLodWaterReflections ? BEDROCK_LOD_VFLAG_WATER_REFLECTIONS  : 0u) |
+            packShiftBits;
+        interop::InteropHost::Instance().NotifyCameraAndEnv(lodIn);
+    };
+
     if (!hasForwardSplice && finalPostReady) {
+        if (mRdC6 && mRdC7) {
+            D3D12_RESOURCE_BARRIER c67ToSrv[2]{};
+            c67ToSrv[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToSrv[0].Transition.pResource = mRdC6.Get(); c67ToSrv[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToSrv[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; c67ToSrv[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            c67ToSrv[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToSrv[1].Transition.pResource = mRdC7.Get(); c67ToSrv[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToSrv[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; c67ToSrv[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            mainList->ResourceBarrier(2u, c67ToSrv);
+        }
+        D3D12_RESOURCE_BARRIER f1Opq{};
+        if (mRdOpaqueDepthCopy) {
+            f1Opq.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; f1Opq.Transition.pResource = mRdOpaqueDepthCopy.Get(); f1Opq.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; f1Opq.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; f1Opq.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            mainList->ResourceBarrier(1u, &f1Opq);
+        }
+        BedrockLodOutputsV1 lodOutF1{};
+        if (interop::InteropHost::Instance().HasProvider()) {
+            syncLodCameraAndEnv();
+            BedrockLodRenderContextV1 lodCtx{};
+            lodCtx.structSize             = sizeof(BedrockLodRenderContextV1);
+            lodCtx.abiVersion             = BEDROCK_MOD_INTEROP_ABI_V1;
+            lodCtx.outputWidth            = targets.width;
+            lodCtx.outputHeight           = targets.height;
+            lodCtx.frameIndex             = frameIdx;
+            lodCtx.d3d12YDown             = 1u;
+            lodCtx.inNativeVvBypass       = 0u;
+            lodCtx.nativeOpaqueDepth      = mRdOpaqueDepthCopy.Get();
+            lodCtx.nativeTranslucentDepth = hasTranslucentSplice ? targets.translucentDepth : mRdOpaqueDepthCopy.Get();
+            lodCtx.nativeHandDepth        = nullptr;
+            interop::InteropHost::Instance().RecordLodPasses(mDevice, mainList, lodCtx, lodOutF1);
+        }
         g_FinalPostPass.Dispatch(
             mainList, postRes, execRes.colortex0, true, camSnap, postSettings, eyeMedium, frameTimeSec,
-            ba[26], ba[27], mStateTracker->SpecAlbedoResource()
+            ba[26], ba[27], mStateTracker->SpecAlbedoResource(), nullptr, nullptr, jitter,
+            targets.gbuf1Unorm8, mRdOpaqueDepthCopy.Get(),
+            lodOutF1.hasValidOutput ? &lodOutF1 : nullptr
         );
+        if (mRdOpaqueDepthCopy) {
+            std::swap(f1Opq.Transition.StateBefore, f1Opq.Transition.StateAfter);
+            mainList->ResourceBarrier(1u, &f1Opq);
+        }
+        if (mRdC6 && mRdC7) {
+            D3D12_RESOURCE_BARRIER c67ToUav[2]{};
+            c67ToUav[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToUav[0].Transition.pResource = mRdC6.Get(); c67ToUav[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToUav[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; c67ToUav[0].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            c67ToUav[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToUav[1].Transition.pResource = mRdC7.Get(); c67ToUav[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToUav[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; c67ToUav[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            mainList->ResourceBarrier(2u, c67ToUav);
+        }
     }
 
-    mStateTracker->AdvanceRenderDragonPingPong();
     if (FAILED(mainList->Close())) {
         WriteCalibrationLine("[RD_SPLICE] ERROR: mainList->Close() failed");
         return false;
@@ -751,7 +888,7 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
             const D3D12_RESOURCE_DESC hdd = targets.handDepth->GetDesc();
             if (hdd.Width == targets.width && hdd.Height == targets.height) { handDepthRes = targets.handDepth; }
         }
-        D3D12_RESOURCE_BARRIER prePost[4]{};
+        D3D12_RESOURCE_BARRIER prePost[5]{};
         uint32_t prePostCount = 0u;
         if (needHdrStateFix) {
             prePost[prePostCount].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -770,12 +907,12 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
             ++prePostCount;
         }
         if (prePostCount > 0u) { listC->ResourceBarrier(prePostCount, prePost); }
-        if (hasTranslucentSplice && mGlassCompositeCb && mRdOpaqueDepthCopy && mRdC7) {
+        if (mGlassCompositeCb && mRdOpaqueDepthCopy && mRdC7) {
             D3D12_RESOURCE_BARRIER opqSrv{}; opqSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             opqSrv.Transition.pResource = mRdOpaqueDepthCopy.Get(); opqSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             opqSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; opqSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             listC->ResourceBarrier(1u, &opqSrv);
-            abi::ArkeFrameResources glassRes = execRes; glassRes.colortex5 = hdrTarget; glassRes.colortex7 = mRdC7.Get(); glassRes.depthtex0 = targets.translucentDepth;
+            abi::VibrantPtFrameResources glassRes = execRes; glassRes.colortex5 = hdrTarget; glassRes.colortex7 = mRdC7.Get(); glassRes.depthtex0 = hasTranslucentSplice ? targets.translucentDepth : mRdOpaqueDepthCopy.Get();
             mGlassCompositeCb(listC, glassRes, targets.deferredHdr, mRdOpaqueDepthCopy.Get(), handDepthRes);
             D3D12_RESOURCE_BARRIER pG[2]{};
             pG[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; pG[0].UAV.pResource = hdrTarget;
@@ -798,12 +935,33 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
         prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         prePost[prePostCount].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         ++prePostCount;
+        if (mRdOpaqueDepthCopy) {
+            prePost[prePostCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; prePost[prePostCount].Transition.pResource = mRdOpaqueDepthCopy.Get(); prePost[prePostCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; prePost[prePostCount].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; ++prePostCount;
+        }
         listC->ResourceBarrier(prePostCount - c67Beg, prePost + c67Beg);
 
         if (finalPostReady) {
+            BedrockLodOutputsV1 lodOutFwd{};
+            if (interop::InteropHost::Instance().HasProvider()) {
+                syncLodCameraAndEnv();
+                BedrockLodRenderContextV1 lodCtx{};
+                lodCtx.structSize             = sizeof(BedrockLodRenderContextV1);
+                lodCtx.abiVersion             = BEDROCK_MOD_INTEROP_ABI_V1;
+                lodCtx.outputWidth            = targets.width;
+                lodCtx.outputHeight           = targets.height;
+                lodCtx.frameIndex             = frameIdx;
+                lodCtx.d3d12YDown             = 1u;
+                lodCtx.inNativeVvBypass       = 0u;
+                lodCtx.nativeOpaqueDepth      = mRdOpaqueDepthCopy.Get();
+                lodCtx.nativeTranslucentDepth = hasTranslucentSplice ? targets.translucentDepth : mRdOpaqueDepthCopy.Get();
+                lodCtx.nativeHandDepth        = handDepthRes;
+                interop::InteropHost::Instance().RecordLodPasses(mDevice, listC, lodCtx, lodOutFwd);
+            }
             g_FinalPostPass.Dispatch(
                 listC, postRes, execRes.colortex0, true, camSnap, postSettings, eyeMedium, frameTimeSec,
-                ba[26], ba[27], mStateTracker->SpecAlbedoResource(), targets.deferredHdr, handDepthRes
+                ba[26], ba[27], mStateTracker->SpecAlbedoResource(), targets.deferredHdr, handDepthRes, jitter,
+                targets.gbuf1Unorm8, mRdOpaqueDepthCopy.Get(),
+                lodOutFwd.hasValidOutput ? &lodOutFwd : nullptr
             );
         }
 
@@ -856,6 +1014,9 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
         return false;
     }
 
+    // Advance ping-pong only after every splice command list closed cleanly and is about to be submitted!
+    mStateTracker->AdvanceRenderDragonPingPong();
+
     {
         std::lock_guard<std::mutex> lock(mMutex);
         mFrameRes.renderWidth  = scaledW;
@@ -892,7 +1053,7 @@ bool D3D12ArkeHook::RecordRdSpliceLists(
     return true;
 }
 
-void D3D12ArkeHook::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList) {
+void D3D12Runtime::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList) {
     if (cmdList == nullptr || mStateTracker == nullptr || mStreamline == nullptr || mDevice == nullptr) {
         return;
     }
@@ -900,8 +1061,8 @@ void D3D12ArkeHook::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList)
     LARGE_INTEGER dxrQpcStart{};
     QueryPerformanceCounter(&dxrQpcStart);
 
-    abi::ArkeFrameResources      res{};
-    TrackedArkeStates            trackedStates{};
+    abi::VibrantPtFrameResources      res{};
+    TrackedFrameStates            trackedStates{};
     camera::CameraHistoryTracker camSnap{};
     ID3D12Resource*              tlas         = nullptr;
     camera::JitterSample         jitter{};
@@ -1059,9 +1220,9 @@ void D3D12ArkeHook::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList)
         }
     }
 
-    abi::ArkeFrameResources opaqueRes = res;
+    abi::VibrantPtFrameResources opaqueRes = res;
     if (hasOpaqueDepth && keepOpqD) { opaqueRes.depthtex0 = keepOpqD.Get(); }
-    abi::ArkeFrameResources execRes = opaqueRes;
+    abi::VibrantPtFrameResources execRes = opaqueRes;
     if (useScaled) {
         execRes.colortex0    = mStateTracker->ScaledColor0();
         execRes.colortex1    = mStateTracker->ScaledColor1();
@@ -1183,8 +1344,8 @@ void D3D12ArkeHook::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList)
     // Zero-copy HDR target owned by FinalPostPass (DLSS-RR + CSTranslucent render directly into it)
     ID3D12Resource* hdrTarget = g_FinalPostPass.PrepareHdrTarget(mDevice, res.outputWidth, res.outputHeight);
     const bool      useZeroCopyHdr = (hdrTarget != nullptr);
-    abi::ArkeFrameResources dlssExecRes = execRes;
-    abi::ArkeFrameResources transRes    = res;
+    abi::VibrantPtFrameResources dlssExecRes = execRes;
+    abi::VibrantPtFrameResources transRes    = res;
     if (useZeroCopyHdr) {
         dlssExecRes.colortex5 = hdrTarget;
         transRes.colortex5    = hdrTarget;
@@ -1258,7 +1419,7 @@ void D3D12ArkeHook::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList)
             ? static_cast<float>(static_cast<double>(nowQpc.QuadPart - g_PostStartQpc.QuadPart) / static_cast<double>(mQpcFreq.QuadPart))
             : 0.0f;
 
-        const core::VanillaRTSettings postSettings = core::SettingsStore::Instance().Snapshot();
+        const core::VibrantPtSettings postSettings = core::SettingsStore::Instance().Snapshot();
         const int eyeMedium = core::SettingsStore::Instance().EyeMedium();
         float ba[28]{};
         GetLiveBiomeAtmosphere(ba);
@@ -1268,7 +1429,7 @@ void D3D12ArkeHook::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList)
         );
     }
 
-    // Barrier Set 3: colortex5 -> PIXEL_SHADER_RESOURCE (or saved SRV state) and restore Arke G-buffers
+    // Barrier Set 3: colortex5 -> PIXEL_SHADER_RESOURCE (or saved SRV state) and restore RenderDragon G-buffers
     mStateTracker->TransitionPreFinal(cmdList, res);
 
     if (doTs) {
@@ -1386,4 +1547,4 @@ void D3D12ArkeHook::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList)
 }
 
 
-} // namespace vanillart::hook
+} // namespace vibrantpt::hook

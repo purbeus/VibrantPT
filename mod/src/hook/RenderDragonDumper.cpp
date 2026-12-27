@@ -4,6 +4,7 @@
 #include <Windows.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,15 +13,15 @@
 #include <fstream>
 #include <sstream>
 
-namespace vanillart::hook {
+namespace vibrantpt::hook {
 
 namespace {
 
 const char* GetTriggerPath() noexcept {
     static const std::string p = [] {
         char tmp[MAX_PATH]{};
-        vanillart::core::GetLogDirA(MAX_PATH, tmp);
-        return std::string(tmp) + "vanillart_trigger_rd_dump.txt";
+        vibrantpt::core::GetLogDirA(MAX_PATH, tmp);
+        return std::string(tmp) + "vibrantpt_trigger_rd_dump.txt";
     }();
     return p.c_str();
 }
@@ -28,8 +29,8 @@ const char* GetTriggerPath() noexcept {
 const char* GetDumpLogPath() noexcept {
     static const std::string p = [] {
         char tmp[MAX_PATH]{};
-        vanillart::core::GetLogDirA(MAX_PATH, tmp);
-        return std::string(tmp) + "vanillart_rd_dump.log";
+        vibrantpt::core::GetLogDirA(MAX_PATH, tmp);
+        return std::string(tmp) + "vibrantpt_rd_dump.log";
     }();
     return p.c_str();
 }
@@ -377,17 +378,21 @@ void RenderDragonDumper::InitializeOnce() noexcept {
     if (mInitialized.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-#if defined(VANILLART_STANDALONE)
-    mDisableArkeEnv = true;
+#if defined(VIBRANTPT_STANDALONE)
+    mDisableLegacyPathEnv = true;
 #endif
-    if (const char* v = std::getenv("VANILLART_DISABLE_ARKE"); v != nullptr && v[0] == '1') {
-        mDisableArkeEnv = true;
+    if (const char* v = std::getenv("VIBRANTPT_DISABLE_LEGACY_PATH"); v != nullptr && v[0] == '1') {
+        mDisableLegacyPathEnv = true;
     }
-    if (const char* v = std::getenv("VANILLART_FRONTEND"); v != nullptr && std::strcmp(v, "renderdragon") == 0) {
-        mDisableArkeEnv = true;
+    if (const char* v = std::getenv("VIBRANTPT_FRONTEND"); v != nullptr && std::strcmp(v, "renderdragon") == 0) {
+        mDisableLegacyPathEnv = true;
     }
-    if (const char* v = std::getenv("VANILLART_RD_DUMP"); v != nullptr && v[0] == '1') {
+    if (const char* v = std::getenv("VIBRANTPT_RD_DUMP"); v != nullptr && v[0] == '1') {
         mAutoDumpEnv = true;
+    }
+    // S-12: AppContainer trigger-file polling is disabled by default; requires explicit debug toggle.
+    if (const char* v = std::getenv("VIBRANTPT_ENABLE_RD_DUMP_POLL"); v != nullptr && v[0] == '1') {
+        mEnableTriggerFilePoll = true;
     }
 }
 
@@ -499,7 +504,7 @@ void RenderDragonDumper::OnPresent(
     } else if (mAutoDumpEnv && !mAutoDumpFired && frameIdx >= 120u) {
         mAutoDumpFired = true;
         shouldArm      = true;
-    } else if ((frameIdx % 30u) == 0u) {
+    } else if (mEnableTriggerFilePoll && (frameIdx % 30u) == 0u) {
         std::error_code ec;
         if (std::filesystem::exists(GetTriggerPath(), ec)) {
             std::filesystem::remove(GetTriggerPath(), ec);
@@ -599,29 +604,54 @@ void RenderDragonDumper::TrackComputePso(const D3D12_COMPUTE_PIPELINE_STATE_DESC
     pm.csDig = ExtractDxbcDigestHex(desc->CS.pShaderBytecode, desc->CS.BytecodeLength);
     std::lock_guard<std::mutex> lock(mMutex); mPsoMeta[pso] = std::move(pm);
 }
-static size_t SubobjPayloadSize(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE st) noexcept {
+struct DumperSubobjLayout {
+    size_t innerOff  = 0u;
+    size_t innerSize = 0u;
+    size_t stride    = 0u;
+};
+template <typename T>
+constexpr DumperSubobjLayout MakeDumperSubobjLayout() noexcept {
+    struct alignas(void*) StreamSubobjProbe {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+        T                                   inner;
+    };
+    return DumperSubobjLayout{
+        offsetof(StreamSubobjProbe, inner),
+        sizeof(T),
+        sizeof(StreamSubobjProbe)
+    };
+}
+static DumperSubobjLayout GetDumperSubobjLayout(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE st) noexcept {
     switch (st) {
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: return sizeof(ID3D12RootSignature*);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: return sizeof(D3D12_SHADER_BYTECODE);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: return sizeof(D3D12_STREAM_OUTPUT_DESC);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: return sizeof(D3D12_BLEND_DESC);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK: return sizeof(UINT);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER: return sizeof(D3D12_RASTERIZER_DESC);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL: return sizeof(D3D12_DEPTH_STENCIL_DESC);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT: return sizeof(D3D12_INPUT_LAYOUT_DESC);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE: return sizeof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY: return sizeof(D3D12_PRIMITIVE_TOPOLOGY_TYPE);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: return sizeof(D3D12_RT_FORMAT_ARRAY);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: return sizeof(DXGI_FORMAT);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC: return sizeof(DXGI_SAMPLE_DESC);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: return sizeof(D3D12_CACHED_PIPELINE_STATE);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS: return sizeof(D3D12_PIPELINE_STATE_FLAGS);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: return sizeof(D3D12_DEPTH_STENCIL_DESC1);
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: return sizeof(D3D12_VIEW_INSTANCING_DESC);
-    default: return 0u;
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:        return MakeDumperSubobjLayout<ID3D12RootSignature*>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS:                    return MakeDumperSubobjLayout<D3D12_SHADER_BYTECODE>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:         return MakeDumperSubobjLayout<D3D12_STREAM_OUTPUT_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:                 return MakeDumperSubobjLayout<D3D12_BLEND_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:             return MakeDumperSubobjLayout<UINT>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:            return MakeDumperSubobjLayout<D3D12_RASTERIZER_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1:           return MakeDumperSubobjLayout<D3D12_RASTERIZER_DESC1>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2:           return MakeDumperSubobjLayout<D3D12_RASTERIZER_DESC2>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:         return MakeDumperSubobjLayout<D3D12_DEPTH_STENCIL_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:        return MakeDumperSubobjLayout<D3D12_DEPTH_STENCIL_DESC1>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2:        return MakeDumperSubobjLayout<D3D12_DEPTH_STENCIL_DESC2>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:          return MakeDumperSubobjLayout<D3D12_INPUT_LAYOUT_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:    return MakeDumperSubobjLayout<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY:    return MakeDumperSubobjLayout<D3D12_PRIMITIVE_TOPOLOGY_TYPE>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS: return MakeDumperSubobjLayout<D3D12_RT_FORMAT_ARRAY>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT:  return MakeDumperSubobjLayout<DXGI_FORMAT>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:           return MakeDumperSubobjLayout<DXGI_SAMPLE_DESC>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:            return MakeDumperSubobjLayout<D3D12_CACHED_PIPELINE_STATE>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:                 return MakeDumperSubobjLayout<D3D12_PIPELINE_STATE_FLAGS>();
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:       return MakeDumperSubobjLayout<D3D12_VIEW_INSTANCING_DESC>();
+    default: return {};
     }
 }
 void RenderDragonDumper::TrackPipelineStateStream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, ID3D12PipelineState* pso) noexcept {
@@ -631,14 +661,15 @@ void RenderDragonDumper::TrackPipelineStateStream(const D3D12_PIPELINE_STATE_STR
     const auto* end = cur + desc->SizeInBytes;
     while (cur + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= end) {
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE st{}; std::memcpy(&st, cur, sizeof(st));
-        const size_t sz = SubobjPayloadSize(st); if (sz == 0u) break;
-        const uint8_t* pay = cur + 8u; if (pay + sz > end) break;
-        if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) { D3D12_SHADER_BYTECODE sb{}; std::memcpy(&sb, pay, sz); pm.vsDig = ExtractDxbcDigestHex(sb.pShaderBytecode, sb.BytecodeLength); }
-        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) { D3D12_SHADER_BYTECODE sb{}; std::memcpy(&sb, pay, sz); pm.psDig = ExtractDxbcDigestHex(sb.pShaderBytecode, sb.BytecodeLength); }
-        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) { D3D12_SHADER_BYTECODE sb{}; std::memcpy(&sb, pay, sz); pm.isCompute = true; pm.csDig = ExtractDxbcDigestHex(sb.pShaderBytecode, sb.BytecodeLength); }
-        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) { D3D12_RT_FORMAT_ARRAY r{}; std::memcpy(&r, pay, sz); pm.numRtvs = r.NumRenderTargets; pm.rtv0 = (r.NumRenderTargets > 0u) ? r.RTFormats[0] : DXGI_FORMAT_UNKNOWN; }
-        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) { std::memcpy(&pm.dsv, pay, sz); }
-        cur = pay + ((sz + 7u) & ~size_t(7u));
+        const DumperSubobjLayout lay = GetDumperSubobjLayout(st);
+        if (lay.stride == 0u || cur + lay.innerOff + lay.innerSize > end) break;
+        const uint8_t* pay = cur + lay.innerOff;
+        if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS) { D3D12_SHADER_BYTECODE sb{}; std::memcpy(&sb, pay, lay.innerSize); pm.vsDig = ExtractDxbcDigestHex(sb.pShaderBytecode, sb.BytecodeLength); }
+        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) { D3D12_SHADER_BYTECODE sb{}; std::memcpy(&sb, pay, lay.innerSize); pm.psDig = ExtractDxbcDigestHex(sb.pShaderBytecode, sb.BytecodeLength); }
+        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) { D3D12_SHADER_BYTECODE sb{}; std::memcpy(&sb, pay, lay.innerSize); pm.isCompute = true; pm.csDig = ExtractDxbcDigestHex(sb.pShaderBytecode, sb.BytecodeLength); }
+        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) { D3D12_RT_FORMAT_ARRAY r{}; std::memcpy(&r, pay, lay.innerSize); pm.numRtvs = r.NumRenderTargets; pm.rtv0 = (r.NumRenderTargets > 0u) ? r.RTFormats[0] : DXGI_FORMAT_UNKNOWN; }
+        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) { std::memcpy(&pm.dsv, pay, lay.innerSize); }
+        cur += lay.stride;
     }
     std::lock_guard<std::mutex> lock(mMutex); mPsoMeta[pso] = std::move(pm);
 }
@@ -929,7 +960,7 @@ void RenderDragonDumper::FlushLog() noexcept {
     std::ofstream out(GetDumpLogPath(), std::ios::out | std::ios::trunc);
     if (!out.is_open()) return;
 
-    out << "=== VanillaRT RenderDragon D3D12 Frame Dump ===\n";
+    out << "=== VibrantPT RenderDragon D3D12 Frame Dump ===\n";
     out << "Swapchain: " << mCaptureSwapW << "x" << mCaptureSwapH << " " << DxgiFormatName(mCaptureSwapFmt)
         << " | FrameIndex: " << mCaptureFrameIdx
         << " | TrackedTex2D(>=320x180): " << totalTracked
@@ -1042,11 +1073,11 @@ void RenderDragonDumper::FlushLog() noexcept {
     { std::lock_guard<std::mutex> lock(mMutex); psoSnap = mPsoMeta; cmdSnap = mCmdSummaries; }
     std::unordered_map<std::string, std::string> digToMat;
     {
-        char exePath[MAX_PATH]{};
-        GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        std::filesystem::path matDir = std::filesystem::path(exePath).parent_path() / "data" / "renderer" / "materials";
+        wchar_t exePathW[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePathW, MAX_PATH);
+        std::filesystem::path matDir = std::filesystem::path(exePathW).parent_path() / L"data" / L"renderer" / L"materials";
         std::error_code ec;
-        if (!std::filesystem::exists(matDir, ec)) matDir = "C:\\XboxGames\\Minecraft for Windows\\Content\\data\\renderer\\materials";
+        if (!std::filesystem::exists(matDir, ec)) matDir = L"C:\\XboxGames\\Minecraft for Windows\\Content\\data\\renderer\\materials";
         if (std::filesystem::exists(matDir, ec)) {
             for (const auto& ent : std::filesystem::directory_iterator(matDir, ec)) {
                 if (!ent.is_regular_file()) continue;
@@ -1130,4 +1161,4 @@ void RenderDragonDumper::FlushLog() noexcept {
     out.flush();
 }
 
-} // namespace vanillart::hook
+} // namespace vibrantpt::hook

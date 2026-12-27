@@ -10,22 +10,59 @@
 #include <sstream>
 #include <vector>
 
-namespace vanillart::standalone {
+namespace vibrantpt::standalone {
 
 namespace {
 
-std::string TempPathOf(const char* filename) {
-    char tmp[MAX_PATH]{};
-    const DWORD n = vanillart::core::GetLogDirA(MAX_PATH, tmp);
+std::filesystem::path TempPathOf(const wchar_t* filename) {
+    wchar_t tmpW[MAX_PATH]{};
+    const DWORD n = vibrantpt::core::GetLogDirW(MAX_PATH, tmpW);
     if (n > 0u && n < MAX_PATH - 64u) {
-        return std::string(tmp) + filename;
+        return std::filesystem::path(std::wstring(tmpW, n)) / filename;
     }
-    return std::string(filename);
+    return {}; // S-07: Never fall back to CWD when log dir is unavailable
+}
+
+std::string EscapeJsonStr(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (static_cast<unsigned char>(c) >= 0x20u) out.push_back(c);
+    }
+    return out;
+}
+
+bool WriteTextAtomic(const std::filesystem::path& target, const std::string& content) {
+    if (target.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path tmp = target.wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream out(tmp, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!out.is_open()) return false;
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
 }
 
 // Minimal, safe JSON string-map / section extractor (no external JSON dependency).
 std::string ReadFileText(const std::filesystem::path& p) {
-    std::ifstream in(p, std::ios::in);
+    if (p.empty()) return {};
+    std::ifstream in(p, std::ios::in | std::ios::binary);
     if (!in.is_open()) return {};
     std::ostringstream ss;
     ss << in.rdbuf();
@@ -140,12 +177,21 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
     if (!PatternScanner::GetHostTextSection(mModuleBase, textStart, textSize, ts, soi)) {
         return false;
     }
+    mOffsetsVerified     = false;
+    mProvisionalUnseenPe = false;
+    mResolvedRvas.clear();
+
+    const uintptr_t textRvaStart = (textStart >= mModuleBase) ? (textStart - mModuleBase) : 0u;
+    const uintptr_t textRvaEnd   = textRvaStart + static_cast<uintptr_t>(textSize);
+    auto isRvaInText = [&](uintptr_t rva) noexcept -> bool {
+        return rva >= textRvaStart && rva < textRvaEnd;
+    };
 
     char keyBuf[32]{};
     std::snprintf(keyBuf, sizeof(keyBuf), "%08X_%08X", ts, soi);
     mHostPeKey = keyBuf;
 
-    const std::filesystem::path jsonPath = modDir / "offsets.json";
+    const std::filesystem::path jsonPath = modDir / L"offsets.json";
     const std::string text = ReadFileText(jsonPath);
 
     std::unordered_map<std::string, std::string> signatures;
@@ -159,19 +205,28 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
             }
         }
         const std::string quotedKey = "\"" + mHostPeKey + "\"";
-        if (const size_t verPos = text.find(quotedKey); verPos != std::string::npos) {
-            const size_t vb = text.find('{', verPos);
+        size_t verPos = text.find(quotedKey);
+        const bool exactPeMatch = (verPos != std::string::npos);
+        if (!exactPeMatch) {
+            const size_t lastVer = text.rfind("\"offsetsVerified\": true");
+            if (lastVer != std::string::npos) {
+                const size_t openB = text.rfind('{', lastVer);
+                if (openB != std::string::npos) verPos = openB;
+            }
+        }
+        if (verPos != std::string::npos) {
+            const size_t vb = exactPeMatch ? text.find('{', verPos) : verPos;
             const std::string verBlock = (vb != std::string::npos) ? ExtractBraceBlock(text, vb) : std::string{};
-            if (verBlock.find("\"offsetsVerified\": true") != std::string::npos ||
-                verBlock.find("\"offsetsVerified\":true") != std::string::npos) {
+            if (exactPeMatch && (verBlock.find("\"offsetsVerified\": true") != std::string::npos ||
+                verBlock.find("\"offsetsVerified\":true") != std::string::npos)) {
                 mOffsetsVerified = true;
             }
-            if (const size_t rp = verBlock.find("\"rvas\""); rp != std::string::npos) {
+            if (exactPeMatch) if (const size_t rp = verBlock.find("\"rvas\""); rp != std::string::npos) {
                 const size_t rb = verBlock.find('{', rp);
                 if (rb != std::string::npos) {
                     for (const auto& [k, v] : ParseFlatStringObject(ExtractBraceBlock(verBlock, rb))) {
                         const uintptr_t rva = static_cast<uintptr_t>(std::strtoull(v.c_str(), nullptr, 0));
-                        if (rva != 0u) preRvas[k] = rva;
+                        if (isRvaInText(rva)) preRvas[k] = rva;
                     }
                 }
             }
@@ -241,6 +296,8 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
                         if (auto it = m.find("mMax"); it != m.end()) mStructs.lcMax = it->second;
                         if (auto it = m.find("mSubChunks"); it != m.end()) mStructs.lcSubChunks = it->second;
                         if (auto it = m.find("subChunkSize"); it != m.end()) mStructs.lcSubChunkSize = it->second;
+                        if (auto it = m.find("mBiomeSubchunks"); it != m.end()) mStructs.lcBiomeSubchunks = it->second;
+                        if (auto it = m.find("m2DBiomes"); it != m.end()) mStructs.lc2dBiomes = it->second;
                     });
                     loadStruct("SubChunk", [&](const auto& m) {
                         if (auto it = m.find("mBlocksReadPtr"); it != m.end()) mStructs.scBlocksReadPtr = it->second;
@@ -261,15 +318,18 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
                         if (auto it = m.find("mNameInfo"); it != m.end()) mStructs.btNameInfo = it->second;
                         if (auto it = m.find("mFullNameStrOffset"); it != m.end()) mStructs.btFullNameStrOffset = it->second;
                     });
+                    loadStruct("Biome", [&](const auto& m) {
+                        if (auto it = m.find("mNameDirect"); it != m.end()) mStructs.biomeNameDirect = it->second;
+                    });
                 }
             }
         }
     }
 
-    // Tier 2: Check logs\offsets_cache.json if HostPeKey was not in offsets.json
+    // Tier 2: Check logs\offsets_cache.json if HostPeKey was not in offsets.json (S-02: strictly validate against host .text bounds)
     bool loadedFromTier2Cache = false;
-    const std::string cachePath = TempPathOf("offsets_cache.json");
-    if (!mOffsetsVerified && preRvas.empty()) {
+    const std::filesystem::path cachePath = TempPathOf(L"offsets_cache.json");
+    if (!mOffsetsVerified && preRvas.empty() && !cachePath.empty()) {
         const std::string cacheText = ReadFileText(cachePath);
         if (!cacheText.empty()) {
             const std::string quotedKey = "\"" + mHostPeKey + "\"";
@@ -281,7 +341,7 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
                     if (rb != std::string::npos) {
                         for (const auto& [k, v] : ParseFlatStringObject(ExtractBraceBlock(cBlock, rb))) {
                             const uintptr_t rva = static_cast<uintptr_t>(std::strtoull(v.c_str(), nullptr, 0));
-                            if (rva != 0u) {
+                            if (isRvaInText(rva)) {
                                 preRvas[k] = rva;
                                 mResolvedRvas[k] = rva;
                             }
@@ -295,9 +355,13 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
         }
     }
 
-    std::ofstream sigLog(TempPathOf("vanillart_sigscan.log"), std::ios::out | std::ios::trunc);
+    const std::filesystem::path sigLogPath = TempPathOf(L"vibrantpt_sigscan.log");
+    std::ofstream sigLog;
+    if (!sigLogPath.empty()) {
+        sigLog.open(sigLogPath, std::ios::out | std::ios::trunc | std::ios::binary);
+    }
     if (sigLog.is_open()) {
-        sigLog << "=== VanillaRT Standalone SigScan ===\n";
+        sigLog << "=== VibrantPT Standalone SigScan ===\n";
         sigLog << "HostKey=" << mHostPeKey
                << " Base=0x" << std::hex << mModuleBase
                << " TextStart=0x" << textStart
@@ -315,12 +379,14 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
             const size_t cnt = PatternScanner::ScanTextUnique(pat.c_str(), hits, 4u);
             uintptr_t funcEntryRva = 0u;
             if (cnt == 1u) {
-                funcEntryRva        = PatternScanner::ResolveFunctionStartRva(mModuleBase + hits[0], mModuleBase);
-                discoveredRvas[sym] = funcEntryRva;
-                mResolvedRvas[sym]  = funcEntryRva;
+                funcEntryRva = PatternScanner::ResolveFunctionStartRva(mModuleBase + hits[0], mModuleBase);
+                if (isRvaInText(funcEntryRva)) {
+                    discoveredRvas[sym] = funcEntryRva;
+                    mResolvedRvas[sym]  = funcEntryRva;
+                }
             } else if (mOffsetsVerified) {
                 auto pit = preRvas.find(sym);
-                if (pit != preRvas.end()) {
+                if (pit != preRvas.end() && isRvaInText(pit->second)) {
                     mResolvedRvas[sym] = pit->second;
                 }
             }
@@ -338,43 +404,55 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
             }
         }
 
-        // Persist Tier-2 automatic AOB results to logs\offsets_cache.json for unseen PE keys
-        if (!mOffsetsVerified && !mResolvedRvas.empty()) {
-            std::ofstream cacheOut(cachePath, std::ios::out | std::ios::trunc);
-            if (cacheOut.is_open()) {
-                cacheOut << "{\n  \"" << mHostPeKey << "\": {\n    \"rvas\": {\n";
-                size_t idx = 0u;
-                for (const auto& [sym, rva] : mResolvedRvas) {
-                    cacheOut << "      \"" << sym << "\": \"0x" << std::hex << rva << std::dec << "\"";
-                    if (++idx < mResolvedRvas.size()) cacheOut << ",";
-                    cacheOut << "\n";
-                }
-                cacheOut << "    }\n  }\n}\n";
+        // Persist Tier-2 automatic AOB results atomically with escaped JSON keys
+        if (!mOffsetsVerified && !mResolvedRvas.empty() && !cachePath.empty()) {
+            std::ostringstream cacheOut;
+            cacheOut << "{\n  \"" << EscapeJsonStr(mHostPeKey) << "\": {\n    \"rvas\": {\n";
+            size_t idx = 0u;
+            for (const auto& [sym, rva] : mResolvedRvas) {
+                cacheOut << "      \"" << EscapeJsonStr(sym) << "\": \"0x" << std::hex << rva << std::dec << "\"";
+                if (++idx < mResolvedRvas.size()) cacheOut << ",";
+                cacheOut << "\n";
             }
+            cacheOut << "    }\n  }\n}\n";
+            WriteTextAtomic(cachePath, cacheOut.str());
         }
     }
 
-    // Write logs\vanillart_discovered_offsets.json for Orchestrator lookahead
-    std::ofstream disc(TempPathOf("vanillart_discovered_offsets.json"), std::ios::out | std::ios::trunc);
-    if (disc.is_open()) {
-        disc << "{\n  \"peKey\": \"" << mHostPeKey << "\",\n  \"rvas\": {\n";
+    // S-02/S-03: Never silently promote mOffsetsVerified=true on an unseen PE.
+    // Instead mark provisional so StandaloneWorldAdapter validates live camera (finite + FOV [0.2..2.8] + dim 0..2) before arming.
+    if (!mOffsetsVerified &&
+        ResolveVA("LevelRendererCamera::$render") != 0u &&
+        ResolveVA("LevelRendererCamera::$preRenderUpdate") != 0u &&
+        ResolveVA("MouseDevice::feed") != 0u &&
+        ResolveVA("RenderChunkBuilder::build") != 0u) {
+        mProvisionalUnseenPe = true;
+        if (sigLog.is_open()) {
+            sigLog << "\n[TIER2_PROVISIONAL] All 4 critical hooks resolved uniquely inside .text; awaiting live camera/FOV/dim sanity gate.\n";
+        }
+    }
+
+    // Write logs\vibrantpt_discovered_offsets.json atomically with escaped JSON strings
+    const std::filesystem::path discPath = TempPathOf(L"vibrantpt_discovered_offsets.json");
+    if (!discPath.empty()) {
+        std::ostringstream disc;
+        disc << "{\n  \"peKey\": \"" << EscapeJsonStr(mHostPeKey) << "\",\n  \"rvas\": {\n";
         size_t idx = 0u;
         for (const auto& [sym, rva] : discoveredRvas) {
-            disc << "    \"" << sym << "\": \"0x" << std::hex << rva << std::dec << "\"";
+            disc << "    \"" << EscapeJsonStr(sym) << "\": \"0x" << std::hex << rva << std::dec << "\"";
             if (++idx < discoveredRvas.size()) disc << ",";
             disc << "\n";
         }
         disc << "  }\n}\n";
+        WriteTextAtomic(discPath, disc.str());
     }
 
     return true;
 }
 
 bool BedrockOffsets::HasMinimumRequiredHooks() const noexcept {
-    // Tier 3 safe CFG-free check: require camera/render hook to be resolved
-    return ResolveVA("LevelRendererCamera::render") != 0u ||
-           ResolveVA("LevelRendererPlayer::render") != 0u ||
-           !mResolvedRvas.empty();
+    return ResolveVA("LevelRendererCamera::$render") != 0u &&
+           ResolveVA("LevelRendererCamera::$preRenderUpdate") != 0u;
 }
 
 uintptr_t BedrockOffsets::ResolveVA(const char* symbolName) const noexcept {
@@ -384,4 +462,4 @@ uintptr_t BedrockOffsets::ResolveVA(const char* symbolName) const noexcept {
     return mModuleBase + it->second;
 }
 
-} // namespace vanillart::standalone
+} // namespace vibrantpt::standalone

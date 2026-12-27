@@ -1,5 +1,8 @@
 #pragma once
 
+#include "interop/BedrockHostApiV1.h"
+
+#include <atomic>
 #include <cstdint>
 #include <d3d12.h>
 #include <mutex>
@@ -9,7 +12,7 @@
 #include <vector>
 #include <wrl/client.h>
 
-namespace vanillart::dxr {
+namespace vibrantpt::dxr {
 
 /// Automatically extracts 16x16 1-bit alpha cutout masks from retail Bedrock's
 /// installed PNG textures via Windows WIC (windowscodecs.dll) and uploads them
@@ -45,6 +48,7 @@ private:
 
     mutable std::mutex                      mMutex;
     bool                                    mCpuInitialized    = false;
+    const BedrockHostApiV2*                 mHostApiV2         = nullptr;
     uint32_t                                mMaskCount         = 0u;
     std::unordered_map<std::string, uint32_t> mNameToMaskId;
     std::vector<uint32_t>                   mPackedMasks; // index 0 = all-ones dummy mask
@@ -52,7 +56,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource>  mGpuBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource>  mUploadBuffer;
     uint32_t                                mUploadedWordCount = 0u;
-    bool                                    mGpuUploaded       = false;
+    std::atomic<bool>                       mGpuUploaded{ false };
 };
 
-} // namespace vanillart::dxr
+} // namespace vibrantpt::dxr

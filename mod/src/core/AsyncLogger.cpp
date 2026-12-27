@@ -4,9 +4,18 @@
 #include <cstdio>
 #include <cstring>
 
-namespace vanillart::core {
+namespace vibrantpt::core {
 
 namespace {
+
+std::wstring Utf8ToWideLogPath(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
 
 std::string MakeLogFilePath(const char* filename) {
     char logDir[MAX_PATH]{};
@@ -24,8 +33,8 @@ std::string MakeLogFilePath(const char* filename) {
 } // namespace
 
 AsyncLogger& AsyncLogger::Instance() noexcept {
-    static AsyncLogger sInstance;
-    return sInstance;
+    static AsyncLogger* sInstance = new AsyncLogger();
+    return *sInstance;
 }
 
 void AsyncLogger::EnsureStartedLocked() {
@@ -41,8 +50,8 @@ void AsyncLogger::EnqueueAppend(const std::string& filePath, std::string payload
         if (mStop) return;
         EnsureStartedLocked();
         if (mFrontQueue.size() >= kMaxQueuedEntries) {
-            // Drop oldest entry so render threads never stall
-            mFrontQueue.erase(mFrontQueue.begin());
+            // O(1) drop oldest entry so render threads never stall
+            mFrontQueue.pop_front();
         }
         mFrontQueue.push_back(LogEntry{ filePath, std::move(payload), false });
         ++mEnqueuedSeq;
@@ -58,7 +67,7 @@ void AsyncLogger::EnqueueOverwrite(const std::string& filePath, std::string payl
         if (mStop) return;
         EnsureStartedLocked();
         if (mFrontQueue.size() >= kMaxQueuedEntries) {
-            mFrontQueue.erase(mFrontQueue.begin());
+            mFrontQueue.pop_front();
         }
         mFrontQueue.push_back(LogEntry{ filePath, std::move(payload), true });
         ++mEnqueuedSeq;
@@ -69,7 +78,7 @@ void AsyncLogger::EnqueueOverwrite(const std::string& filePath, std::string payl
 
 void AsyncLogger::LogCalibration(const char* line) noexcept {
     if (line == nullptr) return;
-    static std::string sCalibPath = MakeLogFilePath("vanillart_calibration.log");
+    static std::string sCalibPath = MakeLogFilePath("vibrantpt_calibration.log");
     std::string msg(line);
     if (msg.empty() || msg.back() != '\n') {
         msg.push_back('\n');
@@ -79,7 +88,7 @@ void AsyncLogger::LogCalibration(const char* line) noexcept {
 
 void AsyncLogger::LogHitch(const std::string& line) noexcept {
     if (line.empty()) return;
-    static std::string sHitchPath = MakeLogFilePath("vanillart_hitch.log");
+    static std::string sHitchPath = MakeLogFilePath("vibrantpt_hitch.log");
     std::string msg = line;
     if (msg.back() != '\n') {
         msg.push_back('\n');
@@ -100,9 +109,19 @@ void AsyncLogger::FlushNow() noexcept {
     }
 }
 
+void AsyncLogger::CloseAllHandles() noexcept {
+    for (auto& [path, f] : mOpenFiles) {
+        if (f != nullptr) {
+            std::fflush(f);
+            std::fclose(f);
+        }
+    }
+    mOpenFiles.clear();
+}
+
 void AsyncLogger::Shutdown(bool processTerminating) noexcept {
     try {
-        std::vector<LogEntry> leftover;
+        std::deque<LogEntry> leftover;
         {
             std::lock_guard<std::mutex> lock(mMutex);
             if (!mStarted) return;
@@ -125,6 +144,7 @@ void AsyncLogger::Shutdown(bool processTerminating) noexcept {
             if (mWorker.joinable()) {
                 mWorker.join();
             }
+            CloseAllHandles();
         }
         mStarted = false;
     } catch (...) {
@@ -153,19 +173,40 @@ void AsyncLogger::WorkerLoop() {
         }
         mFlushCv.notify_all();
     }
+    CloseAllHandles();
 }
 
-void AsyncLogger::WriteBatch(const std::vector<LogEntry>& batch) noexcept {
+void AsyncLogger::WriteBatch(const std::deque<LogEntry>& batch) noexcept {
     for (const auto& entry : batch) {
         if (entry.filePath.empty()) continue;
-        FILE* f = std::fopen(entry.filePath.c_str(), entry.overwrite ? "wb" : "ab");
-        if (f != nullptr) {
-            if (!entry.payload.empty()) {
-                std::fwrite(entry.payload.data(), 1u, entry.payload.size(), f);
+        if (entry.overwrite) {
+            auto it = mOpenFiles.find(entry.filePath);
+            if (it != mOpenFiles.end()) {
+                if (it->second != nullptr) std::fclose(it->second);
+                mOpenFiles.erase(it);
             }
-            std::fclose(f);
+            const std::wstring wpath = Utf8ToWideLogPath(entry.filePath);
+            FILE* f = !wpath.empty() ? _wfopen(wpath.c_str(), L"wb") : std::fopen(entry.filePath.c_str(), "wb");
+            if (f != nullptr) {
+                if (!entry.payload.empty()) {
+                    std::fwrite(entry.payload.data(), 1u, entry.payload.size(), f);
+                }
+                std::fclose(f);
+            }
+            continue;
         }
+        FILE*& f = mOpenFiles[entry.filePath];
+        if (f == nullptr) {
+            const std::wstring wpath = Utf8ToWideLogPath(entry.filePath);
+            f = !wpath.empty() ? _wfopen(wpath.c_str(), L"ab") : std::fopen(entry.filePath.c_str(), "ab");
+        }
+        if (f != nullptr && !entry.payload.empty()) {
+            std::fwrite(entry.payload.data(), 1u, entry.payload.size(), f);
+        }
+    }
+    for (auto& [path, f] : mOpenFiles) {
+        if (f != nullptr) std::fflush(f);
     }
 }
 
-} // namespace vanillart::core
+} // namespace vibrantpt::core

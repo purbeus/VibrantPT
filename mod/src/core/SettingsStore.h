@@ -7,17 +7,61 @@
 #include <string>
 #include <string_view>
 
-namespace vanillart::core {
+namespace vibrantpt::core {
 
-/// Unified live settings owned by VanillaRT (persisted to vanillart_settings.json).
+/// Unified live settings owned by VibrantPT (persisted to vibrantpt_settings.json).
 /// Decouples all DXR, DLSS-RR, lighting, sky/fog, water/glass, and Stage D post-processing
-/// settings from Arke's shaderpack.txt so changes in the in-game F8 overlay apply immediately
+/// settings from RenderDragon's shaderpack.txt so changes in the in-game F8 overlay apply immediately
 /// with zero shader recompilation.
-struct VanillaRTSettings {
+struct VibrantPtSettings {
     // --- Performance & Upscaling ---
     bool  enableDlssRr        = true;
+    int   lightingPipeline    = 0; // 0=Path Traced (DLSS-RR), 1=Ray Traced (World-Texel + SR/Native)
+    int   worldTexelRes       = 1; // 0=8x8 (Perf/Retro), 1=16x16 (Exact MC), 2=32x32 (Ultra)
+    bool  enableRtDlssSr      = true;  // Ray Traced mode: use DLSS-SR (false = pure 1:1 Native)
+    bool  worldTexelSmooth    = false; // Ray Traced mode: coplanar 4-tap bilinear texel blend
     int   dlssMode            = 1; // 0=UltraPerf, 1=Perf, 2=Balanced, 3=Quality, 4=DLAA
     int   dlssRrPreset        = 1; // 0=PresetD, 1=PresetE (Balanced), 2=PresetF (Transformer HQ), 3=eDefault
+    int   reflexMode          = 1; // w88: 0=Off, 1=On (Low Latency), 2=On + Boost
+    int   postAaMode          = 1; // w89: 0=Off, 1=Silhouette (DitherTracer), 2=Full FXAA
+    bool  subpixelUnpackJitter = false; // w89f: Opt-in experimental 2x2/3x3 unpack jitter (default OFF for rock-steady 4K final)
+    int   selectionOutlineMode = 0; // w89: 0=Dynamic Contrast, 1=White, 2=Classic Black, 3=Off
+    int   skyDitherMode        = 0; // 1.2: 0=Subtle Screen-Space, 1=Crisp Pixel-Art, 2=Off
+    int   moonPhaseOverride    = -1;// 1.2: -1=Auto (World), 0..7=Full..Waxing Gibbous
+    int   auroraMode           = 0; // 1.2: 0=Auto (Cold/Full Moon), 1=Always, 2=Off
+    bool  enableHueShift       = true; // 1.2: Stage-D pixel-art warm-highlight/cool-shadow hue shift
+    float hueShiftStrength     = 1.00f;// 1.2: Hue shift intensity [0.0..2.0]
+    bool  enableHyperChromaGi  = true; // 1.2: Painterly hyper-chromatic GI bounce
+    float giBounceChroma       = 1.35f;// [1.0..2.2]
+    bool  enableCompShadowTint = true; // 1.2: Complementary shadow tinting vs sun color
+    float compShadowTintStr    = 0.65f;// [0.0..2.0]
+    bool  enableShadowTerm     = true; // 1.2: Saturated shadow terminators
+    float shadowTermChroma     = 0.75f;// [0.0..2.0]
+    bool  enableDualToneSpec   = true; // 1.2: Warm stylized direct specular sheen
+    float dualToneSpecStr      = 0.65f;// [0.0..2.0]
+    bool  enableTodColorScript = true; // 1.2: Biome-adaptive 5-act ToD color script
+    float todColorScriptStr    = 0.65f;// [0.0..1.5]
+    bool  enableBiomeSplitTone = true; // 1.2: Biome-coordinated illustrative split-toning
+    float biomeSplitToneStr    = 0.75f;// [0.0..2.0]
+    bool  enableShadowHueRamp  = true; // 1.2: Curated harmonic shadow-hue quantization
+    float shadowHueRampStr     = 0.55f;// [0.0..2.0]
+    bool  enableAerialPersp    = true; // 1.2: Painterly aerial color perspective
+    float aerialColorPerspStr  = 0.55f;// [0.0..2.0]
+    // --- 1.2 Wave 3: Rain, Water, Crystals & 1.0 Surface Refinements ---
+    bool  enableRainDripSheen   = true; // 1.2 W3: Rainy bottom-overhang drip edge glint
+    float rainDripSheenStr      = 0.75f;// [0.0..2.0]
+    bool  enableFlipbookRipples = true; // 1.2 W3: Flipbook rain-puddle ripples + dark damp border
+    float flipbookRippleStr     = 0.85f;// [0.0..2.0]
+    bool  enableCausticLattice  = true; // 1.2 W3: 16x16 underwater caustic lattice + wave-lap foam
+    float causticLatticeStr     = 0.80f;// [0.0..2.0]
+    bool  enableCrystalArtStyle = true; // 1.2 W3: Moonlit snow/sand twinkle + pastel-stepped iridescence
+    float crystalArtStyleStr    = 0.85f;// [0.0..2.0]
+    bool  enableMatAwareBevels  = true; // 1.2 W3: Material-aware extruded bevel normals
+    float matAwareBevelStr      = 0.80f;// [0.0..2.0]
+    bool  enablePixelHeatShimmer = true;// 1.2 W3: Quantized pixel-column lava heat shimmer
+    float pixelHeatShimmerStr   = 0.85f;// [0.0..2.0]
+    bool  enableHybridBloom     = true; // 1.2 W3: Hybrid crisp-core / smooth-glow bloom
+    float hybridBloomCoreStr    = 0.75f;// [0.0..2.0]
     bool  halfRateGi          = false; // w75: Checkerboard 0.5 spp quad-shared 1-bounce GI under DLSS-RR (default off for v1.0.0 fidelity)
     int   directLightSamples  = 1; // 0=Low(2+2), 1=Balanced(4+2), 2=High(8+4)
     int   volumetricQuality   = 1; // 0=Off, 1=Performance, 2=High
@@ -32,6 +76,9 @@ struct VanillaRTSettings {
     bool  skipDuplicateWaterPrepass = true; // w62: skip redundant post-listA2 WaterPrepass (CMD[59..62], 1,230 draws)
     bool  stripVanillaVertexAO = true; // w66-ao: Strip Bedrock Vibrant Visuals Smooth Lighting vertex AO (preserves biome tint)
     bool  unlockVsync          = false; // w76: Override Present SyncInterval=1 -> 0 for uncapped FPS & benchmarking
+    int   maxFrameLatency      = 2;     // 1.2 W3f: DXGI waitable swapchain frame latency (1=Serial, 2=Pipelined, 3=Max)
+    int   rtChunkDistance      = 0;     // 0=Auto (VRAM Tier), or 8/12/16/20/26/32 chunks
+    bool  simulate4GbVram      = false; // Forces LowVram4GB tier limits on desktop GPUs for budget testing
     // --- Direct & Indirect Lighting ---
     float sunBrightness       = 1.00f;
     float moonBrightness      = 0.35f;
@@ -131,7 +178,7 @@ struct VanillaRTSettings {
     float auroraStrength          = 1.00f; // [0.0..2.5] (WO-022: End + Full-Moon Overworld aurora)
 
     // --- w39k-1/w39k-3 IntegratedPBR+ Precedence, Extruded 3D Bevels & Stylized Optics ---
-    float packPbrBlend             = 0.00f; // [0.0..1.0] 0=VanillaRT IntegratedPBR+ precedence, 1=raw pack MERS/normals
+    float packPbrBlend             = 0.00f; // [0.0..1.0] 0=VibrantPT IntegratedPBR+ precedence, 1=raw pack MERS/normals
     float metalReflectivityBoost   = 1.00f; // [0.5..1.5]
     float dielectricGlossBoost     = 1.00f; // [0.5..1.5]
     float generatedNormalSharpness = 0.85f; // [0.0..1.0] 0=soft pillowy, 1=extruded flat-top tiny blocks
@@ -156,11 +203,28 @@ struct VanillaRTSettings {
     float starGlareStrength        = 0.65f; // [0.0..2.0]
     float starGlareThreshold       = 3.50f; // [1.0..12.0]
 
+    // --- Atmosphere & Horizon Cohesion (all live-toggleable in F8, atomically persisted) ---
+    bool  lodEdgeDecontaminate               = true;
+    bool  enablePhysicalAtmosphere           = true;
+    bool  enableValleyMist                   = true;
+    float valleyMistStrength                 = 1.00f; // [0.0..2.5]
+    bool  enableAlpenglow                    = true;
+    bool  enableCloudShadows                 = true;
+    bool  enableLodGodrays                   = true;
+    bool  enableLodWaterReflections          = true;
+    bool  enableDistantTerrainShadowsOnNative = true;
+
     // --- Transient Session Overrides (never persisted to JSON) ---
     int   biomePreviewOverride    = -1; // -1=Auto (World), 0..N-1=Biome Archetype Preview
     int   cloudPreviewOverride    = -1; // -1=Auto (Biome's Cloud Preset), 0..N-1=Force Preview Preset
     bool  triggerEndFlashNow      = false; // WO-021: transient trigger from F8 button
+    bool  bypassToVibrantVisuals  = false; // w88: A/B benchmark passthrough to native Mojang Vibrant Visuals
 };
+
+inline std::atomic<bool> g_BypassToVibrantVisuals{ false };
+[[nodiscard]] inline bool IsBypassToVibrantVisuals() noexcept {
+    return g_BypassToVibrantVisuals.load(std::memory_order_relaxed);
+}
 
 /// Live GPU/CPU frametime & VRAM telemetry snapshot displayed in the F8 overlay.
 struct TelemetrySnapshot {
@@ -190,12 +254,20 @@ struct TelemetrySnapshot {
     double   prehudMs      = 0.0;
     double   finalMs       = 0.0;
     double   mojangPreMs   = 0.0;
+    double   mojangMidMs   = 0.0;
     double   mojangFwdMs   = 0.0;
+    double   mojangPostMs  = 0.0;
     double   presentWaitMs = 0.0;
-    double   cpuPreDxrMs   = 0.0;
-    double   cpuDxrMs      = 0.0;
-    double   cpuPresentMs  = 0.0;
-    double   streamerMs    = 0.0;
+    double   cpuPreDxrMs    = 0.0;
+    double   cpuDxrMs       = 0.0;
+    double   cpuPresentMs   = 0.0;
+    float    detectedNativeChunks     = 16.0f;
+    bool     lodProviderConnected     = false;
+    bool     simpleFancyModeDetected  = false;
+    double   streamerMs     = 0.0;
+    double   cpuReflexMs    = 0.0;
+    double   cpuHooksMs     = 0.0;
+    double   cpuGameLogicMs = 0.0;
     double   p50Ms         = 0.0;
     double   p95Ms         = 0.0;
     double   p99Ms         = 0.0;
@@ -206,6 +278,8 @@ struct TelemetrySnapshot {
     uint32_t renderH       = 0u;
     uint32_t outputW       = 0u;
     uint32_t outputH       = 0u;
+    uint32_t swapW         = 0u;
+    uint32_t swapH         = 0u;
     uint32_t activeTlas    = 0u;
     uint32_t activeEmit    = 0u;
     uint32_t actorDraws    = 0u;
@@ -219,21 +293,21 @@ struct TelemetrySnapshot {
 };
 
 /// Applies one of the 4 curated quality presets (0=RTX 3050 60fps, 1=Balanced, 2=Quality, 3=Ultra).
-void ApplyQualityPreset(VanillaRTSettings& s, int presetIndex) noexcept;
+void ApplyQualityPreset(VibrantPtSettings& s, int presetIndex) noexcept;
 
 /// Returns 0..3 if all 7 performance knobs match a preset, or -1 for Custom.
-[[nodiscard]] int MatchQualityPreset(const VanillaRTSettings& s) noexcept;
+[[nodiscard]] int MatchQualityPreset(const VibrantPtSettings& s) noexcept;
 
 class SettingsStore {
 public:
     static SettingsStore& Instance() noexcept;
 
-    /// Initializes persistence paths (vanillart_settings.json next to vanillart-mod.dll),
+    /// Initializes persistence paths (vibrantpt_settings.json next to VibrantPT.dll),
     /// loading existing JSON or migrating legacy shaderpack.txt values once on first boot.
     void Initialize(const std::filesystem::path& modDirectory);
 
-    [[nodiscard]] VanillaRTSettings Snapshot() const noexcept;
-    void Update(const VanillaRTSettings& next, bool persistToDisk = true);
+    [[nodiscard]] VibrantPtSettings Snapshot() const noexcept;
+    void Update(const VibrantPtSettings& next, bool persistToDisk = true);
     void ResetDefaults(bool persistToDisk = true);
 
     /// Incremented on every Update/ResetDefaults so DLSS/renderer consumers detect changes cheaply.
@@ -242,13 +316,13 @@ public:
     [[nodiscard]] bool IsFirstRun() const noexcept { return mFirstRun.load(std::memory_order_acquire); }
     void ApplyLowVramDefaultsIfFirstRun(uint32_t vramBudgetMb);
 
-    /// Saves current settings immediately to vanillart_settings.json.
+    /// Saves current settings immediately to vibrantpt_settings.json.
     bool Save() const;
 
-    /// Returns path of vanillart_settings.json for display in the F8 overlay.
+    /// Returns path of vibrantpt_settings.json for display in the F8 overlay.
     [[nodiscard]] std::string SettingsPathUtf8() const;
 
-    /// Telemetry bridge updated by D3D12ArkeHook and read by ImGuiOverlay.
+    /// Telemetry bridge updated by D3D12Runtime and read by ImGuiOverlay.
     void UpdateTelemetry(const TelemetrySnapshot& snap) noexcept;
     void SetBiomeTelemetry(std::string_view biomeName, int dimId, float rain, float thunder) noexcept;
     [[nodiscard]] TelemetrySnapshot Telemetry() const noexcept;
@@ -259,6 +333,10 @@ public:
     /// Eye medium (0=air, 1=water, 2=lava) fed by the world adapter.
     void SetEyeMedium(int medium) noexcept { mEyeMedium.store(medium, std::memory_order_relaxed); }
     [[nodiscard]] int EyeMedium() const noexcept { return mEyeMedium.load(std::memory_order_relaxed); }
+
+    /// Set when world camera is active for >=60 frames without Vibrant Visuals MRTs (Simple/Fancy mode).
+    void SetSimpleFancyModeDetected(bool v) noexcept { mSimpleFancyModeDetected.store(v, std::memory_order_relaxed); }
+    [[nodiscard]] bool SimpleFancyModeDetected() const noexcept { return mSimpleFancyModeDetected.load(std::memory_order_relaxed); }
 
     /// One-click CSV benchmark trigger from the F8 overlay.
     void RequestBenchmark(uint32_t frames = 300u, float delaySec = 0.0f) noexcept {
@@ -283,11 +361,11 @@ public:
 private:
     SettingsStore() = default;
 
-    bool LoadFromJsonFile(const std::filesystem::path& path, VanillaRTSettings& out) const;
-    bool ImportLegacyShaderpackTxt(const std::filesystem::path& path, VanillaRTSettings& out) const;
+    bool LoadFromJsonFile(const std::filesystem::path& path, VibrantPtSettings& out) const;
+    bool ImportLegacyShaderpackTxt(const std::filesystem::path& path, VibrantPtSettings& out) const;
 
     mutable std::mutex    mMutex;
-    VanillaRTSettings     mSettings{};
+    VibrantPtSettings     mSettings{};
     TelemetrySnapshot     mTelemetry{};
     std::filesystem::path mJsonPath;
     bool                  mInitialized = false;
@@ -299,10 +377,11 @@ private:
     std::atomic<uint32_t> mBenchRequestDelayMs{ 0u };
     std::atomic<bool>     mStripVanillaVertexAO{ true };
     std::atomic<bool>     mEndFlashRequest{ false };
+    std::atomic<bool>     mSimpleFancyModeDetected{ false };
     char                  mBiomeName[64]{ "unknown" };
     int                   mDimensionId  = 0;
     float                 mRainLevel    = 0.0f;
     float                 mThunderLevel = 0.0f;
 };
 
-} // namespace vanillart::core
+} // namespace vibrantpt::core

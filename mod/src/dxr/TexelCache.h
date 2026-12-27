@@ -9,7 +9,7 @@
 #include <vector>
 #include <wrl/client.h>
 
-namespace vanillart::dxr {
+namespace vibrantpt::dxr {
 
 /// Owns the M3a world-space texel irradiance cache (2^21 x 32 B = 64 MB),
 /// per-pixel mod_texel_slot (R32_UINT), TexelCacheParams CBV ring (b1),
@@ -29,7 +29,7 @@ public:
 
     void Dispatch(
         ID3D12GraphicsCommandList*          cmdList,
-        const abi::ArkeFrameResources&      arkeRes,
+        const abi::VibrantPtFrameResources&      frameRes,
         const AccelerationStructureManager& asManager,
         ID3D12Resource*                     lightTreeBuffer,
         ID3D12Resource*                     top4GridBuffer,
@@ -50,7 +50,7 @@ public:
 
     void DispatchTranslucent(
         ID3D12GraphicsCommandList*          cmdList,
-        const abi::ArkeFrameResources&      arkeRes,
+        const abi::VibrantPtFrameResources&      frameRes,
         ID3D12Resource*                     opaqueDepth,
         const AccelerationStructureManager& asManager,
         ID3D12Resource*                     lightTreeBuffer,
@@ -63,7 +63,7 @@ public:
 
     void DispatchGlassComposite(
         ID3D12GraphicsCommandList*          cmdList,
-        const abi::ArkeFrameResources&      glassRes,
+        const abi::VibrantPtFrameResources&      glassRes,
         ID3D12Resource*                     deferredHdr,
         ID3D12Resource*                     opaqueDepth,
         ID3D12Resource*                     handDepth,
@@ -81,12 +81,12 @@ public:
     void RequestFullReset() noexcept { mForceResetNextDispatch.store(true, std::memory_order_release); }
 
 private:
-    static constexpr uint32_t kFrameSlots          = 3u;
-    static constexpr uint32_t kSrvCount            = 17u; // t1..t17
+    static constexpr uint32_t kFrameSlots          = 4u;
+    static constexpr uint32_t kSrvCount            = 20u; // t1..t20 (incl. t18..t20 BedrockLOD clipmaps/shadow)
     static constexpr uint32_t kUavCount            = 11u; // u0..u10
-    static constexpr uint32_t kDescriptorsPerFrame = 32u; // 17 SRVs + 11 UAVs + 4 pad
-    static constexpr uint32_t kMaxSharcWorkItems   = 131072u;
-    static constexpr uint32_t kParamsSlotBytes     = 1024u; // >= sizeof(TexelCacheParams) (896B), 256B aligned
+    static constexpr uint32_t kDescriptorsPerFrame = 36u; // 20 SRVs + 11 UAVs + 5 pad
+    static constexpr uint32_t kMaxSharcWorkItems   = 262144u;
+    static constexpr uint32_t kParamsSlotBytes     = 1280u; // >= sizeof(TexelCacheParams) (1184B), 256B aligned
     static_assert(sizeof(abi::TexelCacheParams) <= kParamsSlotBytes, "TexelCacheParams exceeds kParamsSlotBytes");
 
     Microsoft::WRL::ComPtr<ID3D12Device>         mDevice;
@@ -99,6 +99,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mVolumetricsPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mCompositePSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mIndirectSpecPSO;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>   mPreDlssSkyPadPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mTranslucentPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mGlassCompositePSO;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> mDispatchCmdSig;
@@ -123,7 +124,8 @@ private:
     uint32_t mSlotTexWidth   = 0u;
     uint32_t mSlotTexHeight  = 0u;
     bool     mInitialized    = false;
+    void PrepopulateStaticDescriptors() noexcept;
     std::atomic<bool> mForceResetNextDispatch{ false };
 };
 
-} // namespace vanillart::dxr
+} // namespace vibrantpt::dxr

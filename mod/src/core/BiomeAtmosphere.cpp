@@ -8,7 +8,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace vanillart::core {
+namespace vibrantpt::core {
 
 namespace {
 
@@ -110,12 +110,12 @@ std::vector<BiomeAtmosphereProfile> BuildDefaultProfiles() {
     v.push_back(MakeProfile("Pale Garden", "pale_garden, pale", 0, 3, 0.54f, 0.58f, 0.66f, 0.64f, 0.68f, 0.74f, 0.68f, 7.5f, 182.0f, 0.36f, 0.72f, 0.74f, 0.76f, 0.60f, 0.64f, 0.70f, 1.90f, 2.00f, 20.0f, 0.74f, 0.80f, 0.82f, 0.65f, -0.04f, 0.86f));
     v.push_back(MakeProfile("Ocean / Coastal", "ocean, beach, river", 0, 2, 0.20f, 0.62f, 1.18f, 0.48f, 0.92f, 1.18f, 0.38f, 5.5f, 198.0f, 0.24f, 1.00f, 1.02f, 1.04f, 0.36f, 0.84f, 1.18f, 0.95f, 0.40f, 8.0f, 0.75f, 1.08f, 1.05f, 1.25f, 0.00f, 1.03f));
     v.push_back(MakeProfile("Mushroom Fields", "mushroom", 0, 0, 0.74f, 0.46f, 1.18f, 1.08f, 0.68f, 1.26f, 0.46f, 6.5f, 192.0f, 0.28f, 1.04f, 0.90f, 1.14f, 0.94f, 0.52f, 1.24f, 1.20f, 0.70f, 14.0f, 0.90f, 0.84f, 1.10f, 1.05f, 0.02f, 1.03f));
-    v.push_back(MakeProfile("Nether Wastes (hell)", "hell, nether_wastes", 1, 0, 0.95f, 0.14f, 0.08f, 0.95f, 0.14f, 0.08f, 0.0f, 3.0f, 192.0f, 0.0f, 0.95f, 0.22f, 0.14f, 0.95f, 0.14f, 0.08f, 1.45f, 0.80f, 18.0f, 0.82f, 0.42f, 0.28f, 0.60f, 0.06f, 1.02f));
-    v.push_back(MakeProfile("Soul Sand Valley", "soulsand_valley, soul_sand", 1, 0, 0.14f, 0.52f, 0.68f, 0.14f, 0.52f, 0.68f, 0.0f, 3.0f, 192.0f, 0.0f, 0.22f, 0.56f, 0.70f, 0.20f, 0.50f, 0.66f, 1.45f, 1.00f, 24.0f, 0.36f, 0.68f, 0.78f, 0.50f, -0.06f, 1.02f));
-    v.push_back(MakeProfile("Crimson Forest", "crimson", 1, 0, 0.90f, 0.10f, 0.18f, 0.90f, 0.10f, 0.18f, 0.0f, 3.0f, 192.0f, 0.0f, 0.90f, 0.16f, 0.22f, 0.90f, 0.10f, 0.18f, 1.65f, 1.00f, 20.0f, 0.85f, 0.35f, 0.25f, 0.60f, 0.05f, 1.03f));
-    v.push_back(MakeProfile("Warped Forest", "warped", 1, 0, 0.08f, 0.64f, 0.68f, 0.08f, 0.64f, 0.68f, 0.0f, 3.0f, 192.0f, 0.0f, 0.16f, 0.68f, 0.72f, 0.08f, 0.64f, 0.68f, 1.55f, 1.00f, 18.0f, 0.30f, 0.82f, 0.86f, 0.70f, -0.05f, 1.03f));
-    v.push_back(MakeProfile("Basalt Deltas", "basalt", 1, 0, 0.42f, 0.36f, 0.46f, 0.42f, 0.36f, 0.46f, 0.0f, 3.0f, 192.0f, 0.0f, 0.48f, 0.42f, 0.50f, 0.42f, 0.36f, 0.46f, 1.75f, 1.10f, 22.0f, 0.60f, 0.55f, 0.58f, 0.50f, -0.02f, 0.92f));
-    v.push_back(MakeProfile("The End", "the_end", 2, 0, 0.05f, 0.02f, 0.11f, 0.14f, 0.05f, 0.24f, 0.0f, 3.0f, 192.0f, 0.0f, 0.40f, 0.22f, 0.62f, 0.032f, 0.014f, 0.062f, 1.15f, 0.40f, 16.0f, 0.52f, 0.36f, 0.78f, 0.80f, -0.03f, 1.02f));
+    v.push_back(MakeProfile("Nether Wastes (hell)", "hell, nether_wastes", 1, 0, 0.78f, 0.19f, 0.09f, 0.88f, 0.24f, 0.10f, 0.0f, 3.0f, 192.0f, 0.0f, 0.92f, 0.28f, 0.14f, 0.78f, 0.19f, 0.09f, 1.55f, 0.85f, 20.0f, 0.84f, 0.44f, 0.28f, 0.60f, 0.06f, 1.03f));
+    v.push_back(MakeProfile("Soul Sand Valley", "soulsand_valley, soul_sand", 1, 0, 0.16f, 0.44f, 0.60f, 0.20f, 0.48f, 0.64f, 0.0f, 3.0f, 192.0f, 0.0f, 0.24f, 0.54f, 0.68f, 0.18f, 0.44f, 0.58f, 1.65f, 1.05f, 24.0f, 0.36f, 0.68f, 0.78f, 0.50f, -0.06f, 1.02f));
+    v.push_back(MakeProfile("Crimson Forest", "crimson", 1, 0, 0.76f, 0.11f, 0.16f, 0.84f, 0.14f, 0.18f, 0.0f, 3.0f, 192.0f, 0.0f, 0.86f, 0.16f, 0.22f, 0.76f, 0.11f, 0.16f, 1.75f, 1.05f, 22.0f, 0.85f, 0.35f, 0.25f, 0.60f, 0.05f, 1.04f));
+    v.push_back(MakeProfile("Warped Forest", "warped", 1, 0, 0.08f, 0.52f, 0.58f, 0.10f, 0.58f, 0.64f, 0.0f, 3.0f, 192.0f, 0.0f, 0.16f, 0.64f, 0.70f, 0.08f, 0.52f, 0.56f, 1.60f, 1.05f, 20.0f, 0.30f, 0.82f, 0.86f, 0.70f, -0.05f, 1.04f));
+    v.push_back(MakeProfile("Basalt Deltas", "basalt", 1, 0, 0.38f, 0.36f, 0.42f, 0.44f, 0.40f, 0.46f, 0.0f, 3.0f, 192.0f, 0.0f, 0.46f, 0.44f, 0.50f, 0.38f, 0.36f, 0.42f, 1.90f, 1.15f, 24.0f, 0.60f, 0.55f, 0.58f, 0.50f, -0.02f, 0.92f));
+    v.push_back(MakeProfile("The End", "the_end", 2, 0, 0.05f, 0.02f, 0.11f, 0.14f, 0.05f, 0.24f, 0.0f, 3.0f, 192.0f, 0.0f, 0.40f, 0.22f, 0.62f, 0.14f, 0.06f, 0.28f, 1.00f, 0.35f, 16.0f, 0.52f, 0.36f, 0.78f, 0.80f, -0.03f, 1.04f));
     v.push_back(MakeProfile("Deep Dark / Caves", "deep_dark, lush_caves, dripstone", 0, 0, 0.16f, 0.34f, 0.42f, 0.16f, 0.34f, 0.42f, 0.35f, 5.5f, 192.0f, 0.20f, 0.82f, 0.92f, 0.96f, 0.16f, 0.38f, 0.46f, 1.10f, 0.60f, 16.0f, 0.68f, 0.88f, 0.94f, 0.85f, -0.03f, 0.98f));
     return v;
 }
@@ -257,7 +257,7 @@ BiomeArchetypeStore& BiomeArchetypeStore::Instance() noexcept {
 void BiomeArchetypeStore::Initialize(const std::filesystem::path& modDirectory) {
     std::lock_guard<std::mutex> lock(mMutex);
     if (mInitialized) return;
-    mJsonPath = modDirectory / L"vanillart_biomes.json";
+    mJsonPath = modDirectory / L"vibrantpt_biomes.json";
     std::error_code ec;
     if (std::filesystem::exists(mJsonPath, ec)) {
         std::ifstream in(mJsonPath);
@@ -464,7 +464,7 @@ bool BiomeArchetypeStore::ExportCppDefaults(const std::filesystem::path& outPath
         char* tmpEnv = nullptr;
         size_t tmpLen = 0;
         if (_dupenv_s(&tmpEnv, &tmpLen, "TEMP") == 0 && tmpEnv != nullptr) {
-            target = std::filesystem::path(tmpEnv) / L"vanillart_biome_defaults.h";
+            target = std::filesystem::path(tmpEnv) / L"vibrantpt_biome_defaults.h";
             std::free(tmpEnv);
             out.open(target, std::ios::trunc);
         }
@@ -473,7 +473,7 @@ bool BiomeArchetypeStore::ExportCppDefaults(const std::filesystem::path& outPath
     if (outActualPath) *outActualPath = target.string();
 
     out << std::fixed << std::setprecision(2);
-    out << "// Auto-generated by VanillaRT F8 Biome Editor\n";
+    out << "// Auto-generated by VibrantPT F8 Biome Editor\n";
     out << "// Total archetypes: " << copy.size() << "\n";
     for (const auto& p : copy) {
         out << "v.push_back(MakeProfile(\"" << EscapeJson(p.name) << "\", \"" << EscapeJson(p.matchTokens) << "\", "
@@ -495,4 +495,4 @@ std::string BiomeArchetypeStore::JsonPathUtf8() const {
     return mJsonPath.string();
 }
 
-} // namespace vanillart::core
+} // namespace vibrantpt::core

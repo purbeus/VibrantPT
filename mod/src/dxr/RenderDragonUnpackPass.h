@@ -8,12 +8,12 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
-namespace vanillart::dxr {
+namespace vibrantpt::dxr {
 
 /// Fused cs_6_5 compute pass that unpacks RenderDragon Vibrant Visuals MRTs
 /// (R8G8B8A8_UNORM albedo/metal/sss, R16G16B16A16_UINT emissive/amb/rough,
 /// R16G16B16A16_FLOAT view-space octahedral normal, R24G8_TYPELESS depth)
-/// directly into VanillaRT's internal-resolution DLSS-RR G-buffer layout.
+/// directly into VibrantPT's internal-resolution DLSS-RR G-buffer layout.
 class RenderDragonUnpackPass {
 public:
     RenderDragonUnpackPass() = default;
@@ -40,7 +40,10 @@ public:
         uint32_t                            srcHeight,
         uint32_t                            dstWidth,
         uint32_t                            dstHeight,
-        ID3D12Resource*                     preActorDepth = nullptr
+        ID3D12Resource*                     preActorDepth = nullptr,
+        bool                                useExactSubPx = false,
+        uint32_t                            subOx         = 0u,
+        uint32_t                            subOy         = 0u
     );
 
     void DispatchTranslucent(
@@ -61,10 +64,14 @@ public:
     static void SubmitVoxelBlockIdSubchunk(int32_t cx, int32_t cy, int32_t cz, const uint8_t ids4096[4096]) noexcept;
     static void ClearVoxelBlockIdVolume() noexcept;
     static ID3D12Resource* ActiveVoxelBlockIdResource() noexcept;
+    static bool TryGetLivePackColors(uint32_t& outGrassRgb24, uint32_t& outFoliageRgb24) noexcept;
+    static void SetLivePackShiftRgb24(uint32_t grassShiftRgb24, uint32_t foliageShiftRgb24) noexcept;
+    static bool TryGetLivePackShiftRgb24(uint32_t& outGrassShiftRgb24, uint32_t& outFoliageShiftRgb24) noexcept;
 
 private:
     static constexpr uint32_t kFrameSlots          = 6u;
-    static constexpr uint32_t kDescriptorsPerFrame    = 12u; // 7 SRVs (t0..t6) + 5 UAVs (u0..u4)
+    static constexpr uint32_t kDescriptorsPerFrame = 13u; // 7 SRVs (t0..t6) + 6 UAVs (u0..u5)
+    static constexpr uint32_t kPackStatsBytes      = 32u; // 8 x uint32 (grass sumRGB+cnt, foliage sumRGB+cnt)
     static constexpr uint32_t kMaxVoxelCopiesPerFrame = 64u;
     static constexpr uint32_t kVoxelSubchunkUploadB   = 65536u;
     static constexpr uint32_t kCbSlotBytes         = 512u; // >= sizeof(RdCameraCBData) = 304B, 256B-aligned
@@ -93,13 +100,20 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource>       mEntityBoxUpload;
     Microsoft::WRL::ComPtr<ID3D12Resource>       mVoxelBlockIdTex;
     Microsoft::WRL::ComPtr<ID3D12Resource>       mVoxelUploadBuf;
-    uint8_t*                                     mMappedVoxelUp = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mPackStatsGpu;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mPackStatsZeroUpload;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mPackStatsReadback;
+    uint8_t*                                     mMappedVoxelUp      = nullptr;
+    const uint32_t*                              mMappedPackReadback = nullptr;
 
     uint8_t* mMappedCameraCb  = nullptr;
     uint8_t* mMappedEntityBox = nullptr;
     uint32_t mDescriptorSize  = 0u;
     uint32_t mSlotCursor      = 0u;
+    uint32_t mPackSampleTick  = 0u;
+    uint32_t mPackReadSlot    = 0u;
+    bool     mPackHasPending  = false;
     bool     mInitialized     = false;
 };
 
-} // namespace vanillart::dxr
+} // namespace vibrantpt::dxr

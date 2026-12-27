@@ -68,7 +68,7 @@ float TraceScreenSpaceSunVis(float3 relPos, float3 sunDir, float distToCam, inou
 }
 
 // Short-range depth-buffer screen-space contact shadow (0.03..0.34m) for alpha-tested ground decals
-// (leaf_litter, pink_petals, wildflowers, rails, grass roots, custom texture cutouts) using Arke's exact depthtex0.
+// (leaf_litter, pink_petals, wildflowers, rails, grass roots, custom texture cutouts) using RenderDragon's exact depthtex0.
 float TraceSunContactShadow(float3 relPos, float3 sunDir, float distToCam, inout uint rng) {
     float fade = 1.0 - smoothstep(10.0, 15.0, distToCam);
     if (fade <= 0.01) return 1.0;
@@ -95,6 +95,54 @@ float TraceSunContactShadow(float3 relPos, float3 sunDir, float distToCam, inout
         }
     }
     return 1.0 - occ * 0.45 * fade;
+}
+
+// Distant LOD mountains casting real sunrise/sunset shadows onto native chunks via exported shadowMap + heightClipmap.
+float SampleDistantLodSunShadow(float3 worldPos, float3 relPos, float3 N, float3 sunDir) {
+    if ((g_CacheFlags & TEXEL_CACHE_FLAG_DISTANT_TERRAIN_SHD) == 0u || sunDir.y <= 0.02 || sunDir.y >= 0.65) {
+        return 1.0;
+    }
+    float vis = 1.0;
+    // Tier-1: Texel-snapped ortho D16 shadow map exported by BedrockLOD (world-locked to g_LodShadowOrigin!)
+    float3 shadDelta = worldPos - g_LodShadowOrigin.xyz;
+    if (g_LodAtmoParams.w > 0.5 && length(shadDelta.xz) < max(g_LodClipParams.w, 128.0)) {
+        float3 biasedRel = shadDelta + N * 0.65;
+        float4 sc = mul(float4(biasedRel, 1.0), g_LodSunViewProj);
+        float2 uv = float2(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
+        if (uv.x > 0.01 && uv.x < 0.99 && uv.y > 0.01 && uv.y < 0.99 && sc.z > 0.0 && sc.z < 1.0) {
+            float bias = 0.0022;
+            float d0 = g_LodShadowMap.SampleLevel(g_PointClamp, uv, 0);
+            float d1 = g_LodShadowMap.SampleLevel(g_PointClamp, uv + float2(0.0009, 0.0006), 0);
+            float s0 = ((sc.z - bias) <= d0) ? 1.0 : 0.0;
+            float s1 = ((sc.z - bias) <= d1) ? 1.0 : 0.0;
+            vis = min(vis, 0.5 * (s0 + s1));
+        }
+    }
+    // Tier-2: Fast 3-step heightfield raymarch for distant ranges beyond shadow map radius
+    if (g_LodAtmoParams.z > 0.5 && vis > 0.1) {
+        float clipSize = max(g_LodClipParams.z, 256.0);
+        float xzLen    = length(sunDir.xz);
+        if (xzLen > 1e-3) {
+            float2 stepDir = sunDir.xz * rcp(xzLen);
+            float  slope   = sunDir.y * rcp(xzLen);
+            static const float kDists[3] = { 64.0, 160.0, 340.0 };
+            [unroll] for (uint si = 0u; si < 3u; ++si) {
+                float  d  = kDists[si];
+                float2 uv = (worldPos.xz + stepDir * d - g_LodClipParams.xy) / clipSize;
+                if (uv.x > 0.01 && uv.x < 0.99 && uv.y > 0.01 && uv.y < 0.99) {
+                    float rawH = g_LodHeightClipmap.SampleLevel(g_LinearClamp, uv, 0);
+                    if (rawH > 1e-4) {
+                        float mapH = rawH * 1023.0 - 64.0;
+                        float rayH = worldPos.y + d * slope + 4.0;
+                        if (mapH > rayH) {
+                            vis = min(vis, 1.0 - saturate((mapH - rayH) * 0.12) * 0.85);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return vis;
 }
 
 float EvalTreeNodeWeightPT(LightTreeNode node, float3 worldPos, float3 N) {
@@ -124,7 +172,7 @@ bool SampleLightTreePT(float3 worldPos, float3 N, inout uint rng, out uint outSl
 }
 float3 SampleSoftSunDirPT(inout uint rng) {
     float3 sunDir = normalize(g_SunDir.xyz);
-    float  angRad = clamp(max(g_SunDir.w, 0.048) * max(g_ShadowSoftness, 0.0), 0.002, 0.10);
+    float  angRad = clamp(max(g_SunDir.w, 0.062) * max(g_ShadowSoftness, 0.0), 0.004, 0.115);
     float2 xi     = NextFloat2(rng);
     float  r = angRad * sqrt(xi.x), phi = 6.2831853 * xi.y;
     float3 T = normalize(cross((abs(sunDir.y) < 0.99) ? float3(0,1,0) : float3(1,0,0), sunDir));
@@ -178,7 +226,9 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
         // w39d: Native RenderDragon stores scalar MERS emissive (1..15); preserve exact hue & core brightness (no lava 1.4-lum clamp).
         if (emTier > 0u) {
             float emFrac = float(emTier) * (1.0 / 15.0);
-            emissive = albedo * (emFrac * emFrac * 9.2 + emFrac * 1.3);
+            bool isFieryEm = (emTier >= 10u) && (albedo.r > albedo.b * 3.0) && (albedo.r > albedo.g * 1.10);
+            float3 emAlb = isFieryEm ? lerp(albedo, float3(albedo.r, clamp(albedo.g, albedo.r * 0.30, albedo.r * 0.52), min(albedo.b, albedo.r * 0.010)), 0.55) : albedo;
+            emissive = emAlb * (emFrac * emFrac * (isFieryEm ? 6.8 : 9.2) + emFrac * 1.25);
         }
     } else {
         emissive = (((g_CacheFlags & TEXEL_CACHE_FLAG_D3D12_Y_DOWN) != 0u) ? (((emTier) > 0u) ? ((albedo) * (pow(float(emTier) * (1.0 / 15.0), 0.72) * 8.5)) : float3(0.0, 0.0, 0.0)) : EvalEmissiveSurfaceRadiance(emTier, albedo));
@@ -186,7 +236,9 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
     float  emDesat  = saturate(g_LightingTuningA.y);
     if (emDesat > 1e-4) {
         float emLum = dot(emissive, float3(0.2126, 0.7152, 0.0722));
-        emissive = lerp(emissive, float3(emLum, emLum, emLum) * 1.15, emDesat * saturate(emLum * 0.18));
+        bool fieryD = (emissive.r > emissive.b * 4.0) && (emissive.r > emissive.g * 1.10);
+        float3 desatTgt = fieryD ? float3(emLum * 1.32, emLum * 0.78, emLum * 0.14) : (float3(emLum, emLum, emLum) * 1.15);
+        emissive = lerp(emissive, desatTgt, emDesat * saturate(emLum * 0.18) * (fieryD ? 0.45 : 1.0));
     }
     float3 N = (dot(c3.rgb, c3.rgb) > 1e-6) ? normalize(c3.rgb) : float3(0,1,0);
     float3 relPos = ReconstructRelPosTexel(px, depth), worldPos = g_CameraPos.xyz + relPos, V = normalize(-relPos);
@@ -206,7 +258,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
         if (TraceClosestHit(relPos + wN * 0.03, R, 0.01, 96.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, rHit)) {
             float3 rw = g_CameraPos.xyz + rHit.worldPos; float rSky;
             float3 rAlb = hasAtlas ? rHit.albedo : (rHit.albedo * EvalProceduralTexelDetail(rw, rHit.worldNormal));
-            reflCol = rAlb * LookupCacheAtWorldHit(rw, rHit.worldNormal, length(rHit.worldPos), rSky) + DecodeHitEmissive(rHit.instanceFlags);
+            reflCol = rAlb * LookupCacheAtWorldHit(rw, rHit.worldNormal, length(rHit.worldPos), rSky, IsFoliageMaterial(rHit.instanceFlags)) + DecodeHitEmissive(rHit.instanceFlags);
             rDist = rHit.t; skyVis = max(skyVis, rSky);
         } else {
             reflCol = EvaluateSkyEx(R, true, skySteps, sunsetW, cloudSss); skyVis = 0.90;
@@ -236,11 +288,12 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                 float3 sDirW     = normalize(g_SunDir.xyz);
                 float  sunVisW   = saturate(g_SunRadiance.w * 4.0);
                 float3 causticRGB = EvalVibrantCaustic16RGB(tHit.worldPos, sDirW, tHit.t, float(g_FrameIndex & 0xFFFFu) * 0.025);
-                // WO-022: Voronoi cellular caustics modulating submerged seafloor radiance before Beer-Lambert absorption
+                // WO-022: Depth-ramped Voronoi caustics + warm shallow turquoise floor (kills shallow neon-cyan glare)
                 float  aboveFres  = 1.0 - max(F.r, max(F.g, F.b));
-                float3 floorColor = (tAlb * tIrr) * (1.0 + causticRGB * (0.45 * g_WaterTuningA.x * sunVisW * outdoorCtx * saturate(aboveFres)));
-                float  shallowMask = smoothstep(0.15, 0.65, tHit.t);
-                transCol = (floorColor + DecodeHitEmissive(tHit.instanceFlags)) * absorb + inScatter * ((1.0 - absorb) * shallowMask);
+                float  causticDep = smoothstep(0.45, 2.20, tHit.t);
+                float3 floorColor = (tAlb * tIrr) * (1.0 + causticRGB * (0.30 * causticDep * g_WaterTuningA.x * sunVisW * outdoorCtx * saturate(aboveFres)));
+                float  shallowMask = smoothstep(0.65, 2.80, tHit.t);
+                transCol = (min(floorColor, float3(1.65, 1.65, 1.65)) + DecodeHitEmissive(tHit.instanceFlags)) * absorb + min(inScatter, float3(0.28, 0.42, 0.48)) * ((1.0 - absorb) * shallowMask);
             } else {
                 float3 deepTint = float3(0.018, 0.062, 0.088) * waterTint;
                 transCol = fromBelow ? EvaluateSkyEx(T, true, skySteps, sunsetW, cloudSss) : (deepTint * max(g_SkyHorizon.rgb * 0.4 + g_SkyZenith.rgb * 0.5, float3(0.03, 0.04, 0.05)));
@@ -270,12 +323,12 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
         if (TraceClosestHit(reflOriginRel, R, 0.01, 64.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, rHit)) {
             float3 rw = SnapHitWorldDT(g_CameraPos.xyz + rHit.worldPos, rHit.worldNormal); float rSky;
             float3 rAlb = hasAtlas ? rHit.albedo : (rHit.albedo * EvalProceduralTexelDetail(rw, rHit.worldNormal));
-            reflCol = rAlb * LookupCacheAtWorldHit(rw, rHit.worldNormal, length(rHit.worldPos), rSky) + DecodeHitEmissive(rHit.instanceFlags); rDist = rHit.t;
+            reflCol = rAlb * LookupCacheAtWorldHit(rw, rHit.worldNormal, length(rHit.worldPos), rSky, IsFoliageMaterial(rHit.instanceFlags)) + DecodeHitEmissive(rHit.instanceFlags); rDist = rHit.t;
         } else { reflCol = EvaluateSkyEx(R, true, skySteps, sunsetW, cloudSss); }
         if (TraceClosestHit(relPos - gN * 0.04, -V, 0.01, 96.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, tHit)) {
             float3 tw = g_CameraPos.xyz + tHit.worldPos; float tSky;
             float3 tAlb = hasAtlas ? tHit.albedo : (tHit.albedo * EvalProceduralTexelDetail(tw, tHit.worldNormal));
-            transCol = tAlb * LookupCacheAtWorldHit(tw, tHit.worldNormal, length(tHit.worldPos), tSky) + DecodeHitEmissive(tHit.instanceFlags); skyVis = tSky; tDist = tHit.t;
+            transCol = tAlb * LookupCacheAtWorldHit(tw, tHit.worldNormal, length(tHit.worldPos), tSky, IsFoliageMaterial(tHit.instanceFlags)) + DecodeHitEmissive(tHit.instanceFlags); skyVis = tSky; tDist = tHit.t;
         } else { transCol = EvaluateSkyEx(-V, true, skySteps, sunsetW, cloudSss); skyVis = 1.0; }
         float pSky; float3 pIrr = max(SampleWorldCacheProbe(worldPos, gN, pSky), float3(0.06, 0.055, 0.05)); skyVis = max(skyVis, pSky);
         float frameW = saturate((glassAlpha - 0.52) * 1.65);
@@ -296,6 +349,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
         float3 irrad = 0.0;
         float3 specRad = 0.0;
         bool skyExposed = false;
+        bool rainExposed = false;
         if (isHand) {
             // w39g: Shade first-person held/offhand items with direct sun visibility (clearing player body),
             // sky hemisphere, nearby cell emitters, and SHaRC so items never crush black in mid-air or caves.
@@ -412,10 +466,146 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
             float3 sunVis       = 0.0;
             float3 sunDir       = normalize(g_SunDir.xyz);
             float3 dirRad       = g_SunRadiance.rgb;
+            bool   useWorldTexelRt = IsWorldTexelRTMode() && !isDynEntity;
+            if (useWorldTexelRt) {
+                uint  pkSlot  = g_InTexelSlot.Load(int3(px, 0));
+                uint  fSlot   = UnpackSlotIndex(pkSlot);
+                uint  rtLod   = UnpackSlotLod(pkSlot);
+                uint  cAge    = (fSlot != TEXEL_SLOT_INVALID) ? UnpackAge(g_TexelCache[fSlot].age16_lastFrame16) : 0u;
+                float cSkyV   = (fSlot != TEXEL_SLOT_INVALID) ? UnpackSkyVis(g_TexelCache[fSlot].age16_lastFrame16) : 0.0;
+                float3 cIrr   = (fSlot != TEXEL_SLOT_INVALID) ? UnpackRGB9E5(g_TexelCache[fSlot].historyRGB9E5) : float3(0.0, 0.0, 0.0);
+                if (isFoliage) {
+                    if (hasDirLight && !isEndFlash) {
+                        float fSv = TraceShadowVisibility(directOrigin, sunDir, 0.24, 256.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY, hasAtlas);
+                        if (fSv > 0.05) { skyExposed = true; sunVis = fSv.xxx; }
+                        float fNdl = dot(N, sunDir);
+                        float fSc  = (g_SunRadiance.w < 0.0) ? g_BlocklightGroupScale1.w : g_BlocklightGroupScale1.z;
+                        float fRim = (saturate(-fNdl * 0.55 + 0.45) * 0.32 + pow(saturate(dot(-V, sunDir)), 3.0) * 0.45) * g_LightingTuningA.x;
+                        cIrr = max(cIrr, dirRad * (fSv * fSc * (saturate(fNdl) + fRim)));
+                    }
+                } else {
+                    if (cAge == 0u && dot(cIrr, cIrr) <= 1e-8) {
+                        if (hasDirLight) {
+                            float3 fSD = isEndFlash ? normalize(g_EndFlashDirAndIntensity.xyz) : sunDir;
+                            float3 fDR = isEndFlash ? (g_EndFlashColorAndPhase.rgb * (g_EndFlashDirAndIntensity.w * 1.45)) : dirRad;
+                            float ndlFb = saturate(dot(geoN, fSD));
+                            if (ndlFb > 0.001) { float vFb = TraceOpaqueShadowVisibility(directOrigin, fSD, 0.01, 200.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY); float cSFb = isEndFlash ? 1.0 : ((g_SunRadiance.w < 0.0) ? g_BlocklightGroupScale1.w : g_BlocklightGroupScale1.z); cIrr += fDR * (ndlFb * vFb * cSFb); cSkyV = max(cSkyV, vFb); }
+                        }
+                        if (g_LightGridCellSize == 8u && g_LightGridIndexCount == 32768u && g_EmissiveLightCount > 0u) {
+                            int3 tcFb = int3(floor((directWorld - float3(g_LightGridOrigin)) * 0.125));
+                            if (all(tcFb >= 0) && all(tcFb < int3(32,32,32))) {
+                                uint cbFb = (uint(tcFb.z) * 1024u + uint(tcFb.y) * 32u + uint(tcFb.x)) * 256u;
+                                float3 blFb = max(g_BlocklightTint.rgb, float3(0.0,0.0,0.0)) * max(g_BlocklightTint.w, 0.0);
+                                uint nFb = min(g_LightGridIndices[cbFb], 24u);
+                                uint fbId[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu }; float fbSc[4] = { 0,0,0,0 }; float3 fbC[4] = { float3(0,0,0), float3(0,0,0), float3(0,0,0), float3(0,0,0) };
+                                [loop] for (uint kFb = 0u; kFb < nFb; ++kFb) {
+                                    uint lsFb = g_LightGridIndices[cbFb + 1u + kFb]; if (lsFb >= g_EmissiveLightCount) continue;
+                                    float3 eC = EvalLocalEmitterContrib(g_EmissiveLights[lsFb], directWorld, geoN, blFb);
+                                    float eS = dot(eC, float3(0.2126, 0.7152, 0.0722));
+                                    if (eS > fbSc[3]) { fbSc[3] = eS; fbId[3] = lsFb; fbC[3] = eC; [unroll] for (uint fs = 3u; fs > 0u; --fs) { if (fbSc[fs] > fbSc[fs-1u]) { float ts=fbSc[fs-1u]; fbSc[fs-1u]=fbSc[fs]; fbSc[fs]=ts; uint ti=fbId[fs-1u]; fbId[fs-1u]=fbId[fs]; fbId[fs]=ti; float3 tc3=fbC[fs-1u]; fbC[fs-1u]=fbC[fs]; fbC[fs]=tc3; } } }
+                                }
+                                [unroll] for (uint fi = 0u; fi < 4u; ++fi) {
+                                    if (fbId[fi] == 0xFFFFFFFFu) break;
+                                    EmissiveLight clF = g_EmissiveLights[fbId[fi]]; float3 toF = clF.position - directWorld; float dF = length(toF);
+                                    cIrr += fbC[fi] * TraceEmitterBlockOpaqueVis(clF, directOrigin, toF * rcp(max(dF, 1e-5)), dF, RAY_MASK_OPAQUE | RAY_MASK_ENTITY);
+                                }
+                            }
+                        }
+                    }
+                    uint   faceR = DominantFaceIndex(geoN);
+                    float3 tU    = (faceR <= 1u) ? float3(0, 0, 1) : ((faceR <= 3u) ? float3(1, 0, 0) : float3(1, 0, 0));
+                    float3 tV    = (faceR <= 1u) ? float3(0, 1, 0) : ((faceR <= 3u) ? float3(0, 0, 1) : float3(0, 1, 0));
+                    static const float2 kGiTap[5] = { float2(0,0), float2(-0.25,0), float2(0.25,0), float2(0,-0.25), float2(0,0.25) };
+                    float3 giSum = float3(0.0, 0.0, 0.0); float giWSum = 0.0; float giSkyS = 0.0;
+                    [unroll] for (uint gi = 0u; gi < 5u; ++gi) {
+                        float3 gPos = worldPos + tU * kGiTap[gi].x + tV * kGiTap[gi].y;
+                        uint   gS   = TexelCacheLookup(g_TexelCache, BuildRtCoarseGiKeyFromWorld(gPos, geoN), g_TableMask, 6u);
+                        if (gS != TEXEL_SLOT_INVALID) {
+                            uint gAge = UnpackAge(g_TexelCache[gS].age16_lastFrame16);
+                            if (gAge > 0u) {
+                                float wG = ((gi == 0u) ? 2.0 : 1.0) * min(float(gAge), 12.0);
+                                giSum  += UnpackRGB9E5(g_TexelCache[gS].historyRGB9E5) * wG;
+                                giSkyS += UnpackSkyVis(g_TexelCache[gS].age16_lastFrame16) * wG;
+                                giWSum += wG;
+                            }
+                        }
+                    }
+                    float3 coarseGi = (giWSum > 1e-4) ? (giSum * rcp(giWSum)) : (lerp(g_SkyHorizon.rgb * 0.10, g_SkyZenith.rgb * 0.18, saturate(geoN.y * 0.5 + 0.5)) * max(cSkyV, 0.12));
+                    if (giWSum > 1e-4) cSkyV = max(cSkyV, giSkyS * rcp(giWSum));
+                    if (fSlot != TEXEL_SLOT_INVALID && IsWorldTexelSmoothFilter()) {
+                        float  stepW = rcp(float(RtResFromLod(rtLod)));
+                        float  cLum  = dot(cIrr, float3(0.2126, 0.7152, 0.0722));
+                        float3 bSum  = cIrr * 2.0; float wSum = 2.0;
+                        static const float2 kNb4[4] = { float2(-1,0), float2(1,0), float2(0,-1), float2(0,1) };
+                        [unroll] for (uint ni = 0u; ni < 4u; ++ni) {
+                            float3 nbW = worldPos + (tU * kNb4[ni].x + tV * kNb4[ni].y) * stepW;
+                            uint   nbS = TexelCacheLookup(g_TexelCache, BuildRtTexelKeyFromWorld(nbW, geoN, rtLod), g_TableMask, 6u);
+                            if (nbS != TEXEL_SLOT_INVALID && UnpackAge(g_TexelCache[nbS].age16_lastFrame16) > 0u) {
+                                float3 nbIrr = UnpackRGB9E5(g_TexelCache[nbS].historyRGB9E5);
+                                float  nbLum = dot(nbIrr, float3(0.2126, 0.7152, 0.0722));
+                                float  edgeW = exp(-abs(nbLum - cLum) * rcp(max(cLum * 0.65 + 0.12, 0.12)));
+                                bSum += nbIrr * edgeW; wSum += edgeW;
+                            }
+                        }
+                        cIrr = bSum * rcp(max(wSum, 1e-4));
+                    }
+                    cIrr += coarseGi;
+                }
+                if (cSkyV > 0.12) { skyExposed = true; }
+                if (geoN.y > 0.5 && skyExposed && distToCam < 12.0 && hasDirLight && !isEndFlash) {
+                    cIrr *= TraceSunContactShadow(relPos, sunDir, distToCam, rng);
+                }
+                if (!isFoliage && !IsWorldTexelSmoothFilter()) {
+                    uint bayLod = (rtLod > 0u) ? (rtLod - 1u) : 0u;
+                    cIrr = ApplyTexelLockedBayerLightingCrush(cIrr, worldPos, geoN, bayLod, px, distToCam);
+                }
+                irrad += cIrr;
+                if (roughness < 0.62 && g_LightGridCellSize == 8u && g_LightGridIndexCount == 32768u && g_EmissiveLightCount > 0u) {
+                    int3 tcR = int3(floor((directWorld - float3(g_LightGridOrigin)) * 0.125));
+                    if (all(tcR >= 0) && all(tcR < int3(32,32,32))) {
+                        float3 blRt = max(g_BlocklightTint.rgb, float3(0.0,0.0,0.0)) * max(g_BlocklightTint.w, 0.0);
+                        uint cbR = (uint(tcR.z) * 1024u + uint(tcR.y) * 32u + uint(tcR.x)) * 256u;
+                        uint nR = min(g_LightGridIndices[cbR], 32u);
+                        uint rtSpId[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+                        float rtSpSc[4] = { 0.0, 0.0, 0.0, 0.0 };
+                        float3 rtSpC[4] = { float3(0,0,0), float3(0,0,0), float3(0,0,0), float3(0,0,0) };
+                        [loop] for (uint kR = 0u; kR < nR; ++kR) {
+                            uint lsR = g_LightGridIndices[cbR + 1u + kR]; if (lsR >= g_EmissiveLightCount) continue;
+                            float3 cR = EvalLocalEmitterContrib(g_EmissiveLights[lsR], directWorld, N, blRt);
+                            float scR = dot(cR, float3(0.2126, 0.7152, 0.0722));
+                            if (scR > rtSpSc[3] && scR > 0.004) {
+                                rtSpSc[3] = scR; rtSpId[3] = lsR; rtSpC[3] = cR;
+                                [unroll] for (uint rs = 3u; rs > 0u; --rs) {
+                                    if (rtSpSc[rs] > rtSpSc[rs - 1u]) {
+                                        float ts = rtSpSc[rs - 1u]; rtSpSc[rs - 1u] = rtSpSc[rs]; rtSpSc[rs] = ts;
+                                        uint ti = rtSpId[rs - 1u]; rtSpId[rs - 1u] = rtSpId[rs]; rtSpId[rs] = ti;
+                                        float3 tc3 = rtSpC[rs - 1u]; rtSpC[rs - 1u] = rtSpC[rs]; rtSpC[rs] = tc3;
+                                    }
+                                }
+                            }
+                        }
+                        uint nSp = (distToCam <= 16.0) ? 4u : ((distToCam <= 48.0 && roughness < 0.36) ? 2u : 0u);
+                        [loop] for (uint si = 0u; si < nSp; ++si) {
+                            if (rtSpId[si] == 0xFFFFFFFFu) break;
+                            EmissiveLight clR = g_EmissiveLights[rtSpId[si]];
+                            float3 toR = clR.position - directWorld; float dR = length(toR); float3 LR = toR * rcp(max(dR, 1e-5));
+                            float3 HR = normalize(V + LR); float ndhLR = saturate(dot(N, HR));
+                            float aLR = max(roughness * roughness, 0.020); float a2LR = aLR * aLR; float dnLR = ndhLR * ndhLR * (a2LR - 1.0) + 1.0;
+                            float DLR = a2LR * rcp(3.14159265 * dnLR * dnLR + 1e-5);
+                            if (DLR <= 0.002) continue;
+                            float vR = TraceEmitterBlockOpaqueVis(clR, directOrigin, LR, dR, RAY_MASK_OPAQUE | RAY_MASK_ENTITY);
+                            if (vR <= 0.01) continue;
+                            float3 FLR = F_Schlick(saturate(dot(V, HR)), (roughness >= 0.46) ? float3(0.045, 0.045, 0.045) : F0);
+                            specRad += min(FLR * (DLR * 0.34), float3(2.2, 2.2, 2.2)) * rtSpC[si] * (vR * ((roughness < 0.36) ? 1.0 : 0.60));
+                        }
+                    }
+                }
+            } else {
+
             if (hasDirLight) {
                 if (isEndFlash) {
                     sunDir = normalize(g_EndFlashDirAndIntensity.xyz);
-                    dirRad = g_EndFlashColorAndPhase.rgb * (g_EndFlashDirAndIntensity.w * 2.8);
+                    dirRad = g_EndFlashColorAndPhase.rgb * (g_EndFlashDirAndIntensity.w * 1.45);
                 } else {
                     sunDir = SampleSoftSunDirPT(rng);
                     dirRad = g_SunRadiance.rgb;
@@ -430,7 +620,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     if (farLodW < 0.99) {
                         vis = ((g_CacheFlags & TEXEL_CACHE_FLAG_TINTED_SHADOWS) != 0u && distToCam <= 48.0)
                             ? TraceTintedShadowVisibility(sunOrigin, sunDir, sunTMin, 512.0, sunMask, hasAtlas)
-                            : TraceShadowVisibility(sunOrigin, sunDir, sunTMin, 512.0, sunMask, hasAtlas).xxx;
+                            : TraceSoftFoliageShadowVisibility(sunOrigin, sunDir, sunTMin, 512.0, sunMask, hasAtlas);
                     }
                     if (farLodW > 0.01 && !isEndFlash) {
                         float ssVis = TraceScreenSpaceSunVis(relPos, sunDir, distToCam, rng);
@@ -439,11 +629,32 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     if (!isDynEntity && !isFoliage && geoN.y > 0.5 && ndotl > 0.14 && distToCam < 12.0 && max(vis.r, max(vis.g, vis.b)) > 0.05) {
                         vis *= TraceSunContactShadow(relPos, sunDir, distToCam, rng);
                     }
+                    // Preserve outdoor skyExposed BEFORE cloud/distant-mountain shadow attenuation so ambient GI never crushes!
+                    if (max(vis.r, max(vis.g, vis.b)) > 0.05) skyExposed = true;
+                    if (!isEndFlash && dimId == 0u && max(vis.r, max(vis.g, vis.b)) > 0.05) {
+                        vis *= EvaluateCloudShadowFactor(directWorld, sunDir);
+                        if (max(vis.r, max(vis.g, vis.b)) > 0.5) {
+                            vis *= SampleDistantLodSunShadow(directWorld, relPos, geoN, sunDir);
+                        }
+                    }
+                    float sunVisL = dot(vis, float3(0.2126, 0.7152, 0.0722));
                     sunVis = vis;
                     float sunVisMax = max(vis.r, max(vis.g, vis.b));
-                    if (sunVisMax > 0.05) skyExposed = true;
                     if (ndotl > 0.001) {
                         float3 sunContrib = dirRad * vis * (ndotl * cScale);
+                        // 1.2 Saturated Shadow Terminators (skip foliage & colored grass-transmitted rays so grass never turns orange!)
+                        if (!isEndFlash && !isFoliage && g_ArtColorA.z > 0.005 && g_SunRadiance.w > -0.02) {
+                            float visChroma = max(vis.r, max(vis.g, vis.b)) - min(vis.r, min(vis.g, vis.b));
+                            float achromW   = 1.0 - smoothstep(0.010, 0.035, visChroma);
+                            float penTerm   = smoothstep(0.04, 0.36, sunVisL) * (1.0 - smoothstep(0.44, 0.90, sunVisL)) * achromW;
+                            float ndlTerm   = smoothstep(0.01, 0.24, ndotl) * (1.0 - smoothstep(0.30, 0.68, ndotl)) * saturate(sunVisL * 1.4) * achromW;
+                            float termW     = saturate(max(penTerm, ndlTerm * 0.72)) * saturate(g_ArtColorA.z * 0.45);
+                            if (termW > 0.005) {
+                                float  scL    = dot(sunContrib, float3(0.2126, 0.7152, 0.0722));
+                                float3 scSat  = max(lerp(scL.xxx, sunContrib * float3(1.08, 1.00, 0.88), 1.0 + termW * 0.45), 0.0);
+                                sunContrib    = lerp(sunContrib, scSat * (scL * rcp(max(dot(scSat, float3(0.2126, 0.7152, 0.0722)), 1e-5))), termW);
+                            }
+                        }
                         if (!isEndFlash && (g_CacheFlags & TEXEL_CACHE_FLAG_EYE_IN_WATER) != 0u && g_SunRadiance.w > 0.02 && sunVisMax > 0.05) {
                             float  approxDepth = max(g_CameraPos.y - directWorld.y + 1.5, 0.4);
                             float3 caustRGB    = EvalVibrantCaustic16RGB(directWorld - g_CameraPos.xyz, sunDir, approxDepth, float(g_FrameIndex & 0xFFFFu) * 0.025);
@@ -750,10 +961,13 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                         }
                     }
 
-                    // 3. Direct Bucket 1 (Subtle/Redstone, distToCam <= 18m, never triggers cellOverflow)
+                    // 3. Direct Top-2 Bucket 1 (Redstone/Subtle, distToCam <= 18m): direct DXR shadow evaluation ranked by peak channel so vivid redstone never loses to 0.2126 Rec.709 red luma
                     if (distToCam <= 18.0) {
                         uint rawCell1 = g_LightGridIndices[cBase + 192u];
                         uint nCell1 = min(rawCell1, 63u);
+                        uint   b1Id[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+                        float  b1Sc[2] = { 0.0, 0.0 };
+                        float3 b1C[2]  = { float3(0, 0, 0), float3(0, 0, 0) };
                         [loop] for (uint k3 = 0u; k3 < nCell1; ++k3) {
                             uint lSlot = g_LightGridIndices[cBase + 193u + k3];
                             if (lSlot >= g_EmissiveLightCount) continue;
@@ -762,14 +976,45 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                             float3 toL1 = cl1.position - directWorld;
                             if (dot(toL1, toL1) >= cl1.radius * cl1.radius || dot(N, toL1) <= 0.0) continue;
                             float3 contrib = EvalLocalEmitterContrib(cl1, directWorld, N, blScale);
-                            float sc = dot(contrib, float3(0.2126, 0.7152, 0.0722));
-                            if (sc > 1e-6) {
-                                risWSum += sc;
-                                if (NextFloat(rng) * risWSum < sc) { risSlot = lSlot; risTarget = sc; }
+                            float  sc      = dot(contrib, float3(0.2126, 0.7152, 0.0722));
+                            float  rank1   = max(sc, max(contrib.r, max(contrib.g, contrib.b)) * 0.55);
+                            if (rank1 <= 1e-6) continue;
+                            uint   evSlot = lSlot;
+                            float  evSc   = rank1;
+                            uint   minB1  = (b1Sc[1] < b1Sc[0]) ? 1u : 0u;
+                            if (rank1 > b1Sc[minB1]) {
+                                evSlot      = b1Id[minB1];
+                                evSc        = b1Sc[minB1];
+                                b1Id[minB1] = lSlot;
+                                b1Sc[minB1] = rank1;
+                                b1C[minB1]  = contrib;
+                            }
+                            if (evSlot != 0xFFFFFFFFu && evSc > 1e-6) {
+                                risWSum += evSc;
+                                if (NextFloat(rng) * risWSum < evSc) { risSlot = evSlot; risTarget = evSc; }
                                 if (dlQual >= 1u) {
-                                    risWSumB += sc;
-                                    if (NextFloat(rng) * risWSumB < sc) { risSlotB = lSlot; risTargetB = sc; }
+                                    risWSumB += evSc;
+                                    if (NextFloat(rng) * risWSumB < evSc) { risSlotB = evSlot; risTargetB = evSc; }
                                 }
+                            }
+                        }
+                        [unroll] for (uint bi = 0u; bi < 2u; ++bi) {
+                            if (b1Id[bi] == 0xFFFFFFFFu) continue;
+                            EmissiveLight clB = g_EmissiveLights[b1Id[bi]];
+                            float3 toB  = clB.position - directWorld;
+                            float  dB   = length(toB);
+                            float3 LB   = toB * rcp(max(dB, 1e-5));
+                            float3 visB = TraceEmitterVisPT(clB, directOrigin, LB, dB, hasAtlas, false, entMask);
+                            irrad      += b1C[bi] * visB;
+                            if (roughness < 0.72) {
+                                float3 HB   = normalize(LB + V);
+                                float  ndhB = saturate(dot(N, HB));
+                                float  aB   = max(roughness * roughness, 0.025);
+                                float  a2B  = aB * aB;
+                                float  dnB  = ndhB * ndhB * (a2B - 1.0) + 1.0;
+                                float  DB   = a2B * rcp(3.14159265 * dnB * dnB + 1e-5);
+                                float3 FB   = F_Schlick(saturate(dot(V, HB)), F0);
+                                specRad    += min(FB * (DB * 0.30), float3(2.2, 2.2, 2.2)) * b1C[bi] * visB;
                             }
                         }
                     }
@@ -978,28 +1223,82 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     }
                 }
             }
+            }
             float puddleW = 0.0;
-            if (g_BiomeSkyZenithTint.w > 0.01 && !isFoliage && skyExposed && N.y > 0.4) {
+            // A3: Strict outdoor rain gate:
+            //   1. g_BiomeSkyZenithTint.w > 0.02 (already zeroed in Desert/Badlands/Savanna/Frozen/Nether/End)
+            //   2. Strict native skylight==15 (rawSkyLight >= 0.96, >=245/255 encoded in c3.a) — blocks doorway bleed!
+            //   3. Single upward DXR roof ray ONLY when rain > 0.02 && hasFullSkyLight && geoN.y > 0.85 (0 indoor ray cost)
+            bool hasFullSkyLight = (c3.a > 0.04 && c3.a < 0.14) || (c3.a > 0.29 && c3.a < 0.38);
+            if (g_BiomeSkyZenithTint.w > 0.02 && !isFoliage && hasFullSkyLight) {
                 float rainWet = saturate(g_BiomeSkyZenithTint.w * g_WaterTuningB.z);
-                float2 pwSnap = floor(directWorld.xz * 16.0) * (1.0 / 16.0);
-                float  pNoise = CloudValueNoise(pwSnap * 0.24) * 0.65 + CloudValueNoise(pwSnap * 0.62 + float2(11.3, -7.1)) * 0.35;
-                float  pCov   = saturate(g_WeatherOpticsA.x);
-                puddleW       = smoothstep(1.0 - pCov * 0.82 - 0.08, 1.0 - pCov * 0.82 + 0.08, pNoise) * rainWet * step(0.55, N.y);
-                roughness     = lerp(roughness, min(roughness, 0.22), rainWet * 0.65);
-                roughness     = lerp(roughness, 0.03, puddleW);
-                outRough      = roughness;
-                albedo       *= (1.0 - (0.10 * rainWet + 0.10 * puddleW));
-                if (puddleW > 0.05 && g_WeatherOpticsA.y > 0.01 && distToCam < 36.0) {
-                    float  rt    = float(g_FrameIndex & 0xFFFFu) * (0.045 * max(g_WeatherOpticsA.z, 0.05));
-                    float2 rc    = floor(pwSnap * 0.5);
-                    float  rh    = CloudHash2(rc);
-                    float  ph    = frac(rt + rh);
-                    float2 dp    = (pwSnap * 0.5 - (rc + float2(0.25 + 0.5 * rh, 0.25 + 0.5 * frac(rh * 7.3))));
-                    float  rd    = length(dp);
-                    float  rDiff = (rd - ph * 0.48) * 26.0;
-                    float  ring  = exp(-(rDiff * rDiff)) * (1.0 - ph) * g_WeatherOpticsA.y * puddleW;
-                    float2 rDir  = (rd > 1e-4) ? (dp * rcp(rd)) : float2(0.0, 0.0);
-                    N = normalize(N + float3(rDir.x, 0.0, rDir.y) * (ring * 0.18));
+                if (geoN.y > 0.85) {
+                    float roofVis = TraceOpaqueShadowVisibility(
+                        relPos + float3(0.0, 0.08, 0.0),
+                        float3(0.0, 1.0, 0.0),
+                        0.05,
+                        160.0,
+                        RAY_MASK_OPAQUE | RAY_MASK_CUTOUT
+                    );
+                    if (roofVis > 0.5) {
+                        rainExposed = true;
+                        float2 pwSnap      = floor(directWorld.xz * 16.0) * (1.0 / 16.0);
+                        float2 pGrid       = (g_ArtStyleD.y > 0.005) ? (floor(directWorld.xz * 4.0) * 0.25) : pwSnap;
+                        float  pNoise      = CloudValueNoise(pGrid * 0.24) * 0.65 + CloudValueNoise(pGrid * 0.62 + float2(11.3, -7.1)) * 0.35;
+                        float  pCov        = saturate(g_WeatherOpticsA.x);
+                        float  pThr        = 1.0 - pCov * 0.82;
+                        float  upMask      = step(0.85, geoN.y);
+                        float  inPuddleGeo = step(pThr, pNoise);
+                        float  softP       = smoothstep(pThr - 0.08, pThr + 0.08, pNoise) * rainWet * upMask;
+                        float  hardP       = inPuddleGeo * rainWet * upMask;
+                        puddleW            = (g_ArtStyleD.y > 0.005) ? lerp(softP, hardP, saturate(g_ArtStyleD.y)) : softP;
+                        float  dampRing    = (g_ArtStyleD.y > 0.005)
+                            ? (step(pThr - 0.11, pNoise) * (1.0 - inPuddleGeo) * rainWet * upMask * saturate(g_ArtStyleD.y))
+                            : 0.0;
+                        roughness     = lerp(roughness, min(roughness, 0.22), rainWet * 0.65);
+                        roughness     = lerp(roughness, 0.03, puddleW);
+                        outRough      = roughness;
+                        albedo       *= (1.0 - (0.10 * rainWet + 0.10 * puddleW + 0.18 * dampRing));
+                        if (puddleW > 0.05 && g_WeatherOpticsA.y > 0.01 && distToCam < 36.0) {
+                            float  rt    = float(g_FrameIndex & 0xFFFFu) * (0.045 * max(g_WeatherOpticsA.z, 0.05));
+                            float2 rc    = floor(pwSnap * 0.5);
+                            float  rh    = CloudHash2(rc);
+                            float  phRaw = frac(rt + rh);
+                            float  ph    = (g_ArtStyleD.y > 0.005) ? lerp(phRaw, floor(phRaw * 5.0) * 0.20, saturate(g_ArtStyleD.y)) : phRaw;
+                            float2 dp    = (pwSnap * 0.5 - (rc + float2(0.25 + 0.5 * rh, 0.25 + 0.5 * frac(rh * 7.3))));
+                            float  rdEuc = length(dp);
+                            float  rdOct = max(max(abs(dp.x), abs(dp.y)), (abs(dp.x) + abs(dp.y)) * 0.72);
+                            float  rd    = (g_ArtStyleD.y > 0.005) ? lerp(rdEuc, rdOct, saturate(g_ArtStyleD.y)) : rdEuc;
+                            float  rDiff = (rd - ph * 0.48) * 26.0;
+                            float  ringS = exp(-(rDiff * rDiff));
+                            float  ringQ = step(abs(rd - (0.06 + ph * 0.40)), 0.046);
+                            float  ring  = lerp(ringS, ringQ, saturate(g_ArtStyleD.y)) * (1.0 - ph * 0.82) * g_WeatherOpticsA.y * puddleW;
+                            float2 rDir  = (rdEuc > 1e-4) ? (dp * rcp(rdEuc)) : float2(0.0, 0.0);
+                            N = normalize(N + float3(rDir.x, 0.0, rDir.y) * (ring * 0.34));
+                            if (g_ArtStyleD.y > 0.005) {
+                                specRad += max(g_SkyHorizon.rgb, float3(0.05, 0.07, 0.10)) * (ring * 0.14 * saturate(g_ArtStyleD.y));
+                            }
+                        }
+                    }
+                } else if (abs(geoN.y) < 0.45 && g_ArtStyleD.x > 0.005 && distToCam < 36.0 && frac(directWorld.y) < 0.095) {
+                    // 1.2 W3d: True exterior overhang test + upward roof check + wet-lip drip sheen
+                    float wallRoofVis = TraceOpaqueShadowVisibility(relPos + geoN * 0.15 + float3(0.0, 0.08, 0.0), float3(0.0, 1.0, 0.0), 0.05, 160.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT);
+                    float airInFront = (wallRoofVis > 0.5) ? TraceOpaqueShadowVisibility(directOrigin, float3(0.0, -1.0, 0.0), 0.01, 0.24, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT) : 0.0;
+                    if (airInFront > 0.5) {
+                        float airUnderWall = TraceOpaqueShadowVisibility(directOrigin + float3(0.0, -0.20, 0.0), -geoN, 0.01, 0.28, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT);
+                        if (airUnderWall > 0.5) {
+                            float  wCoord   = (abs(geoN.x) > 0.5) ? directWorld.z : directWorld.x;
+                            int    colT     = int(floor(wCoord * 16.0));
+                            float  cHash    = CloudHash2(float2(float(colT), floor(directWorld.y)));
+                            float  tRun     = float(g_FrameIndex & 0xFFFFu) * 0.080 * (0.7 + 0.5 * cHash);
+                            float  dripEdge = smoothstep(0.18, 0.72, sin(tRun * 0.90 + cHash * 6.2831853)) * step(0.32, cHash);
+                            float  sheenW   = saturate(dripEdge * rainWet * g_ArtStyleD.x);
+                            roughness       = lerp(roughness, min(roughness, 0.14), sheenW * 0.70);
+                            outRough        = roughness;
+                            albedo         *= (1.0 - 0.10 * sheenW);
+                            specRad        += max(g_SkyHorizon.rgb, float3(0.06, 0.08, 0.12)) * (sheenW * 0.24);
+                        }
+                    }
                 }
             }
             if ((g_SunRadiance.r + g_SunRadiance.g + g_SunRadiance.b) > 1e-4 && skyExposed && roughness < 0.62) {
@@ -1019,25 +1318,51 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     float3 effF0 = isMatte ? float3(0.045, 0.045, 0.045) : F0;
                     if (g_WaterOpticsA.w > 0.01 && (roughness < 0.38 || puddleW > 0.1)) {
                         float ndvI = saturate(dot(N, V_spec));
-                        float3 iridC = 0.5 + 0.5 * cos(6.2831853 * (ndvI * 1.65 + float3(0.0, 0.33, 0.67)));
-                        effF0 = lerp(effF0, max(effF0, iridC * 0.22), saturate(g_WaterOpticsA.w * (0.28 + 0.35 * puddleW)));
+                        float qNdv = (g_ArtStyleD.w > 0.005) ? lerp(ndvI, floor(ndvI * 5.0) * 0.20, saturate(g_ArtStyleD.w)) : ndvI;
+                        float3 iridC = 0.5 + 0.5 * cos(6.2831853 * (qNdv * 1.65 + float3(0.0, 0.33, 0.67)));
+                        if (g_ArtStyleD.w > 0.005) iridC = lerp(iridC, iridC * 0.62 + float3(0.38, 0.38, 0.38), saturate(g_ArtStyleD.w * 0.65));
+                        effF0 = lerp(effF0, max(effF0, iridC * 0.24), saturate(g_WaterOpticsA.w * (0.28 + 0.35 * puddleW)));
                     }
                     float3 F = F_Schlick(saturate(dot(V_spec, H)), effF0);
                     float albL = dot(albedo, float3(0.2126, 0.7152, 0.0722));
                     float roughFade = 1.0 - smoothstep(0.66, 0.82, roughness);
                     float matteGain = isMatte ? (0.32 * smoothstep(0.05, 0.32, albL) * roughFade) : 0.32;
                     float cScale = (g_SunRadiance.w < 0.0) ? g_BlocklightGroupScale1.w : g_BlocklightGroupScale1.z;
-                    specRad += min(F * (D * matteGain * ndlS), float3(2.6, 2.6, 2.6)) * g_SunRadiance.rgb * cScale;
+                    float3 specTint = (g_ArtColorB.y > 0.005)
+                        ? lerp(float3(1.0, 1.0, 1.0), float3(1.16, 1.04, 0.82), saturate(g_ArtColorB.y * 0.55) * saturate(g_SunRadiance.w * 3.0 + 0.25))
+                        : float3(1.0, 1.0, 1.0);
+                    float rtSv = (IsWorldTexelRTMode() && !isDynEntity && !isFoliage) ? TraceOpaqueShadowVisibility(directOrigin, sL, 0.01, 256.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY) : 1.0;
+                    if (IsWorldTexelRTMode() && !isDynEntity && !isFoliage) sunVis = rtSv.xxx;
+                    specRad += min(F * (D * matteGain * ndlS), float3(2.6, 2.6, 2.6)) * g_SunRadiance.rgb * specTint * (cScale * rtSv);
                 }
             }
-            // Sunlit 16x16 Snow & Sand Crystal Micro-Sparkle (0 extra rays)
-            if (g_WeatherOpticsA.w > 0.01 && skyExposed && !isFoliage && !isDynEntity && roughness > 0.45 && distToCam < 28.0 && g_SunRadiance.w > 0.04) {
+            if (isEndFlash && skyExposed && roughness < 0.68) {
+                // v1.3 W3: Direct End Flash GGX specular sheen on obsidian pillars, purpur and End Stone
+                float3 fL = normalize(g_EndFlashDirAndIntensity.xyz);
+                float  ndlF = saturate(dot(N, fL));
+                if (ndlF > 0.001) {
+                    float3 Hf = normalize(V + fL);
+                    float  ndhF = saturate(dot(N, Hf));
+                    float  aF = max(roughness * roughness, 0.022);
+                    float  a2F = aF * aF;
+                    float  dnF = ndhF * ndhF * (a2F - 1.0) + 1.0;
+                    float  DF = a2F * rcp(3.14159265 * dnF * dnF + 1e-5);
+                    float3 FF = F_Schlick(saturate(dot(V, Hf)), max(F0, float3(0.05, 0.05, 0.05)));
+                    float  visF = (IsWorldTexelRTMode() && !isDynEntity && !isFoliage) ? TraceOpaqueShadowVisibility(directOrigin, fL, 0.01, 256.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY) : max(sunVis.r, max(sunVis.g, sunVis.b));
+                    specRad += min(FF * (DF * 0.34 * ndlF), float3(2.4, 2.4, 2.4)) * (g_EndFlashColorAndPhase.rgb * (g_EndFlashDirAndIntensity.w * 1.45 * visF));
+                }
+            }
+            // (1.2 Wave 2c: Grazing Rim Highlights removed)
+            // Sunlit + 1.2 W3 Moonlit 16x16 Snow & Sand Crystal Micro-Sparkle (0 extra rays)
+            bool isNightTwk = (g_ArtStyleD.w > 0.005 && g_SunRadiance.w < -0.04);
+            if (g_WeatherOpticsA.w > 0.01 && skyExposed && !isFoliage && !isDynEntity && roughness > 0.45 && distToCam < 28.0 && (g_SunRadiance.w > 0.04 || isNightTwk)) {
                 float aLumSp = dot(albedo, float3(0.2126, 0.7152, 0.0722));
                 float aMaxSp = max(albedo.r, max(albedo.g, albedo.b));
                 float aMinSp = min(albedo.r, min(albedo.g, albedo.b));
                 float aSatSp = (aMaxSp - aMinSp) / max(aMaxSp, 1e-4);
                 bool  isSnowOrSand = (aLumSp > 0.58 && aSatSp < 0.16) || (aLumSp > 0.42 && albedo.r > albedo.b * 1.15 && albedo.g > albedo.b * 1.05 && aSatSp < 0.48);
-                if (isSnowOrSand && max(sunVis.r, max(sunVis.g, sunVis.b)) > 0.15) {
+                float spVisOk = (IsWorldTexelRTMode() && !isDynEntity && !isFoliage && isSnowOrSand) ? TraceOpaqueShadowVisibility(directOrigin, normalize(g_SunDir.xyz), 0.01, 200.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY) : max(sunVis.r, max(sunVis.g, sunVis.b));
+                if (isSnowOrSand && spVisOk > 0.12) {
                     int3   tx3 = int3(floor(directWorld * 16.0));
                     uint   sh  = uint(tx3.x * 73856093) ^ uint(tx3.y * 19349663) ^ uint(tx3.z * 83492791);
                     sh = (sh ^ (sh >> 13u)) * 1274126177u; sh ^= (sh >> 16u);
@@ -1048,15 +1373,15 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                         float3 tB = cross(geoN, tA);
                         float3 fN = normalize(geoN + tA * tilt.x + tB * tilt.y);
                         float3 H  = normalize(V + normalize(g_SunDir.xyz));
-                        float  sp = pow(saturate(dot(fN, H)), 192.0) * (1.0 - smoothstep(14.0, 28.0, distToCam));
-                        specRad += g_SunRadiance.rgb * (sp * 3.2 * g_WeatherOpticsA.w);
+                        float  sp = pow(saturate(dot(fN, H)), isNightTwk ? 110.0 : 192.0) * (1.0 - smoothstep(14.0, 28.0, distToCam));
+                        float3 spCol = isNightTwk ? (float3(0.72, 0.88, 1.25) * (0.45 * g_ArtStyleD.w)) : g_SunRadiance.rgb;
+                        specRad += spCol * (sp * 3.2 * g_WeatherOpticsA.w);
                     }
                 }
             }
-            // WO-020: pre-DLSS Bayer crush REMOVED (never stipple in front of DLSS-RR); runs post-DLSS in Stage D.
         }
         radiance = albedo * irrad + specRad + emissive;
-        g_OutColor0[px] = float4((any(or(isnan(radiance), isinf(radiance)))) ? float3(0.0, 0.0, 0.0) : clamp(radiance, 0.0, 64.0), skyExposed ? 1.0 : 0.0);
+        g_OutColor0[px] = float4((any(or(isnan(radiance), isinf(radiance)))) ? float3(0.0, 0.0, 0.0) : clamp(radiance, 0.0, 64.0), rainExposed ? 2.0 : (skyExposed ? 1.0 : 0.0));
         g_OutRoughness[px] = outRough; g_OutSpecHitDist[px] = 0.0;
         float matteSpecW = 1.0 - smoothstep(0.42, 0.74, outRough);
         g_OutSpecAlbedo[px] = float4(EnvBRDFApproxDLSS(F0, outRough, saturate(dot(N, V))) * matteSpecW, 1.0);

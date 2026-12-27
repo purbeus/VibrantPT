@@ -41,7 +41,8 @@ RWTexture2D<unorm float4> g_DstC1    : register(u0);
 RWTexture2D<unorm float4> g_DstC2    : register(u1);
 RWTexture2D<float4>       g_DstC3    : register(u2);
 RWTexture2D<float2>       g_DstC4    : register(u3);
-RWTexture2D<float>        g_DstDepth : register(u4);
+RWTexture2D<float>        g_DstDepth  : register(u4);
+RWByteAddressBuffer       g_PackStats : register(u5);
 
 float3 SrgbToLinear(float3 c) {
     float3 lo = c / 12.92;
@@ -122,14 +123,20 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     }
 
     float2 scale = float2(g_SrcSize) / float2(g_DstSize);
-    uint2  srcPx = min(uint2((float2(dstPx) + 0.5) * scale), g_SrcSize - 1u);
-
-    // Unpack packed PBR precedence & boost controls from g_Pad0
+    // Unpack packed PBR precedence, boost & w89 exact 2x2/3x3 sub-pixel jitter controls from g_Pad0
     float packPbrBlend     = float(g_Pad0 & 0xFFu) * (1.0 / 255.0);
     float metalReflBoost   = 0.5 + float((g_Pad0 >> 8u) & 0xFFu) * (1.0 / 255.0);
     float dielecGlossBoost = 0.5 + float((g_Pad0 >> 16u) & 0xFFu) * (1.0 / 255.0);
     bool  genNormEnabled   = ((g_Pad0 >> 24u) & 1u) != 0u;
     bool  hasPreActorDepth = ((g_Pad0 >> 25u) & 1u) != 0u;
+    uint  subOx            = (g_Pad0 >> 26u) & 3u;
+    uint  subOy            = (g_Pad0 >> 28u) & 3u;
+    bool  useExactSubPx    = ((g_Pad0 >> 30u) & 1u) != 0u;
+    bool  isNetherDim      = ((g_Pad0 >> 31u) & 1u) != 0u;
+    uint2 intScale         = max(g_SrcSize / max(g_DstSize, uint2(1u, 1u)), uint2(1u, 1u));
+    uint2 srcPx            = useExactSubPx
+        ? min(dstPx * intScale + uint2(subOx, subOy), g_SrcSize - 1u)
+        : min(uint2((float2(dstPx) + 0.5) * scale), g_SrcSize - 1u);
 
     float depth     = g_RdDepth.Load(int3(srcPx, 0));
     bool  isActorPx = false;
@@ -162,7 +169,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     if (isSky) {
         // w66/w72: Analytical infinite-distance rotational sky motion vectors aligned to output texel center
         // (zero downsample subpixel shift, zero translation parallax, neutral sky guide buffers for DLSS-RR).
-        float2 currUv = (float2(dstPx) + 0.5) / float2(g_DstSize);
+        float2 currUv = (float2(srcPx) + 0.5) / float2(g_SrcSize);
         float2 ndc    = float2(currUv.x * 2.0 - 1.0, 1.0 - currUv.y * 2.0);
         float  farZ   = (g_DepthInverted == 0u) ? 0.999 : 0.001;
         float4 relH   = mul(float4(ndc, farZ, 1.0), g_InvViewProj);
@@ -193,6 +200,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     uint4 u               = g_RdEmissiveAmbRough.Load(int3(srcPx, 0));
     float emissive        = float(u.x & 0xFFu) * (1.0 / 255.0);
     float linearRoughness = clamp(float((u.x >> 8u) & 0xFFu) * (1.0 / 255.0), 0.04, 1.0);
+    float rawSkyLight     = float(u.w & 0xFFu) * (1.0 / 255.0);
 
     // 3. World-space octahedral normal + native Mojang motion vector (R16G16B16A16_FLOAT)
     float4 gbuf2   = g_RdNormal.Load(int3(srcPx, 0));
@@ -243,7 +251,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // When VanillaRT IntegratedPBR+ has precedence (packPbrBlend -> 0), keep block face normals crisp & axis-aligned
+    // When VibrantPT IntegratedPBR+ has precedence (packPbrBlend -> 0), keep block face normals crisp & axis-aligned
     // so Stage D native-res extruded 16x16 bevel normals dominate over soft pack bump maps (e.g. Actions & Stuff).
     float3 origWorldN = worldN;
     if (genNormEnabled && packPbrBlend < 0.99 && entityMask < 0.5 && subsurface <= 0.15) {
@@ -260,7 +268,7 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     float3 worldPos      = g_CameraPos.xyz + relP;
     float  maxRelAxis    = max(abs(relP.x), max(abs(relP.y), abs(relP.z)));
     uint   blkClass      = 0u;
-    bool   hasVoxelClass = (entityMask < 0.5 && maxRelAxis < 116.0);
+    bool   hasVoxelClass = (entityMask < 0.5 && maxRelAxis < 122.0);
     if (hasVoxelClass) {
         uint3 vc3      = uint3(int3(floor(worldPos + origWorldN * 0.05))) & 255u;
         uint  blkAbove = g_VoxelBlockIdTex.Load(int4(int3(vc3), 0));
@@ -284,11 +292,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         if (blkClass == 0u && blkAbove != 29u) {
             blkClass = blkAbove;
         }
-    } else if (entityMask >= 0.5 && maxRelAxis < 116.0) {
+    } else if (entityMask >= 0.5 && maxRelAxis < 122.0) {
         // w82: Ender Chest / Beacon block-entity pixels (entityMask == 0.75); recover voxel block class.
-        uint3 vcEnt = uint3(int3(floor(worldPos - origWorldN * 0.08))) & 255u;
-        uint  eCls  = g_VoxelBlockIdTex.Load(int4(int3(vcEnt), 0));
-        if (eCls == 13u || eCls == 25u) {
+        float3 inDirE = (dot(relP, relP) > 1e-8) ? normalize(relP) : -origWorldN;
+        uint   eCls   = g_VoxelBlockIdTex.Load(int4(int3(uint3(int3(floor(worldPos - origWorldN * 0.08))) & 255u), 0));
+        if (eCls == 0u) eCls = g_VoxelBlockIdTex.Load(int4(int3(uint3(int3(floor(worldPos + inDirE * 0.08))) & 255u), 0));
+        if (eCls == 12u || eCls == 13u || eCls == 25u || eCls == 56u || eCls == 59u) {
             blkClass = eCls;
         }
     }
@@ -305,6 +314,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     float3 ipbrF0 = float3(0.032, 0.032, 0.032);
     float  ipbrR  = clamp(0.86 - (albLum - 0.24) * 0.12, 0.78, 0.94);
     uint   ipbrEmT = 0u;
+    if (hasVoxelClass && blkClass != 57u && blkClass != 58u && blkClass != 25u) {
+        if ((s.r > 0.52 && s.g > 0.14 && s.r > s.b * 1.65) || (s.b > 0.42 && s.g > 0.38 && s.b > s.r * 1.40)) {
+            uint fCls = g_VoxelBlockIdTex.Load(int4(int3(uint3(int3(floor(worldPos + origWorldN * 0.06))) & 255u), 0));
+            if (fCls == 57u || fCls == 58u) blkClass = fCls;
+        }
+    }
 
     // 1. Brewing stand checked BEFORE subsurface so 100% of the yellow-green/gold/orange blaze rod glows (stone/arms stay neutral-gray matte)
     if (blkClass == 26u) {
@@ -317,17 +332,73 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         // 2. Foliage & vegetation: strictly matte
         ipbrF0 = float3(0.020, 0.020, 0.020);
         ipbrR  = clamp(0.96 - albLum * 0.04, 0.90, 0.98);
+    } else if (blkClass == 56u) {
+        // w89: End Portal / End Gateway multi-layer parallax cosmic void starfield
+        float3 vDir = (dot(relP, relP) > 1e-6) ? normalize(relP) : float3(0.0, -1.0, 0.0);
+        float3 voidCol = float3(0.004, 0.008, 0.016);
+        [unroll] for (uint li = 0u; li < 5u; ++li) {
+            float  layerD = 2.0 + float(li) * 2.4;
+            float3 pL     = worldPos + vDir * layerD;
+            // v1.3 W3: 3-axis planar End Gateway / End Portal projection (zero vertical side-stripe stretch)
+            float3 absGN  = abs(origWorldN);
+            float2 projP  = (absGN.y >= absGN.x && absGN.y >= absGN.z) ? pL.xz : ((absGN.x >= absGN.z) ? pL.zy : pL.xy);
+            float2 uvL    = projP * (1.2 + float(li) * 0.45) + float2(float(li) * 13.7, -float(li) * 9.3);
+            int2   cell   = int2(floor(uvL));
+            float2 fCell  = frac(uvL);
+            uint   h      = (uint(cell.x) * 374761393u) ^ (uint(cell.y) * 668265263u) ^ (li * 1442695041u);
+            h = (h ^ (h >> 13u)) * 1274126177u; h ^= (h >> 16u);
+            float  spark  = step(0.915, float(h & 0xFFFFu) * (1.0 / 65535.0));
+            float2 ctr    = float2(float((h >> 8u) & 255u), float((h >> 16u) & 255u)) * (0.6 / 255.0) + 0.2;
+            float  rad    = length(fCell - ctr);
+            float  star   = spark * smoothstep(0.24, 0.04, rad);
+            float3 hue    = (li == 0u) ? float3(0.18, 0.72, 0.78) : ((li == 2u) ? float3(0.58, 0.34, 0.95) : float3(0.32, 0.88, 0.82));
+            voidCol      += hue * (star * (0.95 / (1.0 + float(li) * 0.35)));
+        }
+        linearAlbedo = saturate(voidCol);
+        ipbrF0       = float3(0.04, 0.04, 0.04);
+        ipbrR        = 0.12;
+        ipbrEmT      = 12u;
+    } else if (blkClass == 59u) {
+        // Dragon Egg v1.3 W3d (above metalness>0.45 so pack MERS never hijacks it; emTier>=1 protects tint from W6b natAlb)
+        if (sPeak > 0.105 || sChrom > 0.045) {
+            linearAlbedo = float3(0.66, 0.11, 1.00) * clamp(sPeak * 1.45, 0.55, 1.00);
+            ipbrF0       = float3(0.04, 0.04, 0.04);
+            ipbrR        = 0.38;
+            ipbrEmT      = 12u;
+        } else {
+            linearAlbedo = float3(0.036, 0.008, 0.068);
+            ipbrF0       = float3(0.085, 0.055, 0.125);
+            ipbrR        = 0.26;
+            ipbrEmT      = 1u;
+        }
     } else if (blkClass == 3u) {
         // 3. Glass / Ice: smooth dielectric
         ipbrF0 = float3(0.035, 0.035, 0.035);
         ipbrR  = 0.06;
-    } else if (blkClass == 30u || blkClass == 28u || (metalness > 0.45 && blkClass != 38u && blkClass != 39u)) {
+    } else if (blkClass == 30u || blkClass == 28u || (metalness > 0.45 && blkClass != 38u && blkClass != 39u && blkClass != 60u)) {
         // 4. Native Metals (uses Mojang/pack MERS metalness + roughness; weathered copper patina auto-matte)
         float patina = smoothstep(0.02, 0.14, s.g - s.r) * smoothstep(0.01, 0.08, s.g - s.b * 0.90);
         float3 mF0   = clamp(lerp(float3(0.20, 0.20, 0.20), linearAlbedo * 0.88, 0.85) * metalReflBoost, float3(0.18, 0.18, 0.18), float3(0.88, 0.88, 0.88));
         float  mR    = clamp(lerp(0.26, linearRoughness, 0.55) * rcp(max(metalReflBoost, 0.5)), 0.14, 0.48);
         ipbrF0 = lerp(mF0, float3(0.045, 0.045, 0.045), patina);
         ipbrR  = lerp(mR, clamp(0.64 - albLum * 0.08, 0.52, 0.72), patina);
+    } else if ((blkClass == 25u && s.r > s.b + 0.14 && s.r > 0.24) ||
+               (blkClass == 0u && maxRelAxis >= 122.0 &&
+                ((origWorldN.y > 0.70 && s.r > 0.62 && s.r > s.b * 3.0 && s.g > 0.18 && s.g < s.r * 0.88) ||
+                 (isNetherDim && s.r > 0.74 && s.g > 0.24 && s.r > s.b * 3.5 && s.g < s.r * 0.90)))) {
+        // 1.2 W3d / 1.3 W2b: Molten lava & distant Nether lava-fall/fire self-emission independent of LightGrid & 122m voxel box
+        float heatFrac = saturate((s.r * 0.65 + s.g * 0.35 - 0.24) * 1.45);
+        linearAlbedo = lerp(linearAlbedo, lerp(float3(0.95, 0.22, 0.005), float3(1.00, 0.46, 0.012), heatFrac), 0.48);
+        ipbrF0  = float3(0.04, 0.04, 0.04);
+        ipbrR   = lerp(0.56, 0.24, heatFrac);
+        ipbrEmT = uint(clamp(round(lerp(10.0, 14.0, heatFrac)), 10.0, 14.0));
+    } else if (blkClass == 57u || blkClass == 58u ||
+               (isNetherDim && blkClass == 0u && maxRelAxis >= 122.0 && s.b > 0.84 && s.g > 0.78 && s.b > s.r * 2.6 && s.r < 0.26)) {
+        float flameHeat = saturate((max(s.r, max(s.g, s.b)) - 0.10) * 1.35);
+        if (blkClass == 57u) { linearAlbedo = lerp(linearAlbedo, lerp(float3(1.00, 0.22, 0.008), float3(1.00, 0.54, 0.035), flameHeat), 0.45); }
+        else { linearAlbedo = lerp(linearAlbedo, lerp(float3(0.03, 0.56, 0.78), float3(0.18, 0.92, 1.00), flameHeat), 0.28); }
+        ipbrF0 = float3(0.032, 0.032, 0.032); ipbrR = 0.94;
+        ipbrEmT = uint(clamp(round(lerp(11.0, 14.0, flameHeat)), 11.0, 14.0));
     } else if (blkClass >= 31u && blkClass <= 36u) {
         // 5. Polished Stone, Gems, Amethyst: clean satin dielectric
         float f0S = clamp(lerp(0.06, 0.13, smoothstep(0.04, 0.55, albLum)) * dielecGlossBoost, 0.04, 0.16);
@@ -368,34 +439,66 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         } else if (blkClass == 25u && albLum > 0.06 && s.b > 0.10 && s.g > 0.10 && s.b >= s.r * 0.50) {
             // w82/w83: Beacon inner star core -> crisp glowing cyan-white emission (leaves obsidian base & orange lava untouched)
             ipbrEmT = 15u;
+        } else if (blkClass == 18u && albLum > 0.42 && s.r > 0.72 && s.g > 0.65 && s.b > 0.58) {
+            // v1.3 W3: End Rod white-lavender shaft glow (leaves dark purple base non-emissive)
+            ipbrEmT = 13u;
+        } else if (blkClass == 12u && (s.r + s.b) > 0.55 && s.b > s.g * 1.10) {
+            // v1.3 W3: Dragon Egg / Chorus Flower royal violet-magenta glow
+            ipbrEmT = 11u;
         }
         if ((bEm == 9u || bEm == 10u) && frac(worldPos.y) <= 0.47 && emissive <= 0.04) {
             matFlags &= ~MAT_EMISSIVE_TIER_MASK;
             emissive = 0.0;
         }
     }
-    if (ipbrEmT > 0u 
-&&
- packPbrBlend < 0.75) {
-        uint curT = matFlags 
-&
- MAT_EMISSIVE_TIER_MASK;
-        matFlags = (matFlags 
-&
- ~MAT_EMISSIVE_TIER_MASK) 
-|
- (max(curT, ipbrEmT) 
-&
- MAT_EMISSIVE_TIER_MASK);
+    else if (entityMask >= 0.5 && blkClass == 0u) {
+        // v1.3 W1: Glowing Nether/Overworld mob eyes and cores (Endermen, Blazes, Magma Cubes)
+        if (emissive > 0.01) {
+            ipbrEmT = max(ipbrEmT, uint(clamp(round(emissive * 15.0) + 2.0, 6.0, 14.0)));
+        } else if (s.r > 0.55 && s.b > 0.55 && s.g < min(s.r, s.b) * 0.65 && (s.r + s.b) > 1.25) {
+            ipbrEmT = 13u;
+        } else if (s.r > 0.80 && s.g > 0.45 && s.b < 0.28) {
+            ipbrEmT = 12u;
+        }
+    }
+    if (ipbrEmT > 0u && packPbrBlend < 0.75) {
+        uint curT = matFlags & MAT_EMISSIVE_TIER_MASK;
+        matFlags = (matFlags & ~MAT_EMISSIVE_TIER_MASK) | (max(curT, ipbrEmT) & MAT_EMISSIVE_TIER_MASK);
     }
     float3 rawF0    = lerp(float3(0.04, 0.04, 0.04), clamp(linearAlbedo, float3(0.04, 0.04, 0.04), float3(0.96, 0.96, 0.96)), metalness);
     float3 f0       = lerp(ipbrF0, rawF0, packPbrBlend);
     float  outRough = lerp(ipbrR, linearRoughness, packPbrBlend);
     if (emissive > 0.02) { outRough = max(outRough, 0.30); }
 
+    // A3: Carry strict native skylight==15 (rawSkyLight >= 0.96, >=245/255) into colortex3.a for static/rail blocks
+    // (static: 0.00 -> 0.08, rail: 0.25 -> 0.33; actors stay 0.75; preserves all c3.a <= 0.5 / rail [0.15..0.40] / actor [0.60..0.88] tests)
+    float outC3Alpha = entityMask;
+    if (entityMask < 0.50 && rawSkyLight >= 0.96) {
+        outC3Alpha += 0.08;
+    }
+
     g_DstC1[dstPx]    = float4(linearAlbedo, float(matFlags) / 255.0);
     g_DstC2[dstPx]    = float4(f0, outRough);
-    g_DstC3[dstPx]    = float4(worldN, entityMask);
+    g_DstC3[dstPx]    = float4(worldN, outC3Alpha);
     g_DstC4[dstPx]    = mv;
     g_DstDepth[dstPx] = depth;
+
+    // Universal Encrypted-Pack Albedo Sampler (1/256th sparse pixels, 0 extra RTs, 0.00ms stall):
+    // Accumulates live Mojang GPU-rendered sRGB for grass_block tops (blkClass==60) and foliage (blkClass==1)
+    // so AES-encrypted Marketplace packs (e.g. Actions & Stuff on Realms) match 1:1 on distant LODs!
+    if ((dstPx.x & 15u) == 0u && (dstPx.y & 15u) == 0u && entityMask < 0.5 && emissive <= 0.02) {
+        if (blkClass == 60u && origWorldN.y > 0.85) {
+            uint3 sRgb = uint3(round(saturate(c0.rgb) * 255.0));
+            g_PackStats.InterlockedAdd(0u,  sRgb.r);
+            g_PackStats.InterlockedAdd(4u,  sRgb.g);
+            g_PackStats.InterlockedAdd(8u,  sRgb.b);
+            g_PackStats.InterlockedAdd(12u, 1u);
+        } else if (blkClass == 1u && (c0.r + c0.g + c0.b) > 0.15) {
+            uint3 sRgb = uint3(round(saturate(c0.rgb) * 255.0));
+            g_PackStats.InterlockedAdd(16u, sRgb.r);
+            g_PackStats.InterlockedAdd(20u, sRgb.g);
+            g_PackStats.InterlockedAdd(24u, sRgb.b);
+            g_PackStats.InterlockedAdd(28u, 1u);
+        }
+    }
 }

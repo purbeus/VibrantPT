@@ -2,7 +2,7 @@
 
 #include <vector>
 
-namespace vanillart::hook {
+namespace vibrantpt::hook {
 
 namespace {
 
@@ -164,7 +164,8 @@ bool ResourceStateTracker::EnsureAuxiliaryResources(
         );
 
     if (!ok) {
-        ReleaseResources();
+        // G-01: Never call ReleaseResources() here — clearing mDeferredReleases frees in-flight GPU buffers!
+        DeferReleaseResources();
         return false;
     }
 
@@ -216,11 +217,11 @@ bool ResourceStateTracker::EnsureScaledResources(
     return true;
 }
 
-void ResourceStateTracker::DeferReleaseScaledResources() noexcept {
+void ResourceStateTracker::DeferReleaseScaledResources(uint64_t retireFence) noexcept {
     constexpr uint32_t kDeferFrames = 4u;
     auto deferOne = [&](Microsoft::WRL::ComPtr<ID3D12Resource>& r) {
         if (r) {
-            mDeferredReleases.push_back(DeferredAuxResource{ std::move(r), kDeferFrames });
+            mDeferredReleases.push_back(DeferredAuxResource{ std::move(r), kDeferFrames, retireFence });
         }
     };
     deferOne(mScaledC0);
@@ -237,8 +238,8 @@ void ResourceStateTracker::DeferReleaseScaledResources() noexcept {
 
 void ResourceStateTracker::TransitionPreDXR(
     ID3D12GraphicsCommandList*     cmdList,
-    const abi::ArkeFrameResources& arkeRes,
-    const TrackedArkeStates&       trackedStates,
+    const abi::VibrantPtFrameResources& frameRes,
+    const TrackedFrameStates&       trackedStates,
     ID3D12Resource*                tlasResource,
     bool                           useScaledInternal
 ) {
@@ -246,24 +247,24 @@ void ResourceStateTracker::TransitionPreDXR(
         return;
     }
 
-    mSavedArkeStates = trackedStates;
+    mSavedFrameStates = trackedStates;
 
     constexpr uint32_t     kMaxBarriers = 24u;
     D3D12_RESOURCE_BARRIER barriers[kMaxBarriers]{};
     uint32_t               barrierCount = 0u;
 
-    // Arke G-buffer outputs -> RayQuery / Downsample CS inputs
+    // RenderDragon G-buffer outputs -> RayQuery / Downsample CS inputs
     PushTransition(
-        barriers, barrierCount, kMaxBarriers, arkeRes.colortex0, trackedStates.colortex0,
+        barriers, barrierCount, kMaxBarriers, frameRes.colortex0, trackedStates.colortex0,
         useScaledInternal ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS
     );
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex1, trackedStates.colortex1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex2, trackedStates.colortex2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex3, trackedStates.colortex3, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex4, trackedStates.colortex4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (arkeRes.colortex6) PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex6, trackedStates.colortex6, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (arkeRes.colortex7) PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex7, trackedStates.colortex7, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.depthtex0, trackedStates.depthtex0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex1, trackedStates.colortex1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex2, trackedStates.colortex2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex3, trackedStates.colortex3, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex4, trackedStates.colortex4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (frameRes.colortex6) PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex6, trackedStates.colortex6, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (frameRes.colortex7) PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex7, trackedStates.colortex7, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.depthtex0, trackedStates.depthtex0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     if (useScaledInternal) {
         PushTransition(barriers, barrierCount, kMaxBarriers, mScaledC0.Get(),    mScaledC0State,   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -321,7 +322,7 @@ void ResourceStateTracker::TransitionPostDownsample(ID3D12GraphicsCommandList* c
 
 void ResourceStateTracker::TransitionPreDLSSRR(
     ID3D12GraphicsCommandList*     cmdList,
-    const abi::ArkeFrameResources& arkeRes
+    const abi::VibrantPtFrameResources& frameRes
 ) {
     if (cmdList == nullptr) {
         return;
@@ -331,7 +332,7 @@ void ResourceStateTracker::TransitionPreDLSSRR(
     D3D12_RESOURCE_BARRIER barriers[kMaxBarriers]{};
     uint32_t               barrierCount = 0u;
 
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     PushTransition(barriers, barrierCount, kMaxBarriers, mRoughnessTex.Get(), mRoughnessState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     mRoughnessState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -342,10 +343,10 @@ void ResourceStateTracker::TransitionPreDLSSRR(
     PushTransition(barriers, barrierCount, kMaxBarriers, mSpecAlbedoTex.Get(), mSpecAlbedoState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     mSpecAlbedoState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    if (mScaledC0 && arkeRes.colortex0 == mScaledC0.Get()) {
+    if (mScaledC0 && frameRes.colortex0 == mScaledC0.Get()) {
         mScaledC0State = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     }
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex5, mSavedArkeStates.colortex5, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex5, mSavedFrameStates.colortex5, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     if (barrierCount > 0u) {
         cmdList->ResourceBarrier(barrierCount, barriers);
@@ -354,7 +355,7 @@ void ResourceStateTracker::TransitionPreDLSSRR(
 
 void ResourceStateTracker::TransitionPreFinal(
     ID3D12GraphicsCommandList*     cmdList,
-    const abi::ArkeFrameResources& arkeRes
+    const abi::VibrantPtFrameResources& frameRes
 ) {
     if (cmdList == nullptr) {
         return;
@@ -368,20 +369,20 @@ void ResourceStateTracker::TransitionPreFinal(
     const D3D12_RESOURCE_STATES srvMask =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const D3D12_RESOURCE_STATES colortex5After =
-        ((mSavedArkeStates.colortex5 & srvMask) != 0)
-            ? mSavedArkeStates.colortex5
+        ((mSavedFrameStates.colortex5 & srvMask) != 0)
+            ? mSavedFrameStates.colortex5
             : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex5, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, colortex5After);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex5, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, colortex5After);
 
-    // Restore Arke G-buffers to their saved states prior to Stage B
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedArkeStates.colortex0);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedArkeStates.colortex1);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedArkeStates.colortex2);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex3, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedArkeStates.colortex3);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedArkeStates.colortex4);
-    if (arkeRes.colortex6) PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex6, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedArkeStates.colortex6);
-    if (arkeRes.colortex7) PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.colortex7, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedArkeStates.colortex7);
-    PushTransition(barriers, barrierCount, kMaxBarriers, arkeRes.depthtex0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedArkeStates.depthtex0);
+    // Restore RenderDragon G-buffers to their saved states prior to Stage B
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedFrameStates.colortex0);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedFrameStates.colortex1);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedFrameStates.colortex2);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex3, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedFrameStates.colortex3);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedFrameStates.colortex4);
+    if (frameRes.colortex6) PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex6, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedFrameStates.colortex6);
+    if (frameRes.colortex7) PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.colortex7, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedFrameStates.colortex7);
+    PushTransition(barriers, barrierCount, kMaxBarriers, frameRes.depthtex0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSavedFrameStates.depthtex0);
 
     if (barrierCount > 0u) {
         cmdList->ResourceBarrier(barrierCount, barriers);
@@ -465,37 +466,43 @@ void ResourceStateTracker::TransitionRenderDragonPreDLSSRR(ID3D12GraphicsCommand
     if (barrierCount > 0u) cmdList->ResourceBarrier(barrierCount, barriers);
 }
 
-void ResourceStateTracker::DeferReleaseResources() noexcept {
+void ResourceStateTracker::DeferReleaseResources(uint64_t retireFence) noexcept {
     constexpr uint32_t kDeferFrames = 4u;
     if (mRoughnessTex) {
-        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mRoughnessTex), kDeferFrames });
+        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mRoughnessTex), kDeferFrames, retireFence });
     }
     if (mSpecHitDistTex) {
-        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mSpecHitDistTex), kDeferFrames });
+        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mSpecHitDistTex), kDeferFrames, retireFence });
     }
     if (mSpecAlbedoTex) {
-        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mSpecAlbedoTex), kDeferFrames });
+        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mSpecAlbedoTex), kDeferFrames, retireFence });
     }
     if (mReservoirs[0]) {
-        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mReservoirs[0]), kDeferFrames });
+        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mReservoirs[0]), kDeferFrames, retireFence });
     }
     if (mReservoirs[1]) {
-        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mReservoirs[1]), kDeferFrames });
+        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mReservoirs[1]), kDeferFrames, retireFence });
     }
     if (mVolumetricTex[0]) {
-        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mVolumetricTex[0]), kDeferFrames });
+        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mVolumetricTex[0]), kDeferFrames, retireFence });
     }
     if (mVolumetricTex[1]) {
-        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mVolumetricTex[1]), kDeferFrames });
+        mDeferredReleases.push_back(DeferredAuxResource{ std::move(mVolumetricTex[1]), kDeferFrames, retireFence });
     }
     mVolumetricHistoryInvalid = true;
     mRenderWidth  = 0u;
     mRenderHeight = 0u;
 }
 
-void ResourceStateTracker::TickDeferredReleases() noexcept {
+void ResourceStateTracker::TickDeferredReleases(uint64_t completedFence) noexcept {
     for (auto it = mDeferredReleases.begin(); it != mDeferredReleases.end();) {
-        if (it->framesLeft > 1u) {
+        if (it->retireFence > 0ull && completedFence > 0ull) {
+            if (completedFence >= it->retireFence) {
+                it = mDeferredReleases.erase(it);
+            } else {
+                ++it;
+            }
+        } else if (it->framesLeft > 1u) {
             --it->framesLeft;
             ++it;
         } else {
@@ -512,10 +519,18 @@ void ResourceStateTracker::ReleaseResources() noexcept {
     mReservoirs[1].Reset();
     mVolumetricTex[0].Reset();
     mVolumetricTex[1].Reset();
+    mScaledC0.Reset();
+    mScaledC1.Reset();
+    mScaledC2.Reset();
+    mScaledC3.Reset();
+    mScaledC4.Reset();
+    mScaledDepth.Reset();
     mVolumetricHistoryInvalid = true;
     mDeferredReleases.clear();
     mRenderWidth  = 0u;
     mRenderHeight = 0u;
+    mScaledWidth  = 0u;
+    mScaledHeight = 0u;
 }
 
-} // namespace vanillart::hook
+} // namespace vibrantpt::hook

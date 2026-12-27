@@ -1,4 +1,4 @@
-// VanillaRT Stage B4v: Half-Resolution Temporal Volumetric Sun Scattering & Blocklight Mist (cs_6_5)
+// VibrantPT Stage B4v: Half-Resolution Temporal Volumetric Sun Scattering & Blocklight Mist (cs_6_5)
 #include "texel_key.hlsli"
 #include "brdf.hlsli"
 #include "ray_helpers.hlsli"
@@ -8,6 +8,29 @@ float3 EvalVolumetricSunScattering(float3 viewDir, float maxDist, float skyVis, 
     uint volQ = GetVolumetricQuality();
     if (volQ == 0u) return float3(0.0, 0.0, 0.0);
     if (!isSkyRay && maxDist < 6.0 && skyVis < 0.02) return float3(0.0, 0.0, 0.0);
+    uint dimIdS = uint(round(g_BiomeSkyHorizonTint.w));
+    if (dimIdS == 2u) {
+        if (g_EndFlashDirAndIntensity.w <= 0.002) return float3(0.0, 0.0, 0.0);
+        float3 fDir = normalize(g_EndFlashDirAndIntensity.xyz);
+        float  cosF = dot(viewDir, fDir);
+        if (cosF < -0.20) return float3(0.0, 0.0, 0.0);
+        float  mMaxE = isSkyRay ? 80.0 : min(max(maxDist - 0.35, 0.0), 80.0);
+        if (mMaxE < 2.5) return float3(0.0, 0.0, 0.0);
+        float  gE = 0.62;
+        float  dHgE = max(1.0 + gE * gE - 2.0 * gE * cosF, 0.05);
+        float  phaseE = (1.0 - gE * gE) * rcp(12.5663706 * dHgE * sqrt(dHgE));
+        float  xiE = isSkyRay ? 0.5 : NextFloat(rng);
+        float  eAcc = 0.0;
+        float  dtE = (mMaxE - 2.0) * (1.0 / 3.0);
+        [unroll] for (uint es = 0u; es < 3u; ++es) {
+            float tE = 2.0 + (float(es) + xiE) * dtE;
+            float vE = TraceOpaqueShadowVisibility(viewDir * tE, fDir, 0.08, 128.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY);
+            eAcc += vE * exp(-tE * 0.022) * dtE;
+        }
+        float  eFade  = smoothstep(0.002, 0.08, g_EndFlashDirAndIntensity.w);
+        float3 eShaft = g_EndFlashColorAndPhase.rgb * (eAcc * phaseE * 0.0075 * g_EndFlashDirAndIntensity.w * eFade * max(g_LightingTuningA.z, 0.25));
+        return min(eShaft, float3(0.65, 0.24, 0.85));
+    }
     float sunLuma = dot(g_SunRadiance.rgb, float3(0.2126, 0.7152, 0.0722));
     if (sunLuma <= 1e-4) return float3(0.0, 0.0, 0.0);
     float3 sunDir  = normalize(g_SunDir.xyz);
@@ -38,12 +61,12 @@ float3 EvalVolumetricSunScattering(float3 viewDir, float maxDist, float skyVis, 
         : ((volQ >= 2u) ? ((!isNight && cosT > 0.40) ? 4u : 3u)
                         : ((!isNight && cosT > 0.55) ? 3u : 2u));
     float  invSteps  = rcp(float(steps));
-    float  ignSky    = frac(52.9829189 * frac(dot(pixCoord, float2(0.06711056, 0.00583715))));
-    float  xi        = isSkyRay ? (0.5 + (ignSky - 0.5) * 0.20) : NextFloat(rng);
-    float  lowSunAtt = lowSunSky ? lerp(0.52, 1.0, smoothstep(-0.02, 0.25, sunEl)) : 1.0;
-    uint   visMask   = isSkyRay ? (RAY_MASK_OPAQUE | RAY_MASK_ENTITY) : (RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY);
-    float  visAcc    = 0.0;
-    float  tPrev     = 1.2;
+    float  xi        = isSkyRay ? 0.5 : NextFloat(rng);
+    float  lowSunAtt   = lowSunSky ? lerp(0.52, 1.0, smoothstep(-0.02, 0.25, sunEl)) : 1.0;
+    uint   visMask     = isSkyRay ? (RAY_MASK_OPAQUE | RAY_MASK_ENTITY) : (RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY);
+    bool   hasAtlasVol = HasRealBlockAtlas();
+    float3 visAcc      = float3(0.0, 0.0, 0.0);
+    float  tPrev       = 1.2;
     [loop] for (uint s = 0u; s < steps; ++s) {
         float u0   = (float(s) + xi) * invSteps;
         float u1   = float(s + 1u) * invSteps;
@@ -52,15 +75,25 @@ float3 EvalVolumetricSunScattering(float3 viewDir, float maxDist, float skyVis, 
         float dt   = max(tEnd - tPrev, 0.25);
         tPrev      = tEnd;
         float3 pRel = viewDir * t;
-        float  vis  = TraceOpaqueShadowVisibility(pRel, sunDir, 0.05, 96.0, visMask);
+        float3 visRGB;
+        if (!isSkyRay && !isNight && t <= 44.0) {
+            float3 tVis = TraceTintedShadowVisibility(pRel, sunDir, 0.05, 96.0, visMask, hasAtlasVol);
+            float  tMaxC = max(tVis.r, max(tVis.g, tVis.b));
+            float  tMinC = min(tVis.r, min(tVis.g, tVis.b));
+            float  chromaW = smoothstep(0.10, 0.38, tMaxC - tMinC);
+            visRGB = tVis * (1.0 + 0.75 * chromaW);
+        } else {
+            float visS = TraceOpaqueShadowVisibility(pRel, sunDir, 0.05, 96.0, visMask);
+            visRGB = float3(visS, visS, visS);
+        }
         float  hDen = isNight
             ? (0.42 + 0.88 * exp(-max(g_CameraPos.y + pRel.y - 63.0, 0.0) * 0.032))
             : (0.65 + 0.55 * exp(-max(g_CameraPos.y + pRel.y - 64.0, 0.0) * 0.025));
         float  stepAttn = lerp(lowSunAtt * (0.65 + 0.35 * (float(s) * invSteps)), 1.0, smoothstep(-0.02, 0.25, sunEl));
-        visAcc     += vis * dt * hDen * exp(-t * (isNight ? 0.011 : 0.014)) * (lowSunSky ? stepAttn : 1.0);
+        visAcc     += visRGB * (dt * hDen * exp(-t * (isNight ? 0.011 : 0.014)) * (lowSunSky ? stepAttn : 1.0));
     }
     visAcc *= skyElevMask;
-    if (visAcc <= 1e-4) return float3(0.0, 0.0, 0.0);
+    if (max(visAcc.r, max(visAcc.g, visAcc.b)) <= 1e-4) return float3(0.0, 0.0, 0.0);
 
     float fogBoost = 0.70 + 0.45 * saturate(g_FogParams.y);
     if (isNight) {
@@ -93,10 +126,13 @@ float3 EvalVolumetricSunScattering(float3 viewDir, float maxDist, float skyVis, 
 float3 EvalVolumetricBlocklight(float3 viewDir, float maxDist, float skyVis, bool isSkyRay, inout uint rng) {
     uint volQ = GetVolumetricQuality();
     if (volQ == 0u || maxDist < 6.0) return float3(0.0, 0.0, 0.0);
-    float nightW = saturate((-g_SunRadiance.w - 0.01) / 0.14);
-    if (isSkyRay && nightW < 0.05) return float3(0.0, 0.0, 0.0);
+    bool  isNetherV = (g_BiomeSkyHorizonTint.w > 0.5 && g_BiomeSkyHorizonTint.w < 1.5);
+    bool  isEndV    = (g_BiomeSkyHorizonTint.w >= 1.5);
+    float nightW    = (isNetherV || isEndV) ? 1.0 : saturate((-g_SunRadiance.w - 0.01) / 0.14);
+    // Skip un-filtered Overworld sky blocklight reservoir march (eliminates night sky flicker during movement!)
+    if (isSkyRay && !isNetherV && !isEndV) return float3(0.0, 0.0, 0.0);
     float envSky    = (maxDist > 22.0) ? max(skyVis, 0.88) : skyVis;
-    float sceneMult = lerp(lerp(0.55, 0.22, envSky), isSkyRay ? 0.52 : 0.82, nightW);
+    float sceneMult = isNetherV ? (isSkyRay ? 0.95 : 1.35) : (isEndV ? (isSkyRay ? 0.80 : 1.15) : lerp(lerp(0.55, 0.22, envSky), isSkyRay ? 0.52 : 0.82, nightW));
     float marchCap  = isSkyRay ? lerp(32.0, 96.0, nightW) : lerp(40.0, 96.0, nightW);
     float marchDist = min(maxDist, marchCap);
     if (marchDist <= 4.5 || g_LightGridCellSize != 8u || g_LightGridIndexCount != 32768u || g_EmissiveLightCount == 0u) return float3(0, 0, 0);
@@ -128,7 +164,7 @@ float3 EvalVolumetricBlocklight(float3 viewDir, float maxDist, float skyVis, boo
             if (lSlot >= g_EmissiveLightCount) continue;
             EmissiveLight cl = g_EmissiveLights[lSlot];
             if (cl.radius <= 0.0) continue;
-            float maxR = min(cl.radius * 0.68, 10.5);
+            float maxR = (isNetherV || isEndV) ? min(cl.radius * 0.85, 13.5) : min(cl.radius * 0.68, 10.5);
             float3 toL = cl.position - pWorld; float d2 = dot(toL, toL);
             if (d2 >= maxR * maxR) continue;
             float invDist = rsqrt(max(d2, 1e-6));

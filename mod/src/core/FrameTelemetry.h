@@ -12,7 +12,7 @@
 #include <vector>
 #include <wrl/client.h>
 
-namespace vanillart::core {
+namespace vibrantpt::core {
 
 /// 24-query x 4-slot full-splice GPU timestamp ring, CPU QPC timers, DXGI VRAM
 /// query, DXR scene counters, hitch detection, 600-frame CSV benchmark capture,
@@ -80,6 +80,8 @@ public:
     void ResolveSlice(ID3D12GraphicsCommandList* cmdList, uint32_t slot, uint32_t startQuery, uint32_t count) noexcept;
 
     void RecordCpuTimings(double preDxrMs, double dxrMs, double presentMs) noexcept;
+    void RecordCpuReflexMs(double ms) noexcept { mLastCpuReflexMs = ms; }
+    void AddCpuHookQpcTicks(int64_t ticks) noexcept { mCpuHookQpcTicks.fetch_add(ticks, std::memory_order_relaxed); }
     void RecordStreamerMs(double ms) noexcept;
     void RecordSceneCounts(uint32_t tlasInst, uint32_t emitters, uint32_t actorDraws = 0xFFFFFFFFu, uint32_t actorTris = 0xFFFFFFFFu) noexcept;
 
@@ -137,12 +139,17 @@ private:
         double   postMs          = 0.0;
         double   prehudMs        = 0.0;
         double   mojangPreMs     = 0.0;
+        double   mojangMidMs     = 0.0;
         double   mojangFwdMs     = 0.0;
+        double   mojangPostMs    = 0.0;
         double   presentWaitMs   = 0.0;
         double   cpuPreDxrMs     = 0.0;
         double   cpuDxrMs        = 0.0;
         double   cpuPresentMs    = 0.0;
         double   cpuStreamerMs   = 0.0;
+        double   cpuReflexMs     = 0.0;
+        double   cpuHooksMs      = 0.0;
+        double   cpuGameLogicMs  = 0.0;
         uint32_t tlasInstances   = 0u;
         uint32_t activeEmitters  = 0u;
         uint32_t actorDraws      = 0u;
@@ -173,6 +180,8 @@ private:
     double                                  mLastCpuPreDxrMs  = 0.0;
     double                                  mLastCpuDxrMs     = 0.0;
     double                                  mLastCpuPresentMs = 0.0;
+    double                                  mLastCpuReflexMs  = 0.0;
+    std::atomic<int64_t>                    mCpuHookQpcTicks{ 0 };
     std::atomic<double>                     mLastStreamerMs{ 0.0 };
     std::atomic<uint32_t>                   mTlasInstances{ 0u };
     std::atomic<uint32_t>                   mActiveEmitters{ 0u };
@@ -195,4 +204,4 @@ private:
     std::vector<BenchRow>                   mBenchRows;
 };
 
-} // namespace vanillart::core
+} // namespace vibrantpt::core

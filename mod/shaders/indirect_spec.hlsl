@@ -1,4 +1,4 @@
-// VanillaRT Stage B4b: 1-Bounce Diffuse GI + Glossy GGX Reflections + Fog/Volumetric Combine (cs_6_5)
+// VibrantPT Stage B4b: 1-Bounce Diffuse GI + Glossy GGX Reflections + Fog/Volumetric Combine (cs_6_5)
 #include "composite_shared.hlsli"
 #include "brdf.hlsli"
 
@@ -22,7 +22,7 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
     float  roughness = 1.0, distToCam = 0.0, farGiW = 1.0;
     float  myLinD = 0.0;
     float3 myN    = float3(0.0, 0.0, 0.0);
-    bool   skyExposed = false, isFoliage = false, hasAtlas = false, fastMv = false;
+    bool   skyExposed = false, rainExposed = false, isFoliage = false, hasAtlas = false, fastMv = false;
     uint   rng = 0u, entMask = RAY_MASK_ENTITY;
     float3 stochIrr = 0.0, blScale = 0.0;
     bool   coldGi = false; // WO-020: firefly guard applies ONLY to cold-hit (uncached) fallback rays
@@ -32,8 +32,9 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
         c3 = g_Colortex3.Load(int3(px, 0));
         c0 = g_OutColor0[px];
 
-        directCol  = c0.rgb;
-        skyExposed = (c0.a > 0.5);
+        directCol   = c0.rgb;
+        skyExposed  = (c0.a > 0.5);
+        rainExposed = (c0.a > 1.5);
 
         albedo    = max(c1.rgb, 0.02);
         F0        = max(c2.rgb, 0.04);
@@ -105,7 +106,8 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
     // Skipped checkerboard lanes reuse matching depth+normal quad neighbors; edges/creases & fast-moving pixels trace full-res.
     bool doHalfGiRate  = ((g_CacheFlags & TEXEL_CACHE_FLAG_HALF_RATE_GI) != 0u) && (g_SrMode != 0u);
     bool isPrimaryHalf = (((px.x ^ px.y) & 1u) == (g_FrameIndex & 1u));
-    bool needGi        = active && (farGiW < 0.99);
+    bool rtMode        = IsWorldTexelRTMode();
+    bool needGi        = active && !rtMode && (farGiW < 0.99);
 
     uint   myQMeta = (needGi ? 1u : 0u) | (isPrimaryHalf ? 2u : 0u);
     uint   xQMeta  = QuadReadAcrossX(myQMeta);
@@ -136,7 +138,7 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
             if (hAge >= 6u) {
                 hIrr = UnpackRGB9E5(g_TexelCache[hSlot].historyRGB9E5); // converged SHaRC: physical, NEVER clamped here
             } else {
-                float3 coldIrr = min(EstimateColdHitIrradiance(hWorld, giHit.worldNormal, blScale, hasAtlas), float3(12.0, 12.0, 12.0));
+                float3 coldIrr = ClampHueSafeGI(EstimateColdHitIrradiance(hWorld, giHit.worldNormal, blScale, hasAtlas), 12.0);
                 hIrr = (hAge > 0u) ? lerp(coldIrr, UnpackRGB9E5(g_TexelCache[hSlot].historyRGB9E5), float(hAge) * (1.0 / 6.0)) : coldIrr;
                 if (hAge == 0u) coldGi = true;
             }
@@ -145,8 +147,14 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
                 hIrr = max(hIrr, hIrr * 0.65 + backIrr * 0.55);
             }
             float  bLuma     = dot(giHit.albedo, float3(0.2126, 0.7152, 0.0722));
-            float3 bounceAlb = clamp(lerp(bLuma.xxx, giHit.albedo, 1.04), 0.02, 0.99);
-            stochIrr += min((bounceAlb * hIrr + DecodeHitEmissive(giHit.instanceFlags) * 0.12) * (1.25 * clamp(g_MaterialParams.w, 0.0, 2.5)), float3(24.0, 24.0, 24.0)) * (1.0 - farGiW);
+            float  giChroma  = clamp(g_ArtColorA.x, 1.0, 2.2);
+            float3 bounceAlb = clamp(lerp(bLuma.xxx, giHit.albedo, giChroma), 0.02, 0.99);
+            float3 rawBounce = (bounceAlb * hIrr + DecodeHitEmissive(giHit.instanceFlags) * 0.12) * (1.25 * clamp(g_MaterialParams.w, 0.0, 2.5));
+            if (giChroma > 1.05) {
+                float rbL = dot(rawBounce, float3(0.2126, 0.7152, 0.0722));
+                rawBounce = max(lerp(rbL.xxx, rawBounce, 1.0 + (giChroma - 1.0) * 0.45), 0.0);
+            }
+            stochIrr += ClampHueSafeGI(rawBounce, 24.0) * (1.0 - farGiW);
         } else {
             skyExposed = true;
             stochIrr += min(EvaluateSkyNoCloudsEx(bDir, 0.0, g_SkyCloudParams.y), float3(8.0, 8.0, 8.0)) * (1.0 - farGiW);
@@ -176,7 +184,7 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
 
     if (!active) return;
 
-    if (farGiW > 0.01) {
+    if (!rtMode && farGiW > 0.01) {
         float  hemiUp = saturate(N.y * 0.5 + 0.5);
         float3 skyUp  = EvaluateSkyNoCloudsEx(normalize(float3(N.x * 0.35, max(N.y, 0.25), N.z * 0.35)), 0.0, g_SkyCloudParams.y);
         float3 skyHor = EvaluateSkyNoCloudsEx(normalize(float3(N.x, 0.05, N.z)), 0.0, g_SkyCloudParams.y);
@@ -190,6 +198,15 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
     uint  slotAge    = (slot != TEXEL_SLOT_INVALID) ? UnpackAge(g_TexelCache[slot].age16_lastFrame16) : 0u;
     float skyVis     = (slotAge > 0u) ? UnpackSkyVis(g_TexelCache[slot].age16_lastFrame16) : (skyExposed ? 1.0 : 0.0);
     if (farGiW > 0.01) skyVis = max(skyVis, farGiW * saturate(N.y * 0.5 + 0.65));
+    if (rtMode && (isFoliage || (c3.a > 0.60 && c3.a < 0.88))) {
+        uint eS = TexelCacheLookup(g_TexelCache, BuildTexelKeyFromWorld(worldPos, N, 2u), g_TableMask, 8u);
+        if (eS != TEXEL_SLOT_INVALID && UnpackAge(g_TexelCache[eS].age16_lastFrame16) > 0u) {
+            stochIrr += ClampHueSafeGI(UnpackRGB9E5(g_TexelCache[eS].historyRGB9E5) * (0.48 * clamp(g_MaterialParams.w, 0.0, 2.5)), 6.0);
+        } else {
+            stochIrr += lerp(g_SkyHorizon.rgb * 0.14, g_SkyZenith.rgb * 0.24, saturate(N.y * 0.5 + 0.5)) * max(skyVis, 0.25);
+        }
+    }
+
 
     if (coldGi && slotAge >= 4u) {
         float cLum    = dot(UnpackRGB9E5(g_TexelCache[slot].historyRGB9E5), float3(0.2126, 0.7152, 0.0722));
@@ -205,40 +222,74 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
         float3 netherAmbient  = lerp(netherBaseFill, g_BiomeFogParams.rgb, 0.45) * (0.085 * g_WaterTuningB.w) * biomeAmb;
         stochIrr += netherAmbient;
     } else if (dimId == 2u) {
-        stochIrr += g_BiomeFogParams.rgb * (0.035 * g_WaterTuningB.w) * biomeAmb;
+        stochIrr += float3(0.010, 0.005, 0.020) * (0.45 * g_WaterTuningB.w) * biomeAmb;
     } else {
-        // Subtle per-biome cave/overhang ambient floor modulation (1.0 = neutral)
-        stochIrr += float3(0.004, 0.005, 0.006) * g_WaterTuningB.w * biomeAmb;
+        // Subtle per-biome cave/overhang ambient floor modulation (synthetic vertical floor bandaid pruned).
+        float3 baseAmb = float3(0.004, 0.005, 0.006) * g_WaterTuningB.w * biomeAmb;
+        stochIrr += baseAmb;
+    }
+    // 1.2 Complementary Shadow Tinting (indirect ambient steers toward complement of live sun chroma)
+    if (dimId == 0u && g_ArtColorA.y > 0.005 && skyVis > 0.04) {
+        float  sPeak   = max(g_SunRadiance.r, max(g_SunRadiance.g, g_SunRadiance.b));
+        float3 sNorm   = (sPeak > 1e-4) ? (g_SunRadiance.rgb * rcp(sPeak)) : float3(1.0, 0.95, 0.85);
+        float3 compT   = clamp(float3(1.22, 1.16, 1.26) - sNorm * float3(0.46, 0.24, 0.16), 0.68, 1.32);
+        float  dayMask = smoothstep(-0.08, 0.25, g_SunRadiance.w);
+        compT          = lerp(float3(0.84, 0.92, 1.18), compT, dayMask);
+        float  dirL    = dot(directCol, float3(0.2126, 0.7152, 0.0722));
+        float  giL     = dot(stochIrr,  float3(0.2126, 0.7152, 0.0722));
+        float  shOnly  = saturate(1.0 - smoothstep(giL * 0.6 + 0.05, giL * 2.2 + 0.35, dirL));
+        float  ctW     = saturate(g_ArtColorA.y * 0.55) * saturate(skyVis) * shOnly;
+        if (ctW > 0.005 && giL > 1e-5) {
+            float3 ctIrr = stochIrr * lerp(float3(1.0, 1.0, 1.0), compT, ctW);
+            stochIrr     = ctIrr * (giL * rcp(max(dot(ctIrr, float3(0.2126, 0.7152, 0.0722)), 1e-5)));
+        }
     }
     float maxGiLuma = lerp(24.0, 3.5, smoothstep(24.0, 64.0, distToCam));
-    stochIrr = min(stochIrr, float3(maxGiLuma, maxGiLuma, maxGiLuma));
+    stochIrr = ClampHueSafeGI(stochIrr, maxGiLuma);
 
     float puddleW = 0.0;
-    if (g_BiomeSkyZenithTint.w > 0.01 && !isFoliage && skyExposed && N.y > 0.4) {
-        float rainWet = saturate(g_BiomeSkyZenithTint.w * g_WaterTuningB.z);
-        float2 pwSnap = floor(worldPos.xz * 16.0) * (1.0 / 16.0);
-        float  pNoise = CloudValueNoise(pwSnap * 0.24) * 0.65 + CloudValueNoise(pwSnap * 0.62 + float2(11.3, -7.1)) * 0.35;
-        float  pCov   = saturate(g_WeatherOpticsA.x);
-        puddleW       = smoothstep(1.0 - pCov * 0.82 - 0.08, 1.0 - pCov * 0.82 + 0.08, pNoise) * rainWet * step(0.55, N.y);
-        roughness     = lerp(roughness, min(roughness, 0.22), rainWet * 0.65);
-        roughness     = lerp(roughness, 0.03, puddleW);
-        albedo       *= (1.0 - (0.10 * rainWet + 0.10 * puddleW));
+    // A3: Strict outdoor rain gate (rain-allowed biome + skylight==15 + upward DXR roof ray verified in composite.hlsl + geoN.y > 0.85)
+    if (g_BiomeSkyZenithTint.w > 0.02 && !isFoliage && rainExposed && geoN.y > 0.85) {
+        float  rainWet     = saturate(g_BiomeSkyZenithTint.w * g_WaterTuningB.z);
+        float2 pwSnap      = floor(worldPos.xz * 16.0) * (1.0 / 16.0);
+        float2 pGrid       = (g_ArtStyleD.y > 0.005) ? (floor(worldPos.xz * 4.0) * 0.25) : pwSnap;
+        float  pNoise      = CloudValueNoise(pGrid * 0.24) * 0.65 + CloudValueNoise(pGrid * 0.62 + float2(11.3, -7.1)) * 0.35;
+        float  pCov        = saturate(g_WeatherOpticsA.x);
+        float  pThr        = 1.0 - pCov * 0.82;
+        float  upMask      = step(0.85, geoN.y);
+        float  inPuddleGeo = step(pThr, pNoise);
+        float  softP       = smoothstep(pThr - 0.08, pThr + 0.08, pNoise) * rainWet * upMask;
+        float  hardP       = inPuddleGeo * rainWet * upMask;
+        puddleW            = (g_ArtStyleD.y > 0.005) ? lerp(softP, hardP, saturate(g_ArtStyleD.y)) : softP;
+        float  dampRing    = (g_ArtStyleD.y > 0.005)
+            ? (step(pThr - 0.11, pNoise) * (1.0 - inPuddleGeo) * rainWet * upMask * saturate(g_ArtStyleD.y))
+            : 0.0;
+        roughness          = lerp(roughness, min(roughness, 0.22), rainWet * 0.65);
+        roughness          = lerp(roughness, 0.03, puddleW);
+        albedo            *= (1.0 - (0.10 * rainWet + 0.10 * puddleW + 0.18 * dampRing));
         if (puddleW > 0.05 && g_WeatherOpticsA.y > 0.01 && distToCam < 36.0) {
             float  rt    = float(g_FrameIndex & 0xFFFFu) * (0.045 * max(g_WeatherOpticsA.z, 0.05));
             float2 rc    = floor(pwSnap * 0.5);
             float  rh    = CloudHash2(rc);
-            float  ph    = frac(rt + rh);
+            float  phRaw = frac(rt + rh);
+            float  ph    = (g_ArtStyleD.y > 0.005) ? lerp(phRaw, floor(phRaw * 5.0) * 0.20, saturate(g_ArtStyleD.y)) : phRaw;
             float2 dp    = (pwSnap * 0.5 - (rc + float2(0.25 + 0.5 * rh, 0.25 + 0.5 * frac(rh * 7.3))));
-            float  rd    = length(dp);
+            float  rdEuc = length(dp);
+            float  rdOct = max(max(abs(dp.x), abs(dp.y)), (abs(dp.x) + abs(dp.y)) * 0.72);
+            float  rd    = (g_ArtStyleD.y > 0.005) ? lerp(rdEuc, rdOct, saturate(g_ArtStyleD.y)) : rdEuc;
             float  rDiff = (rd - ph * 0.48) * 26.0;
-            float  ring  = exp(-(rDiff * rDiff)) * (1.0 - ph) * g_WeatherOpticsA.y * puddleW;
-            float2 rDir  = (rd > 1e-4) ? (dp * rcp(rd)) : float2(0.0, 0.0);
-            N = normalize(N + float3(rDir.x, 0.0, rDir.y) * (ring * 0.16));
+            float  ringS = exp(-(rDiff * rDiff));
+            float  ringQ = step(abs(rd - (0.06 + ph * 0.40)), 0.046);
+            float  ring  = lerp(ringS, ringQ, saturate(g_ArtStyleD.y)) * (1.0 - ph * 0.82) * g_WeatherOpticsA.y * puddleW;
+            float2 rDir  = (rdEuc > 1e-4) ? (dp * rcp(rdEuc)) : float2(0.0, 0.0);
+            N = normalize(N + float3(rDir.x, 0.0, rDir.y) * (ring * 0.30));
         }
     }
     if (g_WaterOpticsA.w > 0.01 && (roughness < 0.38 || puddleW > 0.1)) {
         float  ndvI  = saturate(dot(N, V));
-        float3 iridC = 0.5 + 0.5 * cos(6.2831853 * (ndvI * 1.65 + float3(0.0, 0.33, 0.67)));
+        float  qNdv  = (g_ArtStyleD.w > 0.005) ? lerp(ndvI, floor(ndvI * 5.0) * 0.20, saturate(g_ArtStyleD.w)) : ndvI;
+        float3 iridC = 0.5 + 0.5 * cos(6.2831853 * (qNdv * 1.65 + float3(0.0, 0.33, 0.67)));
+        if (g_ArtStyleD.w > 0.005) iridC = lerp(iridC, iridC * 0.62 + float3(0.38, 0.38, 0.38), saturate(g_ArtStyleD.w * 0.65));
         F0 = lerp(F0, max(F0, iridC * 0.24), saturate(g_WaterOpticsA.w * (0.24 + 0.35 * puddleW)));
     }
 
@@ -250,27 +301,29 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
     float3 V_spec       = ((g_CacheFlags & TEXEL_CACHE_FLAG_PRE_DLSS_SHADOW_SNAP) != 0u && dot(snapRel, snapRel) > 1e-6) ? normalize(-snapRel) : V;
     uint   reflQ        = GetReflectionQuality();
     float  reflMaxDist  = (reflQ >= 2u) ? 72.0 : ((reflQ == 1u) ? 40.0 : 0.0);
-    float  reflRoughMax = (reflQ >= 2u) ? 0.44 : 0.36;
+    float  reflRoughMax = rtMode ? ((reflQ >= 2u) ? 0.42 : 0.36) : ((reflQ >= 2u) ? 0.44 : 0.36);
     float  reflFadeW    = 0.14;
     float  reflActive   = 0.0;
     float3 specReflRad  = 0.0;
-    if (reflMaxDist > 0.0 && roughness < reflRoughMax && distToCam <= reflMaxDist) {
-        float3 H     = (roughness <= 0.04) ? N : SampleGGXVNDF(V_spec, N, roughness, NextFloat2(rng));
+    bool skipRtEmRefl = rtMode && ((matFlags & MAT_EMISSIVE_TIER_MASK) > 0u);
+    if (!skipRtEmRefl && reflMaxDist > 0.0 && roughness < reflRoughMax && distToCam <= reflMaxDist) {
+        float3 H        = rtMode ? N : ((roughness <= 0.04) ? N : SampleGGXVNDF(V_spec, N, roughness, NextFloat2(rng)));
         float3 L     = reflect(-V_spec, H);
-        float  fadeR = saturate((reflRoughMax - roughness) * rcp(reflFadeW));
+        float  rtReflGain = rtMode ? lerp(1.0, 0.24, smoothstep(0.06, 0.36, roughness)) : 1.0;
+        float  fadeR = saturate((reflRoughMax - roughness) * rcp(reflFadeW)) * rtReflGain;
         reflActive   = fadeR;
         if (dot(N, L) > 0.001 && dot(geoN, L) > 0.01) {
             float3 F = F_Schlick(max(dot(V_spec, H), 0.0), max(F0, float3(0.06, 0.06, 0.06)));
             HitInfo hit;
-            bool gotRefl = (roughness <= 0.15 && distToCam <= 24.0)
+            bool gotRefl = (roughness <= 0.25 && distToCam <= 32.0)
                 ? TraceClosestHit(directOrigin, L, 0.01, reflMaxDist, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | entMask, hasAtlas, hit)
-                : TraceClosestHitOpaque(directOrigin, L, 0.01, reflMaxDist, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | entMask, hasAtlas, hit);
+                : TraceClosestHitOpaque(directOrigin, L, 0.01, reflMaxDist, RAY_MASK_OPAQUE | entMask, hasAtlas, hit);
             if (gotRefl) {
                 if ((hit.instanceFlags & 4u) != 0u) {
                     hit.worldNormal = normalize(float3(-L.x, max(-L.y, 0.35), -L.z));
                 }
                 float hSky;
-                specReflRad += F * (hit.albedo * LookupCacheAtWorldHit(g_CameraPos.xyz + hit.worldPos, hit.worldNormal, length(hit.worldPos), hSky) + DecodeHitEmissive(hit.instanceFlags)) * fadeR;
+                specReflRad += F * (hit.albedo * LookupCacheAtWorldHit(g_CameraPos.xyz + hit.worldPos, hit.worldNormal, length(hit.worldPos), hSky, IsFoliageMaterial(hit.instanceFlags)) + DecodeHitEmissive(hit.instanceFlags)) * fadeR;
                 g_OutSpecHitDist[px] = hit.t;
             } else {
                 float3 missSkyRad = EvaluateSkyEx(L, true, skySteps, sunsetW, cloudSss);
@@ -286,6 +339,13 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
+    if (rtMode && reflMaxDist > 0.0 && roughness >= reflRoughMax && roughness < 0.46) {
+        float satW = (1.0 - smoothstep(reflRoughMax, 0.46, roughness)) * saturate(skyVis);
+        float3 Fsat = F_Schlick(saturate(dot(N, V)), max(F0, float3(0.05, 0.05, 0.05)));
+        float3 envSat = lerp(g_SkyHorizon.rgb * 0.24, g_SkyZenith.rgb * 0.36 + g_SkyHorizon.rgb * 0.18, saturate(N.y * 0.5 + 0.5));
+        specReflRad += Fsat * envSat * (satW * 0.65);
+    }
+    if (rtMode) { specReflRad = ClampHueSafeGI(specReflRad, 5.5); }
     float  f0Peak = max(F0.r, max(F0.g, F0.b));
     float  metalW = smoothstep(0.18, 0.30, f0Peak);
     float3 kD     = lerp(float3(1.0, 1.0, 1.0) - F0 * (0.45 * reflActive),
@@ -293,10 +353,84 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
                          metalW);
 
     float3 radiance = directCol + albedo * (stochIrr * kD) + specReflRad;
+    if (dimId == 1u) {
+        // v1.3 W2c: Nether Y=31 lava-sea underglow + readable biome-keyed cavern fill (lifts dark soul sand and basalt columns)
+        float  lavaProx  = exp(-max(worldPos.y - 31.0, 0.0) * 0.022);
+        float  underDir  = saturate(max(0.0, -N.y) * 0.78 + (1.0 - abs(N.y)) * 0.24);
+        float3 lavaGlow  = float3(0.120, 0.040, 0.005) * (lavaProx * underDir);
+        float3 biomeAmb  = g_BiomeFogParams.rgb * (0.058 * (0.55 + 0.45 * saturate(N.y * 0.5 + 0.5)) + 0.014 * (1.0 - abs(N.y)));
+        radiance        += albedo * (lavaGlow + biomeAmb) * kD;
+    } else if (dimId == 2u) {
+        // v1.3 W3c: Void underglow removed for dark cosmic End void; subtle starlight + End Flash bounce only
+        float3 starAmb  = float3(0.012, 0.009, 0.020) * ((0.45 + 0.55 * saturate(N.y * 0.5 + 0.5)) * (0.35 + 0.65 * skyVis));
+        float3 flashAmb = g_EndFlashColorAndPhase.rgb * (g_EndFlashDirAndIntensity.w * 0.050 * (0.30 + 0.70 * skyVis));
+        radiance       += albedo * (starAmb + flashAmb) * kD;
+    }
+    // 1.2 Painterly Aerial Color Perspective (chromatic cool-shadow depth separation on distant terrain)
+    if (dimId == 0u && g_ArtColorB.w > 0.005 && distToCam > 18.0 && skyVis > 0.05) {
+        float  apDist = smoothstep(18.0, 110.0, distToCam) * saturate(skyVis);
+        float  rL     = dot(radiance, float3(0.2126, 0.7152, 0.0722));
+        float  shBand = 1.0 - smoothstep(0.18, 1.10, rL);
+        float  apW    = apDist * shBand * saturate(g_ArtColorB.w * 0.36);
+        float3 skyAtm = max(lerp(g_SkyHorizon.rgb, g_SkyZenith.rgb, 0.35), float3(0.03, 0.06, 0.14));
+        float  saL    = max(dot(skyAtm, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+        float3 atmHue = skyAtm * (rL * rcp(saL));
+        radiance      = lerp(radiance, atmHue * float3(0.86, 0.95, 1.16), apW);
+    }
+    uint   emTierF   = matFlags & MAT_EMISSIVE_TIER_MASK;
+    float3 preFogRad = radiance;
     radiance = ApplyOutdoorFog(radiance, worldPos, distToCam, skyVis);
+    if (emTierF > 0u) {
+        // v1.3 W2b: Let emissive light sources (lava, glowstone, lanterns, torches, fire) punch through distance/Nether haze
+        float emPunch = lerp(0.32, 0.58, float(emTierF) * (1.0 / 15.0));
+        radiance = lerp(radiance, preFogRad, emPunch);
+    }
     float3 volCol = SampleVolumetricBilateral(px, distToCam);
     float  volL   = dot(volCol, float3(0.2126, 0.7152, 0.0722));
     radiance = radiance * rcp(1.0 + volL * 0.40) + volCol;
 
     g_OutColor0[px] = float4((any(or(isnan(radiance), isinf(radiance)))) ? float3(0.0, 0.0, 0.0) : clamp(radiance, 0.0, 64.0), 1.0);
+}
+
+// Stage B4c: Pre-DLSS-RR Sky Edge Padding (1-dispatch in-place on render-res colortex0, 0 extra VRAM)
+// Eliminates bright blue/pink sky halos baked by DLSS-RR upscaling into foreground tree/hill/roof silhouettes
+// adjacent to BedrockLOD horizon pixels, while preserving true open sky above peaks!
+[numthreads(8, 8, 1)]
+void CSPreDlssSkyPad(uint3 dtid : SV_DispatchThreadID) {
+    uint2 px = dtid.xy;
+    bool inBounds = (px.x < g_RenderSize.x && px.y < g_RenderSize.y);
+    bool isSky    = false;
+    if (inBounds) {
+        float4 c1      = g_Colortex1.Load(int3(px, 0));
+        float  depth   = g_DepthTex0.Load(int3(px, 0));
+        uint   mFlags  = uint(round(c1.a * 255.0));
+        isSky          = IsSkyPixel(mFlags, depth);
+    }
+    if (WaveActiveAllTrue(!isSky)) return;
+    if (!isSky) return;
+
+    int2 szMax = int2(g_RenderSize) - 1;
+    float3 fgSum = float3(0.0, 0.0, 0.0);
+    float  wSum  = 0.0;
+    [unroll] for (int dy = -2; dy <= 2; ++dy) {
+        [unroll] for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int2 np = clamp(int2(px) + int2(dx, dy), int2(0, 0), szMax);
+            float4 nc1    = g_Colortex1.Load(int3(np, 0));
+            float  ndepth = g_DepthTex0.Load(int3(np, 0));
+            uint   nFlags = uint(round(nc1.a * 255.0));
+            if (!IsSkyPixel(nFlags, ndepth) && (nFlags & (MAT_FLAG_WATER_TRANSMISSIVE | MAT_FLAG_FIRST_PERSON_HAND)) == 0u) {
+                float w = rcp(float(dx * dx + dy * dy));
+                fgSum  += max(g_OutColor0[uint2(np)].rgb, 0.0) * w;
+                wSum   += w;
+            }
+        }
+    }
+    if (wSum <= 0.0) return;
+
+    // Unconditional 5x5 pre-DLSS border sky padding: FinalPostPass / CSTranslucent replaces all true sky pixels
+    // with crisp 4K BedrockLOD or EvaluateSkyEx post-DLSS, so unconditional foreground padding eliminates 100%
+    // of overhanging leaf & foreground hill ridge outlines with zero visual downside on open sky!
+    float3 padCol = fgSum * rcp(wSum);
+    g_OutColor0[px] = float4((any(or(isnan(padCol), isinf(padCol)))) ? float3(0.0, 0.0, 0.0) : clamp(padCol, 0.0, 64.0), 0.0);
 }

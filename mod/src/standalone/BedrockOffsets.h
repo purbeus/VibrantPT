@@ -5,18 +5,18 @@
 #include <string>
 #include <unordered_map>
 
-namespace vanillart::standalone {
+namespace vibrantpt::standalone {
 
 struct BedrockStructOffsets {
-    // LevelRendererPlayer
-    uint32_t lrpCameraPos       = 1612u;
-    uint32_t lrpCameraTargetPos = 1624u;
-    uint32_t lrpDimension       = 2440u;
+    // LevelRendererPlayer (1.26.7003.0+ defaults)
+    uint32_t lrpCameraPos       = 1620u;
+    uint32_t lrpCameraTargetPos = 1632u;
+    uint32_t lrpDimension       = 2448u;
 
-    // LevelRendererCamera
-    uint32_t lrcCameraPos         = 1612u;
-    uint32_t lrcWorldSpaceCamera  = 1848u;
-    uint32_t lrcDimension         = 2440u;
+    // LevelRendererCamera (1.26.7003.0+ defaults)
+    uint32_t lrcCameraPos         = 1620u;
+    uint32_t lrcWorldSpaceCamera  = 1856u;
+    uint32_t lrcDimension         = 2448u;
 
     // ViewRenderObject / ViewRenderData
     uint32_t vroViewData          = 0u;
@@ -61,6 +61,9 @@ struct BedrockStructOffsets {
     uint32_t bcddLightEmission     = 44u;
     uint32_t btNameInfo            = 152u;
     uint32_t btFullNameStrOffset   = 88u;
+    uint32_t lcBiomeSubchunks      = 0x440u;
+    uint32_t lc2dBiomes            = 0x240u;
+    uint32_t biomeNameDirect       = 0x198u;
 };
 
 class BedrockOffsets {
@@ -70,6 +73,7 @@ public:
     [[nodiscard]] uintptr_t ModuleBase() const noexcept { return mModuleBase; }
     [[nodiscard]] const std::string& HostPeKey() const noexcept { return mHostPeKey; }
     [[nodiscard]] bool AreOffsetsVerified() const noexcept { return mOffsetsVerified; }
+    [[nodiscard]] bool IsProvisionalUnseenPe() const noexcept { return mProvisionalUnseenPe; }
     [[nodiscard]] bool HasMinimumRequiredHooks() const noexcept;
     [[nodiscard]] const BedrockStructOffsets& Structs() const noexcept { return mStructs; }
 
@@ -77,11 +81,12 @@ public:
     [[nodiscard]] uintptr_t ResolveVA(const char* symbolName) const noexcept;
 
 private:
-    uintptr_t                              mModuleBase      = 0u;
+    uintptr_t                              mModuleBase          = 0u;
     std::string                            mHostPeKey;
-    bool                                   mOffsetsVerified = false;
+    bool                                   mOffsetsVerified     = false;
+    bool                                   mProvisionalUnseenPe = false;
     BedrockStructOffsets                   mStructs{};
     std::unordered_map<std::string, uintptr_t> mResolvedRvas;
 };
 
-} // namespace vanillart::standalone
+} // namespace vibrantpt::standalone
