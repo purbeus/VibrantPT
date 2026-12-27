@@ -2692,7 +2692,9 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
         fn == "short_grass" || fn == "tall_grass" || fn == "tallgrass" || fn == "fern" ||
         fn == "large_fern" || fn == "deadbush" || fn == "seagrass" || fn == "kelp" ||
         fn == "snow_layer" || fn == "vine" || fn == "glow_lichen" || fn == "rail" ||
-        fn == "redstone_wire" || has("_flower") || fn == "dandelion" ||
+        fn == "redstone_wire" || fn == "carpet" || has("_carpet") || has("_banner") || has("_sign") ||
+        fn == "sign" || fn == "wall_sign" || fn == "standing_sign" || fn == "banner" ||
+        has("_flower") || fn == "dandelion" ||
         fn == "poppy" || fn == "double_plant" || fn == "sapling" || fn == "sugar_cane" ||
         fn == "reeds" || fn == "wheat" || fn == "carrots" || fn == "potatoes") {
         return storeAndReturn(LiveLodBlockVisual{});
@@ -2764,7 +2766,7 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
     if (has("brick"))    return storeAndReturn(LiveLodBlockVisual{ 150u, 96u, 82u, S, 0u, 0u, 0u });
     if (has("planks") || has("log") || has("wood") || has("oak")) return storeAndReturn(LiveLodBlockVisual{ 162u, 130u, 78u, S, 0u, 0u, 0u });
     if (has("pumpkin")) return storeAndReturn(LiveLodBlockVisual{ 216u, 122u, 24u, S, 0u, 0u, 0u });
-    if (has("terracotta") || has("concrete") || has("wool") || has("carpet") || has("banner") || has("glass")) {
+    if (has("terracotta") || has("concrete") || has("wool") || has("glass")) {
         if (has("white"))      return storeAndReturn(LiveLodBlockVisual{ 226u, 228u, 230u, S, 0u, 0u, 0u });
         if (has("light_gray") || has("silver")) return storeAndReturn(LiveLodBlockVisual{ 154u, 154u, 148u, S, 0u, 0u, 0u });
         if (has("gray"))       return storeAndReturn(LiveLodBlockVisual{ 72u, 76u, 80u, S, 0u, 0u, 0u });
@@ -2806,14 +2808,15 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
     if (fn == "grindstone") {
         return storeAndReturn(LiveLodBlockVisual{ 142u, 138u, 132u, S, 0u, 0u, 0u });
     }
-    if (fn == "lectern" || fn == "composter" || has("chest") || has("sign") || fn == "scaffolding") {
+    if (fn == "lectern" || fn == "composter" || has("chest") || fn == "scaffolding") {
         if (fn == "ender_chest") return storeAndReturn(LiveLodBlockVisual{ 38u, 48u, 58u, S, 0u, 0u, 0u });
         return storeAndReturn(LiveLodBlockVisual{ 156u, 122u, 74u, S, 0u, 0u, 0u });
     }
     if (fn == "lightning_rod") {
         return storeAndReturn(LiveLodBlockVisual{ 186u, 108u, 78u, S, 0u, 0u, 0u });
     }
-    const bool isStructuralPartial = has("stairs") || has("slab") || has("fence") || has("trapdoor") || has("door") || has("grate") || has("chain") || has("bars") || has("wall");
+    const bool isStructuralPartial = has("stairs") || has("slab") || has("fence") || has("trapdoor") || has("door") || has("grate") || has("chain") || has("bars") ||
+                                     (has("wall") && !has("sign") && !has("banner") && !has("torch") && !has("fan"));
     if (isOpaque || isFull || isStructuralPartial) {
         static std::atomic<uint32_t> sUnknownLogCount{ 0u };
         if (!isStructuralPartial && sUnknownLogCount.fetch_add(1u, std::memory_order_relaxed) < 8u && g_LogFn != nullptr) {
@@ -3054,28 +3057,149 @@ bool CaptureLiveLodChunkSnapshot(
     uint8_t pinkPetals[256]{};
     uint32_t validCols = 0u;
 
+    struct LiveColScratch {
+        BedrockLodLiveSpanV1 spans[64]{};
+        uint32_t             count = 0u;
+    };
+    static thread_local LiveColScratch tlCols[256];
+
+    auto isWaterSpan = [](const BedrockLodLiveSpanV1& s) noexcept -> bool {
+        return (s.flags & BEDROCK_LOD_LIVE_COL_FLAG_WATER) != 0u;
+    };
+    auto isFoliageSpan = [](const BedrockLodLiveSpanV1& s) noexcept -> bool {
+        return (s.flags & BEDROCK_LOD_LIVE_COL_FLAG_FOLIAGE) != 0u;
+    };
+    auto rgbDiff = [](uint32_t a, uint32_t b) noexcept -> int32_t {
+        const int32_t dr = std::abs(static_cast<int32_t>((a >> 16u) & 0xFFu) - static_cast<int32_t>((b >> 16u) & 0xFFu));
+        const int32_t dg = std::abs(static_cast<int32_t>((a >> 8u)  & 0xFFu) - static_cast<int32_t>((b >> 8u)  & 0xFFu));
+        const int32_t db = std::abs(static_cast<int32_t>( a         & 0xFFu) - static_cast<int32_t>( b         & 0xFFu));
+        return dr + dg + db;
+    };
+    auto eraseAt = [](BedrockLodLiveSpanV1* arr, uint32_t& cnt, uint32_t idx) noexcept {
+        for (uint32_t k = idx + 1u; k < cnt; ++k) arr[k - 1u] = arr[k];
+        if (cnt > 0u) --cnt;
+    };
+    // Shell-preserving iterative column compressor: merges touching interior spans first (keeping outer
+    // balloon roof, underside hull, gondola, and grounded foundation 100% intact with zero chunk-half starvation!)
+    auto compressColToBudget = [&](BedrockLodLiveSpanV1* arr, uint32_t& cnt, uint32_t budget) noexcept {
+        while (cnt > budget && cnt > 1u) {
+            // Pass 1: Prefer merging vertically touching spans (0 air gap), favoring enclosed interior layers
+            uint32_t bestIdx   = cnt;
+            int32_t  bestScore = 0x7FFFFFFF;
+            for (uint32_t i = 0u; i + 1u < cnt; ++i) {
+                const auto& a = arr[i];
+                const auto& b = arr[i + 1u];
+                if (a.yBottom != b.yTop + 1) continue;
+                const bool wA = isWaterSpan(a);
+                const bool wB = isWaterSpan(b);
+                if (wA != wB) {
+                    // Only absorb touching water into solid if it is above sea level (e.g. interior waterlogged farm slab)
+                    const int32_t wTop = wA ? a.yTop : b.yTop;
+                    if (wTop <= 64) continue;
+                }
+                const bool topOfShell = (i == 0u) || (arr[i - 1u].yBottom > a.yTop + 1);
+                const bool botOfFloat = (b.yBottom > -56) && ((i + 2u >= cnt) || (b.yBottom > arr[i + 2u].yTop + 1));
+                int32_t score = rgbDiff(a.rgb24, b.rgb24);
+                if (wA != wB) score += 260;
+                if (topOfShell) score += 180;
+                if (botOfFloat) score += 160;
+                if ((a.flags & BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE) != 0u ||
+                    (b.flags & BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE) != 0u) {
+                    score += 320;
+                }
+                if (score < bestScore) { bestScore = score; bestIdx = i; }
+            }
+            if (bestIdx < cnt) {
+                auto& a = arr[bestIdx];
+                const auto& b = arr[bestIdx + 1u];
+                const bool wA = isWaterSpan(a);
+                const bool wB = isWaterSpan(b);
+                const bool topOfShell = (bestIdx == 0u) || (arr[bestIdx - 1u].yBottom > a.yTop + 1);
+                const bool botOfFloat = (b.yBottom > -56) && ((bestIdx + 2u >= cnt) || (b.yBottom > arr[bestIdx + 2u].yTop + 1));
+                const int32_t mergedTop = a.yTop;
+                const int32_t mergedBot = b.yBottom;
+                // Keep solid over enclosed water; otherwise keep exterior shell color (top or underside) or thicker span
+                if (wA && !wB) {
+                    a = b;
+                } else if (!wA && !wB) {
+                    const int32_t hA = a.yTop - a.yBottom + 1;
+                    const int32_t hB = b.yTop - b.yBottom + 1;
+                    if ((!topOfShell && botOfFloat) || (!topOfShell && !botOfFloat && hB > hA)) {
+                        a.rgb24 = b.rgb24;
+                        a.flags = b.flags;
+                        a.meta7 = b.meta7;
+                        a.reserved = b.reserved;
+                    }
+                    if (b.blockLight4 > a.blockLight4) a.blockLight4 = b.blockLight4;
+                }
+                a.yTop    = static_cast<int16_t>(mergedTop);
+                a.yBottom = static_cast<int16_t>(mergedBot);
+                eraseAt(arr, cnt, bestIdx + 1u);
+                continue;
+            }
+
+            // Pass 2: All remaining spans are air-separated — bridge tiny interior air gaps (<= 3 blocks)
+            // before ever dropping an interior sliver, and NEVER drop topmost roof or grounded foundation!
+            uint32_t bestGapIdx = cnt;
+            int32_t  bestGap    = 0x7FFFFFFF;
+            for (uint32_t i = 0u; i + 1u < cnt; ++i) {
+                const auto& a = arr[i];
+                const auto& b = arr[i + 1u];
+                if (isWaterSpan(a) || isWaterSpan(b)) continue;
+                const int32_t gap = static_cast<int32_t>(a.yBottom) - static_cast<int32_t>(b.yTop) - 1;
+                if (gap >= 1 && gap <= 3 && gap < bestGap) {
+                    bestGap = gap;
+                    bestGapIdx = i;
+                }
+            }
+            if (bestGapIdx < cnt) {
+                auto& a = arr[bestGapIdx];
+                const auto& b = arr[bestGapIdx + 1u];
+                a.yBottom = b.yBottom;
+                if (b.blockLight4 > a.blockLight4) a.blockLight4 = b.blockLight4;
+                eraseAt(arr, cnt, bestGapIdx + 1u);
+                continue;
+            }
+
+            // Pass 3: Drop thinnest interior non-water span (strictly between index 0 and last span)
+            uint32_t dropIdx = cnt;
+            int32_t  dropScore = 0x7FFFFFFF;
+            for (uint32_t i = 1u; i + 1u < cnt; ++i) {
+                const auto& s = arr[i];
+                if (isWaterSpan(s) && s.yTop <= 64) continue;
+                int32_t h = static_cast<int32_t>(s.yTop) - static_cast<int32_t>(s.yBottom) + 1;
+                if ((s.flags & BEDROCK_LOD_LIVE_COL_FLAG_DIRECT_EMISSIVE) != 0u) h += 64;
+                if (h < dropScore) { dropScore = h; dropIdx = i; }
+            }
+            if (dropIdx < cnt) {
+                eraseAt(arr, cnt, dropIdx);
+            } else {
+                eraseAt(arr, cnt, cnt - 1u);
+            }
+        }
+    };
+
     for (int z = 0; z < 16; ++z) {
         for (int x = 0; x < 16; ++x) {
             const uint32_t colIdx = static_cast<uint32_t>(z * 16 + x);
-            outSnap.colOffsets[colIdx] = static_cast<uint16_t>(outSnap.spanCount);
             const LiveBiomePalette& bPal = biomeQuarts[((z >> 2) * 4) + (x >> 2)];
 
-            BedrockLodLiveSpanV1 colSpans[12]{};
-            uint32_t colSpanCount = 0u;
-            bool     inSpan       = false;
-            bool     inWater      = false;
-            int32_t  curTop       = -64;
-            int32_t  curBot       = -64;
-            uint8_t  curFlags     = 0u;
-            uint8_t  curBlk       = 0u;
-            uint8_t  curMeta7     = 0u;
-            uint8_t  curRes       = 0u;
-            uint32_t curRgb24     = 0u;
+            LiveColScratch& col = tlCols[colIdx];
+            col.count           = 0u;
+            bool     inSpan     = false;
+            bool     inWater    = false;
+            int32_t  curTop     = -64;
+            int32_t  curBot     = -64;
+            uint8_t  curFlags   = 0u;
+            uint8_t  curBlk     = 0u;
+            uint8_t  curMeta7   = 0u;
+            uint8_t  curRes     = 0u;
+            uint32_t curRgb24   = 0u;
 
             auto flushSpan = [&]() noexcept {
                 if (!inSpan) return;
                 inSpan = false;
-                if (colSpanCount >= 12u) return;
+                if (col.count >= 64u) return;
                 const int32_t cTop = std::clamp(curTop, -64, 384);
                 const int32_t cBot = std::clamp(curBot, -64, cTop);
                 BedrockLodLiveSpanV1 sp{};
@@ -3088,7 +3212,7 @@ bool CaptureLiveLodChunkSnapshot(
                     ? static_cast<uint8_t>(std::clamp(cTop - cBot + 1, 1, 127))
                     : curMeta7;
                 sp.reserved    = inWater ? static_cast<uint8_t>(bPal.waterTintIdx & 0x0Fu) : curRes;
-                colSpans[colSpanCount++] = sp;
+                col.spans[col.count++] = sp;
             };
 
             for (int32_t wy = yMax; wy >= yMin; --wy) {
@@ -3189,38 +3313,109 @@ bool CaptureLiveLodChunkSnapshot(
             flushSpan();
 
             // Enforce Grounded Foundation Invariant (Overworld dim == 0):
-            // Anchor a span to yBottom = -64 STRICTLY when physically touching sea-level/underground terrain (yBottom <= 64)!
-            // Any sky structure, airship hull, bridge, or canopy with yBottom > 64 ALWAYS retains its exact [yBottom, yTop]!
-            if (dimId == 0 && colSpanCount > 0u) {
-                uint32_t foundationIdx = colSpanCount;
-                for (uint32_t si = 0u; si < colSpanCount; ++si) {
-                    const auto& sp = colSpans[si];
-                    const bool isW = (sp.flags & BEDROCK_LOD_LIVE_COL_FLAG_WATER) != 0u;
-                    const bool isF = (sp.flags & BEDROCK_LOD_LIVE_COL_FLAG_FOLIAGE) != 0u;
-                    if (!isW && !isF && sp.yBottom <= 64) {
+            // 1) Absorb enclosed interior water sandwiched between touching solids strictly above sea level (Y > 64)
+            //    so internal waterlogged slabs/farms inside airship hulls don't shatter the hull into 10 spans.
+            // 2) For any contiguous solid mass reaching yBottom <= 64, keep at most 2 top surface strata and anchor
+            //    the remainder to yBottom = -64 (collapses buried mountain rock/ore strata AND caves!).
+            //    Floating sky structures (airships/bridges/canopies separated by air with yBottom > 64) ALWAYS retain exact [yBottom, yTop]!
+            if (dimId == 0 && col.count > 0u) {
+                for (uint32_t si = 1u; si + 1u < col.count; ) {
+                    if (isWaterSpan(col.spans[si]) && col.spans[si].yTop > 64 &&
+                        !isWaterSpan(col.spans[si - 1u]) && !isWaterSpan(col.spans[si + 1u]) &&
+                        col.spans[si - 1u].yBottom == col.spans[si].yTop + 1 &&
+                        col.spans[si].yBottom == col.spans[si + 1u].yTop + 1) {
+                        col.spans[si - 1u].yBottom = col.spans[si].yBottom;
+                        eraseAt(col.spans, col.count, si);
+                        // Also merge si-1 and new si if same flags & close color after absorbing interior water
+                        if (si < col.count && col.spans[si - 1u].flags == col.spans[si].flags &&
+                            rgbDiff(col.spans[si - 1u].rgb24, col.spans[si].rgb24) <= 48) {
+                            col.spans[si - 1u].yBottom = col.spans[si].yBottom;
+                            if (col.spans[si].blockLight4 > col.spans[si - 1u].blockLight4) {
+                                col.spans[si - 1u].blockLight4 = col.spans[si].blockLight4;
+                            }
+                            eraseAt(col.spans, col.count, si);
+                        }
+                    } else {
+                        ++si;
+                    }
+                }
+
+                uint32_t foundationIdx = col.count;
+                for (uint32_t si = 0u; si < col.count; ++si) {
+                    const auto& sp = col.spans[si];
+                    if (!isWaterSpan(sp) && !isFoliageSpan(sp) && sp.yBottom <= 64) {
                         foundationIdx = si;
                         break;
                     }
                 }
-                if (foundationIdx < colSpanCount) {
-                    colSpans[foundationIdx].yBottom = -64;
-                    colSpanCount = foundationIdx + 1u; // Collapse invisible buried caves beneath primary ground foundation
+                if (foundationIdx < col.count) {
+                    // Walk upward through contiguous touching solid strata belonging to the same grounded mountain mass
+                    uint32_t massStart = foundationIdx;
+                    while (massStart > 0u) {
+                        const auto& prev = col.spans[massStart - 1u];
+                        if (isWaterSpan(prev) || isFoliageSpan(prev)) break;
+                        if (prev.yBottom != col.spans[massStart].yTop + 1) break;
+                        --massStart;
+                    }
+                    // Keep at most 2 topmost strata of a grounded mountain/cliff mass (e.g. grass/snow + dirt/stone)
+                    // and collapse deeper buried underground rock/granite/diorite/ore strata into the -64 foundation!
+                    const uint32_t anchorIdx = std::min<uint32_t>(foundationIdx, massStart + 1u);
+                    col.spans[anchorIdx].yBottom = -64;
+                    col.count = anchorIdx + 1u;
                 }
             }
 
-            if (colSpanCount > 0u) {
+            if (col.count > 0u) {
                 ++validCols;
-                // Always reserve 1 span slot per remaining column so multi-deck airships NEVER exhaust the
-                // 1536-span chunk cap and drop the grounded foundation of later columns!
-                const uint32_t remainingCols = 255u - colIdx;
-                const uint32_t availForCol   = (outSnap.spanCount + remainingCols < BEDROCK_LOD_LIVE_MAX_SPANS)
-                    ? (BEDROCK_LOD_LIVE_MAX_SPANS - outSnap.spanCount - remainingCols)
-                    : 1u;
-                const uint32_t maxKeep = std::min<uint32_t>(colSpanCount, std::min<uint32_t>((dimId == 0) ? 10u : 8u, availForCol));
-                for (uint32_t si = 0u; si < maxKeep && outSnap.spanCount < BEDROCK_LOD_LIVE_MAX_SPANS; ++si) {
-                    outSnap.spans[outSnap.spanCount++] = colSpans[si];
+                const uint32_t softCap = (dimId == 0) ? 10u : 8u;
+                if (col.count > softCap) {
+                    compressColToBudget(col.spans, col.count, softCap);
                 }
             }
+        }
+    }
+
+    // Two-Pass Water-Filling Fair Chunk Budget Allocator across all 256 columns:
+    // Guarantees EVERY column gets at least fairCap >= 6 spans (1536 / 256 = 6) and distributes surplus
+    // slots from simple 1-2 span ocean/plains columns to complex multi-deck airship columns (ZERO 1-span starvation!).
+    uint32_t totalRawSpans = 0u;
+    for (uint32_t c = 0u; c < 256u; ++c) totalRawSpans += tlCols[c].count;
+
+    uint32_t colBudget[256]{};
+    if (totalRawSpans <= BEDROCK_LOD_LIVE_MAX_SPANS) {
+        for (uint32_t c = 0u; c < 256u; ++c) colBudget[c] = tlCols[c].count;
+    } else {
+        uint32_t fairCap = 1u;
+        for (uint32_t tryCap = 10u; tryCap >= 1u; --tryCap) {
+            uint32_t sum = 0u;
+            for (uint32_t c = 0u; c < 256u; ++c) sum += std::min<uint32_t>(tlCols[c].count, tryCap);
+            if (sum <= BEDROCK_LOD_LIVE_MAX_SPANS) {
+                fairCap = tryCap;
+                break;
+            }
+        }
+        uint32_t used = 0u;
+        for (uint32_t c = 0u; c < 256u; ++c) {
+            colBudget[c] = std::min<uint32_t>(tlCols[c].count, fairCap);
+            used += colBudget[c];
+        }
+        uint32_t surplus = (used < BEDROCK_LOD_LIVE_MAX_SPANS) ? (BEDROCK_LOD_LIVE_MAX_SPANS - used) : 0u;
+        for (uint32_t c = 0u; c < 256u && surplus > 0u; ++c) {
+            if (tlCols[c].count > colBudget[c]) {
+                ++colBudget[c];
+                --surplus;
+            }
+        }
+    }
+
+    for (uint32_t colIdx = 0u; colIdx < 256u; ++colIdx) {
+        outSnap.colOffsets[colIdx] = static_cast<uint16_t>(outSnap.spanCount);
+        LiveColScratch& col = tlCols[colIdx];
+        if (col.count > colBudget[colIdx]) {
+            compressColToBudget(col.spans, col.count, colBudget[colIdx]);
+        }
+        for (uint32_t si = 0u; si < col.count && outSnap.spanCount < BEDROCK_LOD_LIVE_MAX_SPANS; ++si) {
+            outSnap.spans[outSnap.spanCount++] = col.spans[si];
         }
     }
     outSnap.colOffsets[256] = static_cast<uint16_t>(outSnap.spanCount);

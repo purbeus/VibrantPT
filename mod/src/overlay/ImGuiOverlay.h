@@ -54,7 +54,7 @@ private:
         uint64_t                                       fenceValue = 0ull;
     };
 
-    std::mutex                                        mImGuiMutex;
+    std::recursive_mutex                              mImGuiMutex;
     Microsoft::WRL::ComPtr<ID3D12Device>              mDevice;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue>        mQueue;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>      mSrvHeap;

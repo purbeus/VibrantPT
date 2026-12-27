@@ -193,11 +193,13 @@ LRESULT CALLBACK ImGuiOverlay::HookWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             return TRUE;
         }
 
-        {
-            std::lock_guard<std::mutex> lk(self.mImGuiMutex);
+        try {
+            std::lock_guard<std::recursive_mutex> lk(self.mImGuiMutex);
             if (self.mInitialized && ImGui::GetCurrentContext() != nullptr) {
                 ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
             }
+        } catch (...) {
+            // Never allow C++ exceptions to escape a Win32 WNDPROC callback (0xC000041D)
         }
 
         // Swallow mouse, raw-mouse (Bedrock camera look!), and keyboard input while overlay is open
@@ -1496,7 +1498,7 @@ void ImGuiOverlay::RenderOnPresent(
     rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     mDevice->CreateRenderTargetView(backbuffer.Get(), &rtvDesc, f.rtv);
 
-    std::lock_guard<std::mutex> imguiLk(mImGuiMutex);
+    std::lock_guard<std::recursive_mutex> imguiLk(mImGuiMutex);
     if (!mInitialized) {
         return;
     }
@@ -1590,7 +1592,7 @@ void ImGuiOverlay::Shutdown(bool processTerminating) noexcept {
     if (mHwnd != nullptr && origProc != nullptr) {
         SetWindowLongPtrW(mHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
     }
-    std::lock_guard<std::mutex> imguiLk(mImGuiMutex);
+    std::lock_guard<std::recursive_mutex> imguiLk(mImGuiMutex);
     if (!mInitialized) {
         mHwnd = nullptr;
         return;
