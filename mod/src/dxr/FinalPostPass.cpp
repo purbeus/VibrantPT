@@ -544,7 +544,8 @@ void FinalPostPass::Dispatch(
     const camera::JitterSample&         gbufJitter,
     ID3D12Resource*                     nativeAlbedoInput,
     ID3D12Resource*                     nativeDepthInput,
-    const BedrockLodOutputsV1*          lodOutputs
+    const BedrockLodOutputsV1*          lodOutputs,
+    ID3D12Resource*                     currVolumetricInput
 ) {
     if (!mInitialized || cmdList == nullptr || !nativeRes.IsComplete()) {
         return;
@@ -625,6 +626,7 @@ void FinalPostPass::Dispatch(
                             (lodOutputs->heightClipmapTex != nullptr) && (lodOutputs->clipSizeBlocks > 64.0f);
     const bool hasLodShad = hasLod && (lodOutputs->structSize >= sizeof(BedrockLodOutputsV1)) &&
                             (lodOutputs->distantShadowMapTex != nullptr);
+    const bool hasVolumetric = (currVolumetricInput != nullptr && settings.volumetricQuality > 0);
     cb.flags =
         ((!smoothPt && settings.lightingPipeline == 0 && settings.enablePostDlssSnap) ? (1u << 0) : 0u) |
         ((!smoothPt && settings.enableGeneratedNormals) ? (1u << 1) : 0u) |
@@ -644,7 +646,8 @@ void FinalPostPass::Dispatch(
         ((hasLod && settings.enablePhysicalAtmosphere) ? abi::kFinalPostFlagPhysicalAtmo : 0u) |
         ((hasLod && settings.enableValleyMist) ? abi::kFinalPostFlagValleyMist : 0u) |
         ((hasLod && settings.enableAlpenglow) ? abi::kFinalPostFlagAlpenglow : 0u) |
-        ((hasLod && settings.enableLodGodrays && hasLodClip) ? abi::kFinalPostFlagLodGodrays : 0u);
+        ((hasLod && settings.enableLodGodrays && hasLodClip) ? abi::kFinalPostFlagLodGodrays : 0u) |
+        (hasVolumetric ? abi::kFinalPostFlagHasVolumetric : 0u);
     cb.bloomQuality       = static_cast<uint32_t>(std::clamp(settings.bloomQuality, 0, 2));
     cb.debugView          = static_cast<uint32_t>(std::clamp(settings.debugView, 0, 7));
     cb.eyeMedium          = static_cast<uint32_t>(std::clamp(eyeMedium, 0, 2));
@@ -894,8 +897,12 @@ void FinalPostPass::Dispatch(
         const bool hasNatGbB = ((cb.flags & (1u << 22)) != 0u);
         CreateTexSRV(mDevice.Get(), hasNatGbB ? nativeDepthInput : mDummyTex.Get(),
                      hasNatGbB ? ResolveDepthSrvFmt(nativeDepthInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 14u));
+        CreateTexSRV(mDevice.Get(), hasLod ? lodOutputs->lodColor : mDummyTex.Get(),
+                     hasLod ? lodOutputs->lodColor->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 15u));
         CreateTexSRV(mDevice.Get(), hasLod ? lodOutputs->lodLinearDepth : mDummyTex.Get(),
                      hasLod ? lodOutputs->lodLinearDepth->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 16u));
+        CreateTexSRV(mDevice.Get(), hasVolumetric ? currVolumetricInput : mDummyTex.Get(),
+                     hasVolumetric ? currVolumetricInput->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 19u));
 
         D3D12_RESOURCE_BARRIER bPre = MakeTransition(mBloomQtrA.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmdList->ResourceBarrier(1u, &bPre);
@@ -961,6 +968,8 @@ void FinalPostPass::Dispatch(
     CreateTexSRV(mDevice.Get(), hasLod ? lodOutputs->lodLinearDepth : mDummyTex.Get(), hasLod ? lodOutputs->lodLinearDepth->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 16u));
     CreateTexSRV(mDevice.Get(), hasLodClip ? lodOutputs->heightClipmapTex    : mDummyTex.Get(), hasLodClip ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 17u));
     CreateTexSRV(mDevice.Get(), hasLodShad ? lodOutputs->distantShadowMapTex : mDummyTex.Get(), hasLodShad ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 18u));
+    CreateTexSRV(mDevice.Get(), hasVolumetric ? currVolumetricInput : mDummyTex.Get(),
+                 hasVolumetric ? currVolumetricInput->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 19u));
     mHasValidPreBlitSnap = false;
     ID3D12Resource* finalOutRes = runPostAa ? mPostAaScratch.Get() : nativeRes.colortex5;
     CreateTexUAV(mDevice.Get(), finalOutRes, finalOutRes->GetDesc().Format, cpuAt(3u, kSrvCountPerSub));

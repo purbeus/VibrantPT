@@ -53,7 +53,8 @@ public:
         const camera::JitterSample&         gbufJitter       = camera::JitterSample{},
         ID3D12Resource*                     nativeAlbedoInput = nullptr,
         ID3D12Resource*                     nativeDepthInput  = nullptr,
-        const BedrockLodOutputsV1*          lodOutputs        = nullptr
+        const BedrockLodOutputsV1*          lodOutputs        = nullptr,
+        ID3D12Resource*                     currVolumetricInput = nullptr
     );
 
     [[nodiscard]] bool IsInitialized() const noexcept { return mInitialized; }
@@ -64,8 +65,8 @@ public:
 private:
     static constexpr uint32_t kFrameSlots         = 4u;
     static constexpr uint32_t kSubTablesPerSlot   = 5u;  // Prefilter, Downsample, Upsample, FinalPost, PostAA
-    static constexpr uint32_t kSrvCountPerSub     = 19u; // t0..t18
-    static constexpr uint32_t kDescriptorsPerSub  = 20u; // 19 SRVs (t0..t18) + 1 UAV (u0 at slot 19)
+    static constexpr uint32_t kSrvCountPerSub     = 20u; // t0..t19
+    static constexpr uint32_t kDescriptorsPerSub  = 21u; // 20 SRVs (t0..t19) + 1 UAV (u0 at slot 20)
     static constexpr uint32_t kDescriptorsPerSlot = kSubTablesPerSlot * kDescriptorsPerSub;
     static constexpr uint64_t kCbSlotBytes        = 768ull; // >= sizeof(FinalPostCBData) (528B), 256B aligned
 

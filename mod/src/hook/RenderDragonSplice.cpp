@@ -843,7 +843,8 @@ bool D3D12Runtime::RecordRdSpliceLists(
             mainList, postRes, execRes.colortex0, true, camSnap, postSettings, eyeMedium, frameTimeSec,
             ba[26], ba[27], mStateTracker->SpecAlbedoResource(), nullptr, nullptr, jitter,
             targets.gbuf1Unorm8, mRdOpaqueDepthCopy.Get(),
-            lodOutF1.hasValidOutput ? &lodOutF1 : nullptr
+            lodOutF1.hasValidOutput ? &lodOutF1 : nullptr,
+            mStateTracker->CurrVolumetricResource()
         );
         if (mRdOpaqueDepthCopy) {
             std::swap(f1Opq.Transition.StateBefore, f1Opq.Transition.StateAfter);
@@ -961,7 +962,8 @@ bool D3D12Runtime::RecordRdSpliceLists(
                 listC, postRes, execRes.colortex0, true, camSnap, postSettings, eyeMedium, frameTimeSec,
                 ba[26], ba[27], mStateTracker->SpecAlbedoResource(), targets.deferredHdr, handDepthRes, jitter,
                 targets.gbuf1Unorm8, mRdOpaqueDepthCopy.Get(),
-                lodOutFwd.hasValidOutput ? &lodOutFwd : nullptr
+                lodOutFwd.hasValidOutput ? &lodOutFwd : nullptr,
+                mStateTracker->CurrVolumetricResource()
             );
         }
 

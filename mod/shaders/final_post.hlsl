@@ -27,6 +27,7 @@ static const uint POST_FLAG_PHYSICAL_ATMO       = 1u << 25;
 static const uint POST_FLAG_VALLEY_MIST         = 1u << 26;
 static const uint POST_FLAG_ALPENGLOW           = 1u << 27;
 static const uint POST_FLAG_LOD_GODRAYS         = 1u << 28;
+static const uint POST_FLAG_HAS_VOLUMETRIC      = 1u << 29;
 
 cbuffer FinalPostCB : register(b0) {
     row_major float4x4 g_ViewProj;
@@ -88,6 +89,7 @@ Texture2D<float4> g_LodColor       : register(t15);
 Texture2D<float>  g_LodDepth       : register(t16);
 Texture2D<float>  g_LodHeightClip  : register(t17);
 Texture2D<float>  g_LodShadowMap   : register(t18);
+Texture2D<float4> g_VolumetricFog  : register(t19);
 
 RWTexture2D<float4> g_OutColor5 : register(u0);
 
@@ -135,6 +137,61 @@ int2 UvToGbufPx(float2 uvIn) {
 }
 float2 GbufPxToUv(int2 gpIn) {
     return (float2(gpIn) + 0.5 - g_BiomeGradeParams.zw) / float2(g_GbufSize);
+}
+
+// Bilateral half-res foreground volumetric sun-haze lookup for BedrockLOD pixels (1:1 parity with native terrain/water!)
+// Prefers sky-depth (tap.a > 100m) volumetric taps so foreground tree silhouettes never bleed dark shadows onto behind-tree LODs.
+float3 SampleLodVolumetric(float2 uv, float lodDist) {
+    if ((g_Flags & POST_FLAG_HAS_VOLUMETRIC) == 0u || g_GbufSize.x <= 1u || g_GbufSize.y <= 1u) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    uint2  halfSize = (g_GbufSize + 1u) >> 1u;
+    int2   halfMax  = max(int2(halfSize) - 1, int2(0, 0));
+    float2 hf       = uv * float2(halfSize) - 0.5;
+    int2   b0       = clamp(int2(floor(hf)), int2(0, 0), halfMax);
+    float2 f        = saturate(hf - float2(b0));
+    float  effDist  = min(lodDist, 128.0);
+    bool   wantSky  = (effDist > 96.0);
+    float3 sum      = 0.0;
+    float  wSum     = 0.0;
+    float3 fbSum    = 0.0;
+    float  fbWSum   = 0.0;
+    [unroll] for (int dy = 0; dy <= 1; ++dy) {
+        [unroll] for (int dx = 0; dx <= 1; ++dx) {
+            int2   tc  = clamp(b0 + int2(dx, dy), int2(0, 0), halfMax);
+            float4 tap = g_VolumetricFog.Load(int3(tc, 0));
+            float  bw  = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+            float3 rgb = max(tap.rgb, 0.0);
+            fbSum  += rgb * bw;
+            fbWSum += bw;
+            if (wantSky) {
+                if (tap.a > 96.0) { sum += rgb * bw; wSum += bw; }
+            } else {
+                float dw = exp(-abs(tap.a - effDist) * rcp(max(effDist * 0.20, 2.0)));
+                sum  += rgb * (bw * dw);
+                wSum += (bw * dw);
+            }
+        }
+    }
+    if (wSum > 0.02) return sum * rcp(wSum);
+    return (fbWSum > 0.02) ? (fbSum * rcp(fbWSum)) : float3(0.0, 0.0, 0.0);
+}
+
+// Directional Overworld horizon sky-fog color matching composite_shared.hlsli ApplyOutdoorFog (forward Mie sun aureole + zenith lift)
+float3 EvalDirectionalLodFogColor(float3 baseFogCol, float3 rayDirP, uint dimIdP) {
+    float3 fogCol = baseFogCol;
+    if (dimIdP == 0u) {
+        float sunEl = g_PostGradeD.w;
+        float rain  = saturate(g_SunDirAndRain.w);
+        if (sunEl > -0.05) {
+            float cosS = saturate(dot(rayDirP, normalize(g_SunDirAndRain.xyz)));
+            float mie  = pow(cosS, 4.0) * 0.45 + pow(cosS, 18.0) * 0.55;
+            fogCol    += g_SunRadAndMist.rgb * (mie * 0.14 * smoothstep(-0.05, 0.08, sunEl) * (1.0 - 0.65 * rain));
+        }
+        float zenW = smoothstep(0.04, 0.42, rayDirP.y) * smoothstep(-0.08, 0.22, sunEl) * (1.0 - 0.55 * rain);
+        fogCol = lerp(fogCol, max(g_SkyZenithAndHum.rgb, fogCol * 0.85), zenW * 0.22);
+    }
+    return max(fogCol, 0.0);
 }
 
 float3 ApplyTexelSnapAndNormalRelief(float2 uv, float3 hdrHere) {
@@ -659,7 +716,8 @@ void CSBloomPrefilter(uint3 tid : SV_DispatchThreadID) {
         }
         float tapMist = distMist;
         if ((g_Flags & POST_FLAG_HAS_BEDROCK_LOD) != 0u && !isHandBloomPx && !isEmTap) {
-            // Pre-LOD bloom occlusion: block behind-mountain sunrise glare & night aurora occluded by solid BedrockLOD terrain
+            // Pre-LOD bloom: replace occluded behind-mountain sky glare with fogged + volumetric BedrockLOD radiance
+            // so sunlit LOD water glints, snow peaks, and distant glowing towns/lava bloom continuously across the seam!
             bool  hasNatGbB = ((g_Flags & POST_FLAG_HAS_NATIVE_GBUF) != 0u);
             int2  outPxB    = UvToOutPx(suv);
             float rawNatDB  = hasNatGbB ? g_NativeDepth.Load(int3(outPxB, 0)) : g_Depth0.SampleLevel(g_PointClamp, suv, 0);
@@ -670,7 +728,26 @@ void CSBloomPrefilter(uint3 tid : SV_DispatchThreadID) {
                     float4 c0TapB        = g_Color0.SampleLevel(g_PointClamp, suv, 0);
                     bool   cloudInFrontB = (c0TapB.a < -0.5) && ((-c0TapB.a) < lodDistB - 24.0);
                     if (!cloudInFrontB) {
-                        s = (beaconWB > 0.05) ? max(s - max(c0TapB.rgb, 0.0), 0.0) : float3(0.0, 0.0, 0.0);
+                        float4 lodTapB = g_LodColor.Load(int3(outPxB, 0));
+                        float3 lodB    = max(lodTapB.rgb, 0.0);
+                        float  fogStB  = max(g_LodFogColor.a, 16.0);
+                        float  maxDB   = max(g_LodParams.z, 256.0);
+                        float  farZB   = (g_DepthInverted != 0u) ? 0.001 : 0.999;
+                        float3 rayDirB = normalize(ReconstructRelPos(suv, farZB));
+                        uint   dimIdB  = uint(round(max(g_PostArtC.w, 0.0)));
+                        float3 baseFB  = (g_LodFogColor.a > 0.5) ? max(g_LodFogColor.rgb, 0.0) : float3(0.0, 0.0, 0.0);
+                        float3 fogCB   = EvalDirectionalLodFogColor(baseFB, rayDirB, dimIdB);
+                        float  horTB   = smoothstep(maxDB * 0.76, maxDB, lodDistB);
+                        float  fogTB   = clamp(1.0 - exp(-max(lodDistB - fogStB, 0.0) * max(g_LodParams.w, 0.0)), 0.0, 0.90);
+                        lodB = lerp(lodB, fogCB, saturate(max(fogTB, horTB)));
+                        float3 volB    = SampleLodVolumetric(suv, lodDistB);
+                        float  volLB   = Luminance(volB);
+                        lodB = lodB * rcp(1.0 + volLB * 0.40) + volB;
+                        if (lodTapB.a > 1.25) {
+                            isEmTap = true;
+                        }
+                        float3 beaconAddB = (beaconWB > 0.05) ? max(s - max(c0TapB.rgb, 0.0), 0.0) : float3(0.0, 0.0, 0.0);
+                        s = lodB + beaconAddB;
                         tapMist = 0.0;
                     }
                 }
@@ -1346,15 +1423,18 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                 float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(8.0, 14.0, lodDist) : 0.0;
 
                 if (lodWeight > 0.001) {
-                    float3 lodHdr   = max(g_LodColor.Load(int3(px, 0)).rgb, 0.0);
+                    float4 lodTap   = g_LodColor.Load(int3(px, 0));
+                    float3 lodHdr   = max(lodTap.rgb, 0.0);
+                    bool   isLodWater = (lodTap.a < 0.75);
                     float  fogStart = max(g_LodFogColor.a, 16.0);
                     float  horT     = smoothstep(maxDist * 0.76, maxDist, lodDist);
-                    // Strictly cloudless atmospheric fog color (NEVER blend hdr clouds into LOD terrain!)
-                    float3 fogCol   = (g_LodFogColor.a > 0.5) ? max(g_LodFogColor.rgb, 0.0) : float3(0.0, 0.0, 0.0);
                     float  farZ     = (g_DepthInverted != 0u) ? 0.001 : 0.999;
                     float3 rayDirP  = normalize(ReconstructRelPos(sampleUv, farZ));
                     float3 lodWorld = g_CamPos.xyz + rayDirP * lodDist;
                     uint   dimIdP   = uint(round(max(g_PostArtC.w, 0.0)));
+                    // Strictly cloudless directional atmospheric fog color (forward Mie solar aureole + zenith lift matching ApplyOutdoorFog!)
+                    float3 baseFogC = (g_LodFogColor.a > 0.5) ? max(g_LodFogColor.rgb, 0.0) : float3(0.0, 0.0, 0.0);
+                    float3 fogCol   = EvalDirectionalLodFogColor(baseFogC, rayDirP, dimIdP);
 
                     // Shared Physical Atmosphere (Rayleigh + Mie g=0.72 + Alpenglow + Analytical Valley Mist)
                     if (dimIdP == 0u && ((g_Flags & (POST_FLAG_PHYSICAL_ATMO | POST_FLAG_VALLEY_MIST | POST_FLAG_ALPENGLOW)) != 0u)) {
@@ -1371,6 +1451,13 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                     } else {
                         float fogT = clamp(1.0 - exp(-max(lodDist - fogStart, 0.0) * max(g_LodParams.w, 0.0)), 0.0, 0.90);
                         lodHdr = lerp(lodHdr, fogCol, saturate(max(fogT, horT)));
+                    }
+
+                    // Apply foreground 0..128m volumetric sun-haze / godray scattering veil (1:1 parity with indirect_spec & translucent_composite!)
+                    if ((g_Flags & POST_FLAG_HAS_VOLUMETRIC) != 0u) {
+                        float3 volLod = SampleLodVolumetric(sampleUv, lodDist);
+                        float  volL   = Luminance(volLod);
+                        lodHdr = lodHdr * rcp(1.0 + volL * 0.40) + volLod;
                     }
 
                     // 5-Step Volumetric Sun Shafts (Godrays) Over Distant LODs using BedrockLOD's Heightfield Clipmap
@@ -1428,9 +1515,9 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                         }
                     }
 
-                    // Subtle native-resolution DitherTracer Stage D Bayer parity on near BedrockLOD (matches tapered native
-                    // mid-range crush without turning sunrise hills or aerial fog into a noisy checkerboard!)
-                    if (g_DebugView == 0u && (g_Flags & FINAL_POST_FLAG_BAYER_CRUSH) != 0u && lodDist < 340.0) {
+                    // Subtle native-resolution DitherTracer Stage D Bayer parity on near solid BedrockLOD
+                    // (strictly skips LOD water matching native MAT_FLAG_WATER_TRANSMISSIVE -> zero mid-bay speckles!)
+                    if (g_DebugView == 0u && !isLodWater && (g_Flags & FINAL_POST_FLAG_BAYER_CRUSH) != 0u && lodDist < 340.0) {
                         float lodLuma = Luminance(lodHdr);
                         if (lodLuma > 0.015) {
                             float lodFadeB = smoothstep(0.015, 0.100, lodLuma) * (1.0 - smoothstep(120.0, 340.0, lodDist)) * 0.28;

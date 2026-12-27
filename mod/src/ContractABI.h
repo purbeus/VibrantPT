@@ -78,6 +78,7 @@ constexpr uint32_t kFinalPostFlagPhysicalAtmo        = 1u << 25u; // Shared Rayl
 constexpr uint32_t kFinalPostFlagValleyMist          = 1u << 26u; // Height-stratified exponential valley ground mist
 constexpr uint32_t kFinalPostFlagAlpenglow           = 1u << 27u; // Sunrise/sunset elevated ridge alpenglow
 constexpr uint32_t kFinalPostFlagLodGodrays          = 1u << 28u; // Volumetric sun-shaft march over distant LODs
+constexpr uint32_t kFinalPostFlagHasVolumetric       = 1u << 29u; // Half-res temporal volumetric buffer bound at t19 for LOD foreground haze parity
 
 enum class SrMode : uint32_t {
     Off      = 0u,
