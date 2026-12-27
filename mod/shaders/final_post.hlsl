@@ -254,7 +254,8 @@ bool TraceLodWaterSsr(
 
     float omvW = saturate(1.0 - saturate(dot(wN, V)));
     float omv2 = omvW * omvW;
-    outFresnel = saturate(0.02 + 0.98 * (omv2 * omv2 * omvW) + (omv2 * omv2) * 0.22);
+    float waterReflScale = (g_PostArtB.w > 0.001) ? saturate(g_PostArtB.w) : 1.0;
+    outFresnel = saturate((0.02 + 0.98 * (omv2 * omv2 * omvW) + (omv2 * omv2) * 0.22) * waterReflScale);
 
     float3 R = reflect(rayDirP, wN);
     if (R.y < 0.005) {
@@ -381,7 +382,8 @@ bool TraceLodWaterSsr(
                 float2 eDist = min(skyUv, 1.0 - skyUv);
                 float  edgeW = smoothstep(0.008, 0.095, min(eDist.x, eDist.y));
                 outSsrCol    = max(g_Color0.SampleLevel(g_LinearClamp, skyUv, 0).rgb, 0.0);
-                outSsrWeight = edgeW * 0.92;
+                outSsrWeight = edgeW * 0.78;
+                outFresnel   = min(outFresnel, 0.58 * waterReflScale);
                 return (outSsrWeight > 0.01);
             }
         }
@@ -1615,9 +1617,18 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                 bool   isGlassOverL = (c7Lod.a > 0.44 && c7Lod.a <= 0.88);
                 bool   isBlockLodC7 = (c7Lod.a > 0.37 && c7Lod.a <= 0.44) || (c7Lod.a > 0.88); // Copper grate or Nether portal
 
-                // Strict hardware-depth handoff: native terrain ALWAYS wins 100% (eliminates all Realms X-ray dissolve!),
-                // while empty sky pixels fill with 100% opaque BedrockLOD beyond tight 8..14m near-clip.
+                // Strict hardware-depth handoff + zero-X-ray co-planar rim crossfade:
+                //   - Empty sky pixels fill with 100% opaque BedrockLOD beyond tight 8..14m near-clip.
+                //   - Outer native perimeter pixels crossfade smoothly into BedrockLOD ONLY when native & LOD
+                //     depths agree within 6% (co-planar terrain/water match -> 0% X-ray dissolve through foreground!).
                 float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(8.0, 14.0, lodDist) : 0.0;
+                if (!natSky && !isBlockLodC7 && !isGlassOverL && lodWeight <= 0.001) {
+                    float natDist = length(ReconstructRelPos(sampleUv, rawNatD));
+                    float rimW    = smoothstep(fadeStart, fadeEnd, natDist);
+                    if (rimW > 0.001 && abs(lodDist - natDist) < max(natDist * 0.06, 5.0)) {
+                        lodWeight = rimW * 0.85;
+                    }
+                }
 
                 if (lodWeight > 0.001) {
                     float4 lodTap       = g_LodColor.Load(int3(px, 0));
@@ -1650,28 +1661,29 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                             float  rainW    = saturate(g_SunDirAndRain.w);
                             float3 skyAmbW  = max(lerp(baseFogC, g_SkyZenithAndHum.rgb, 0.45), float3(0.015, 0.025, 0.040));
                             float3 deepBody = lerp(float3(0.0005, 0.0012, 0.0026),
-                                                   float3(0.026, 0.088, 0.122) * skyAmbW, dayW) * (1.0 - 0.30 * rainW);
-                            float3 baseW    = lerp(lodHdr, deepBody, saturate(ssrFresnel * 0.88));
-                            float3 specKeep = max(lodHdr - max(baseFogC, g_SkyZenithAndHum.rgb) * (ssrFresnel * 1.15) - deepBody * 1.5, 0.0);
-                            float3 ssrWater = lerp(baseW, ssrCol, ssrFresnel) + specKeep;
+                                                   float3(0.018, 0.060, 0.086) * skyAmbW * 0.72, dayW) * (1.0 - 0.30 * rainW);
+                            float3 baseW    = lerp(lodHdr, deepBody, saturate(ssrFresnel * 0.90 + 0.18));
+                            float3 specKeep = clamp(lodHdr - max(baseFogC, g_SkyZenithAndHum.rgb) * (ssrFresnel * 1.25) - deepBody * 1.6, 0.0, 1.5);
+                            float3 ssrWater = lerp(baseW, ssrCol, ssrFresnel) + specKeep * 0.65;
                             lodHdr = lerp(lodHdr, ssrWater, ssrWeight);
                         }
                     }
 
                     // 2. Painterly Aerial Color Perspective (1:1 parity with indirect_spec.hlsl on distant LOD shadows!)
-                    //    Steers shadowed back-sides of daytime LOD trees & cliffs into atmospheric cool slate-blue,
-                    //    while exempting distant emissives, local light pools, and preserving night emerald grass!
+                    //    Steers genuine shadowed back-sides of daytime LOD trees & cliffs into atmospheric cool slate-blue,
+                    //    while exempting sunlit grass, warm red/wood architecture, distant emissives, and night emerald grass!
                     if (dimIdP == 0u && !isLodWater && !isLodEm && !isLodLitPool && g_PostArtA.y > 0.005) {
                         float  dayApW = smoothstep(-0.08, 0.20, g_PostGradeD.w);
-                        float  apDist = smoothstep(18.0, 110.0, lodDist);
+                        float  apDist = smoothstep(24.0, 130.0, lodDist);
                         float  rL     = Luminance(lodHdr);
-                        float  shBand = 1.0 - smoothstep(0.16, 0.92, rL);
-                        float  warmL  = smoothstep(0.015, 0.08, lodHdr.r - lodHdr.b * 1.15);
-                        float  apW    = apDist * shBand * saturate(g_PostArtA.y * 0.44) * lerp(0.14, 1.0, dayApW) * (1.0 - warmL);
+                        float  shBand = 1.0 - smoothstep(0.06, 0.32, rL);
+                        float  warmL  = max(smoothstep(0.012, 0.06, lodHdr.r - lodHdr.b * 1.05),
+                                            smoothstep(1.22, 1.55, lodHdr.r * rcp(max(lodHdr.g, 1e-4))));
+                        float  apW    = apDist * shBand * saturate(g_PostArtA.y * 0.28) * lerp(0.14, 1.0, dayApW) * (1.0 - warmL);
                         float3 skyAtm = max(lerp(baseFogC, g_SkyZenithAndHum.rgb, 0.48), float3(0.03, 0.06, 0.14));
                         float  saL    = max(Luminance(skyAtm), 1e-4);
                         float3 atmHue = skyAtm * (rL * rcp(saL));
-                        lodHdr        = lerp(lodHdr, atmHue * float3(0.82, 0.93, 1.20), apW);
+                        lodHdr        = lerp(lodHdr, atmHue * float3(0.84, 0.94, 1.18), apW);
                     }
 
                     // Shared Physical Atmosphere (Rayleigh + Mie g=0.72 + Alpenglow + Analytical Valley Mist)

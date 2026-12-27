@@ -237,7 +237,10 @@ struct Chunk2DKeyHash {
 std::mutex                                               g_LiveLodMutex;
 std::deque<Chunk2DKey>                                   g_LiveLodQueue;
 std::unordered_set<Chunk2DKey, Chunk2DKeyHash>           g_LiveLodQueuedSet;
+std::unordered_set<Chunk2DKey, Chunk2DKeyHash>           g_LiveLodUrgentSet;
 std::unordered_map<Chunk2DKey, uint32_t, Chunk2DKeyHash> g_LiveLodSubchunkMask;
+std::atomic<int32_t>                                     g_LiveLodCamCx{ 0 };
+std::atomic<int32_t>                                     g_LiveLodCamCz{ 0 };
 
 void EnqueueLiveLodChunk(int32_t cx, int32_t cz, bool urgent, int32_t hintedCy = -999) noexcept {
     if (!interop::InteropHost::Instance().WantsLiveChunkSnapshots()) return;
@@ -248,13 +251,34 @@ void EnqueueLiveLodChunk(int32_t cx, int32_t cz, bool urgent, int32_t hintedCy =
     std::lock_guard<std::mutex> lk(g_LiveLodMutex);
     if (urgent) {
         g_LiveLodSubchunkMask.erase(k);
+        g_LiveLodUrgentSet.insert(k);
     } else if (auto it = g_LiveLodSubchunkMask.find(k); it != g_LiveLodSubchunkMask.end()) {
         // Re-capture automatically whenever a NEW subchunk (e.g. upper airship subchunks cy=7..10 on Realms!)
         // streams in after the initial ground capture!
         if (subBit == 0u || ((it->second & subBit) != 0u)) return;
     }
     if (g_LiveLodQueuedSet.find(k) != g_LiveLodQueuedSet.end()) return;
-    if (g_LiveLodQueue.size() >= 1024u) return;
+    if (g_LiveLodQueue.size() >= 1024u) {
+        // Evict the furthest non-urgent chunk from camera so fast Elytra flight NEVER drops nearby islands/builds!
+        const int32_t camX = g_LiveLodCamCx.load(std::memory_order_relaxed);
+        const int32_t camZ = g_LiveLodCamCz.load(std::memory_order_relaxed);
+        const int32_t incDist = std::max(std::abs(cx - camX), std::abs(cz - camZ));
+        size_t worstIdx = g_LiveLodQueue.size();
+        int32_t worstDist = urgent ? -1 : incDist;
+        for (size_t i = 0u; i < g_LiveLodQueue.size(); ++i) {
+            const Chunk2DKey& qk = g_LiveLodQueue[i];
+            if (g_LiveLodUrgentSet.find(qk) != g_LiveLodUrgentSet.end()) continue;
+            const int32_t d = std::max(std::abs(qk.cx - camX), std::abs(qk.cz - camZ));
+            if (d > worstDist) {
+                worstDist = d;
+                worstIdx  = i;
+            }
+        }
+        if (worstIdx >= g_LiveLodQueue.size()) return;
+        g_LiveLodQueuedSet.erase(g_LiveLodQueue[worstIdx]);
+        g_LiveLodQueue[worstIdx] = g_LiveLodQueue.back();
+        g_LiveLodQueue.pop_back();
+    }
     g_LiveLodQueuedSet.insert(k);
     if (urgent) g_LiveLodQueue.push_front(k);
     else        g_LiveLodQueue.push_back(k);
@@ -2649,7 +2673,7 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
     }
     // Thin emitters: keep ground height, stamp blockLight4 (14..15) + warm/cool tint + 3x3 halo
     if (fn == "end_rod") {
-        return storeAndReturn(LiveLodBlockVisual{ 246u, 236u, 255u, static_cast<uint8_t>(S | E | C), 0u, 15u, 0u });
+        return storeAndReturn(LiveLodBlockVisual{ 235u, 228u, 248u, C, 0u, 14u, 2u });
     }
     if (fn == "soul_torch" || fn == "soul_wall_torch" || fn == "soul_lantern" ||
         fn == "soul_campfire") {
@@ -3575,6 +3599,7 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
             std::lock_guard<std::mutex> llk(g_LiveLodMutex);
             g_LiveLodQueue.clear();
             g_LiveLodQueuedSet.clear();
+            g_LiveLodUrgentSet.clear();
             g_LiveLodSubchunkMask.clear();
         }
         g_BlockCacheEpoch.fetch_add(1ull, std::memory_order_acq_rel);
@@ -3639,15 +3664,31 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
             // Use minimum (or 2nd-smallest if 1 cardinal ray hits an unexplored void/border)
             // so lazily unloaded trailing chunks behind the player during flight never inflate rNat!
             int picked = (validCount >= 3 && validRays[0] < 6) ? validRays[1] : validRays[0];
-            // Subtract 1 chunk for Bedrock's unmeshed ChunkSource border ring
-            baseRay = std::max(6, picked - 1);
+            // Subtract 3 chunks for Bedrock's unmeshed ChunkSource server border ring
+            baseRay = std::max(6, picked - 3);
         }
         const float buildPeak = g_BuildWindowMaxChunks.exchange(0.0f, std::memory_order_relaxed);
+        static float    sRecentBuildPeak = 0.0f;
+        static uint64_t sBuildPeakEpoch  = 0ull;
+        if (sBuildPeakEpoch != mLastWorldResetEpoch) {
+            sBuildPeakEpoch  = mLastWorldResetEpoch;
+            sRecentBuildPeak = 0.0f;
+        }
+        if (buildPeak >= 6.0f) {
+            if (sRecentBuildPeak < 6.0f || buildPeak > sRecentBuildPeak) {
+                sRecentBuildPeak = buildPeak;
+            } else {
+                sRecentBuildPeak = sRecentBuildPeak * 0.85f + buildPeak * 0.15f;
+            }
+        }
         float obs = static_cast<float>(baseRay);
-        if (obs < 6.0f && buildPeak >= 6.0f) {
-            obs = buildPeak;
-        } else if (obs >= 6.0f && buildPeak >= 6.0f) {
-            obs = std::min(std::max(obs, buildPeak), static_cast<float>(baseRay) + 1.0f);
+        if (obs < 6.0f && sRecentBuildPeak >= 6.0f) {
+            obs = sRecentBuildPeak;
+        } else if (obs >= 6.0f && sRecentBuildPeak >= 6.0f) {
+            // ChunkSource often retains extra unmeshed server chunks beyond visual RD;
+            // prefer the actual rendered chunk peak (capped by baseRay + 2) so 8 RD reports ~8-10ch instead of 15ch!
+            obs = std::min(obs, sRecentBuildPeak + 1.0f);
+            obs = std::max(obs, 6.0f);
         }
         if (obs >= 6.0f && obs <= 64.0f) {
             const float prev = g_DetectedNativeChunks.load(std::memory_order_relaxed);
@@ -3732,7 +3773,9 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                     }
                 }
             }
-            // A2: Evict distant sent live-LOD entries and enqueue r<=8 spiral for live client RAM capture (Realms + local)
+            // A2: Evict distant sent live-LOD entries and enqueue nearest spiral for live client RAM capture (Realms + local)
+            g_LiveLodCamCx.store(camCx, std::memory_order_relaxed);
+            g_LiveLodCamCz.store(camCz, std::memory_order_relaxed);
             if (interop::InteropHost::Instance().WantsLiveChunkSnapshots()) {
                 {
                     std::lock_guard<std::mutex> llk(g_LiveLodMutex);
@@ -3746,8 +3789,8 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                     }
                 }
                 const int lodSpiralR = std::clamp(
-                    static_cast<int>(std::ceil(g_DetectedNativeChunks.load(std::memory_order_relaxed))) + 1,
-                    8, 16
+                    static_cast<int>(std::ceil(g_DetectedNativeChunks.load(std::memory_order_relaxed))),
+                    6, 10
                 );
                 for (int r = 0; r <= lodSpiralR; ++r) {
                     for (int dx = -r; dx <= r; ++dx) {
@@ -3965,28 +4008,48 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                 }
             }
         }
+        g_LiveLodCamCx.store(camCx, std::memory_order_relaxed);
+        g_LiveLodCamCz.store(camCz, std::memory_order_relaxed);
         LARGE_INTEGER tLod0{};
         QueryPerformanceCounter(&tLod0);
         const int32_t dimId = static_cast<int32_t>(core::SettingsStore::Instance().Telemetry().activeDimensionId);
         static thread_local std::unique_ptr<BedrockLodLiveChunkV1> tlSnap;
         if (!tlSnap) tlSnap = std::make_unique<BedrockLodLiveChunkV1>();
-        for (uint32_t lodDone = 0u; lodDone < 6u; ++lodDone) {
+        for (uint32_t lodDone = 0u; lodDone < 12u; ++lodDone) {
             Chunk2DKey ck{};
+            bool isUrgentEdit = false;
             {
                 std::lock_guard<std::mutex> llk(g_LiveLodMutex);
                 if (g_LiveLodQueue.empty()) break;
-                ck = g_LiveLodQueue.front();
-                g_LiveLodQueue.pop_front();
+                // Priority selection: urgent block edits first, then strictly closest chunk to camera!
+                size_t bestIdx = 0u;
+                bool bestUrgent = (g_LiveLodUrgentSet.find(g_LiveLodQueue[0u]) != g_LiveLodUrgentSet.end());
+                int32_t bestDist = std::max(std::abs(g_LiveLodQueue[0u].cx - camCx), std::abs(g_LiveLodQueue[0u].cz - camCz));
+                for (size_t qi = 1u; qi < g_LiveLodQueue.size(); ++qi) {
+                    const Chunk2DKey& cand = g_LiveLodQueue[qi];
+                    const bool candUrgent = (g_LiveLodUrgentSet.find(cand) != g_LiveLodUrgentSet.end());
+                    const int32_t candDist = std::max(std::abs(cand.cx - camCx), std::abs(cand.cz - camCz));
+                    if ((candUrgent && !bestUrgent) || (candUrgent == bestUrgent && candDist < bestDist)) {
+                        bestIdx    = qi;
+                        bestUrgent = candUrgent;
+                        bestDist   = candDist;
+                    }
+                }
+                ck = g_LiveLodQueue[bestIdx];
+                g_LiveLodQueue[bestIdx] = g_LiveLodQueue.back();
+                g_LiveLodQueue.pop_back();
                 g_LiveLodQueuedSet.erase(ck);
+                isUrgentEdit = (g_LiveLodUrgentSet.erase(ck) > 0u);
             }
             if (CaptureLiveLodChunkSnapshot(chunkSrc, ck.cx, ck.cz, dimId, mStructs, *tlSnap)) {
+                tlSnap->_pad0 = isUrgentEdit ? 1u : 0u;
                 interop::InteropHost::Instance().NotifyLiveChunkSnapshot(*tlSnap);
                 std::lock_guard<std::mutex> llk(g_LiveLodMutex);
                 g_LiveLodSubchunkMask[ck] = tlSnap->subchunkMask;
             }
             LARGE_INTEGER tLodNow{};
             QueryPerformanceCounter(&tLodNow);
-            if (static_cast<double>(tLodNow.QuadPart - tLod0.QuadPart) * mQpcToMs >= 0.22) break;
+            if (static_cast<double>(tLodNow.QuadPart - tLod0.QuadPart) * mQpcToMs >= 0.45) break;
         }
     }
 
