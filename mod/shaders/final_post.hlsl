@@ -194,6 +194,201 @@ float3 EvalDirectionalLodFogColor(float3 baseFogCol, float3 rayDirP, uint dimIdP
     return max(fogCol, 0.0);
 }
 
+// Quintic C2 value noise for smooth organic SSR water normal perturbation (0 extra VRAM)
+float SsrHash2(float2 cell) {
+    int2 ic = int2(floor(cell));
+    uint h  = uint(ic.x * 374761393) ^ uint(ic.y * 668265263) ^ 0x9E3779B9u;
+    h       = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 0xFFFFu) * (1.0 / 65535.0);
+}
+float SsrNoise2D(float2 p) {
+    float2 i = floor(p);
+    float2 f = p - i;
+    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return lerp(lerp(SsrHash2(i), SsrHash2(i + float2(1.0, 0.0)), u.x),
+                lerp(SsrHash2(i + float2(0.0, 1.0)), SsrHash2(i + float2(1.0, 1.0)), u.x), u.y);
+}
+float2 SsrWaveGrad(float2 p, float eps) {
+    float hC = SsrNoise2D(p);
+    return float2(SsrNoise2D(p + float2(eps, 0.0)) - hC, SsrNoise2D(p + float2(0.0, eps)) - hC) * rcp(eps);
+}
+
+// Full-Resolution Hybrid Screen-Space Reflection (SSR) for BedrockLOD Water (0 MB extra VRAM!)
+// Reflects exact crisp 1-block grey cliff faces, windmills, giant trees, autumn forests, airships,
+// AND VibrantPT's real 3D volumetric pixel-art clouds directly onto LOD water, falling back cleanly
+// to the clipmap reflection only when the reflected ray exits the screen or goes behind an occluder!
+bool TraceLodWaterSsr(
+    float3 waterRel,
+    float3 waterWorld,
+    float3 rayDirP,
+    float  lodDist,
+    float  maxDist,
+    float3 baseFogC,
+    float  fogStart,
+    bool   hasNatGbD,
+    float2 fragCoord,
+    out float3 outSsrCol,
+    out float  outSsrWeight,
+    out float  outFresnel
+) {
+    outSsrCol    = float3(0.0, 0.0, 0.0);
+    outSsrWeight = 0.0;
+    float3 V     = -rayDirP;
+    float  rain  = saturate(g_SunDirAndRain.w);
+
+    // Subtle organic wave normal matching lod_terrain.hlsl (attenuates cleanly at distance & steep overhead angles)
+    float3 wN = float3(0.0, 1.0, 0.0);
+    float  wAtt = (1.0 - smoothstep(140.0, 560.0, lodDist)) * (1.0 - 0.35 * rain);
+    if (wAtt > 0.01) {
+        float2 wt   = waterWorld.xz - floor(waterWorld.xz * (1.0 / 256.0)) * 256.0;
+        float  tW   = g_CamUp.w * 1.15;
+        float2 p0   = float2(wt.x * 0.145 + wt.y * 0.085, -wt.x * 0.085 + wt.y * 0.145) + float2(tW * 0.22, -tW * 0.16);
+        float2 g0   = SsrWaveGrad(p0, 0.14);
+        float2 p1   = float2(wt.x * 0.42 - wt.y * 0.26, wt.x * 0.26 + wt.y * 0.42) + float2(-tW * 0.46, tW * 0.34);
+        float2 g1   = SsrWaveGrad(p1, 0.16);
+        float2 grad = float2(g0.x * 0.86 - g0.y * 0.51, g0.x * 0.51 + g0.y * 0.86) * 0.42
+                    + float2(g1.x * 0.85 + g1.y * 0.53, -g1.x * 0.53 + g1.y * 0.85) * (0.48 * (1.0 - smoothstep(110.0, 300.0, lodDist)));
+        float amp   = 0.032 * wAtt;
+        wN          = normalize(float3(grad.x * amp, 1.0, grad.y * amp));
+    }
+
+    float omvW = saturate(1.0 - saturate(dot(wN, V)));
+    float omv2 = omvW * omvW;
+    outFresnel = saturate(0.02 + 0.98 * (omv2 * omv2 * omvW) + (omv2 * omv2) * 0.22);
+
+    float3 R = reflect(rayDirP, wN);
+    if (R.y < 0.005) {
+        R = normalize(float3(R.x, 0.005, R.z));
+    }
+
+    bool   yDown  = (g_Flags & POST_FLAG_D3D12_Y_DOWN) != 0u;
+    float  xi     = frac(52.9829189 * frac(dot(fragCoord + float2(29.0, 53.0), float2(0.06711056, 0.00583715))));
+    float  tMax   = min(maxDist * 0.85, 1280.0);
+    float  tPrev  = 0.0;
+    float  tHit   = 0.0;
+    float2 hitUv  = float2(0.0, 0.0);
+    bool   hitGeo = false;
+    bool   hitNat = false;
+
+    // 24 exponentially spaced screen-space steps from 3.5m -> tMax
+    [loop] for (uint si = 0u; si < 24u; ++si) {
+        float u = (float(si) + 0.35 + 0.65 * xi) * (1.0 / 24.0);
+        float t = 3.5 + (tMax - 3.5) * (u * u * 0.78 + u * 0.22);
+        float3 pRel = waterRel + R * t;
+        float4 clip = mul(float4(pRel, 1.0), g_ViewProj);
+        if (clip.w <= 0.1) break;
+        float2 ndc = clip.xy * rcp(clip.w);
+        float2 suv = float2(ndc.x * 0.5 + 0.5, yDown ? (0.5 - ndc.y * 0.5) : (ndc.y * 0.5 + 0.5));
+        if (!all(suv > 0.004) || !all(suv < 0.996)) break;
+
+        int2  spx      = UvToOutPx(suv);
+        float natD     = hasNatGbD ? g_NativeDepth.Load(int3(spx, 0)) : g_Depth0.SampleLevel(g_PointClamp, suv, 0);
+        bool  isNatSky = IsFarSkyDepth(natD);
+        float natLin   = isNatSky ? 1e6 : length(ReconstructRelPos(suv, natD));
+        float lodLin   = g_LodDepth.Load(int3(spx, 0));
+        bool  hasLodH  = (lodLin > 1.0);
+        float sceneLin = hasLodH ? min(natLin, lodLin) : natLin;
+        if (sceneLin > 5e5) { tPrev = t; continue; }
+
+        bool  isNatH = (!isNatSky && natLin <= sceneLin + 0.5);
+        // Reject water-on-water self-intersections
+        if (!isNatH && g_LodColor.Load(int3(spx, 0)).a < 0.75) { tPrev = t; continue; }
+        if (isNatH && g_GbufSize.x > 1u && g_GbufSize.y > 1u) {
+            uint pfH = uint(round(g_Color1.Load(int3(UvToGbufPx(suv), 0)).a * 255.0));
+            if ((pfH & MAT_FLAG_WATER_TRANSMISSIVE) != 0u) { tPrev = t; continue; }
+        }
+
+        float rayLin = length(pRel);
+        float err    = rayLin - sceneLin;
+        float thick  = max(t * 0.24, 14.0);
+        if (err > 0.0 && err < thick) {
+            // Confirm hit surface actually stands above the water plane (prevents foreground terrain leaking under water)
+            float3 sceneDir = normalize(pRel);
+            float  hitY     = g_CamPos.y + sceneDir.y * sceneLin;
+            if (hitY >= waterWorld.y - 1.2) {
+                tHit   = t;
+                hitUv  = suv;
+                hitGeo = true;
+                hitNat = isNatH;
+                break;
+            }
+        }
+        tPrev = t;
+    }
+
+    if (hitGeo) {
+        // 3-step binary refinement for crisp voxel-accurate cliff & tree silhouettes
+        float tLo = tPrev;
+        float tHi = tHit;
+        [unroll] for (uint bi = 0u; bi < 3u; ++bi) {
+            float  tM   = 0.5 * (tLo + tHi);
+            float3 pM   = waterRel + R * tM;
+            float4 clM  = mul(float4(pM, 1.0), g_ViewProj);
+            if (clM.w <= 0.1) break;
+            float2 ndM  = clM.xy * rcp(clM.w);
+            float2 uvM  = float2(ndM.x * 0.5 + 0.5, yDown ? (0.5 - ndM.y * 0.5) : (ndM.y * 0.5 + 0.5));
+            if (!all(uvM > 0.004) || !all(uvM < 0.996)) break;
+            int2   pxM  = UvToOutPx(uvM);
+            float  nDM  = hasNatGbD ? g_NativeDepth.Load(int3(pxM, 0)) : g_Depth0.SampleLevel(g_PointClamp, uvM, 0);
+            bool   nsM  = IsFarSkyDepth(nDM);
+            float  nLM  = nsM ? 1e6 : length(ReconstructRelPos(uvM, nDM));
+            float  lLM  = g_LodDepth.Load(int3(pxM, 0));
+            float  sLM  = (lLM > 1.0) ? min(nLM, lLM) : nLM;
+            bool   inM  = (!nsM && nLM <= sLM + 0.5);
+            if (sLM < 5e5 && length(pM) >= sLM && (inM || g_LodColor.Load(int3(pxM, 0)).a >= 0.75)) {
+                tHi    = tM;
+                hitUv  = uvM;
+                hitNat = inM;
+            } else {
+                tLo    = tM;
+            }
+        }
+
+        int2 hitPx = UvToOutPx(hitUv);
+        float3 reflCol;
+        if (hitNat) {
+            // Exact VibrantPT path-traced native geometry (windmills, giant tree, autumn foliage, airships, beacons!)
+            reflCol = max(g_Color0.SampleLevel(g_LinearClamp, hitUv, 0).rgb, 0.0);
+        } else {
+            // Exact full-resolution BedrockLOD geometry (crisp grey rocky cliff walls, trees, silhouettes!)
+            reflCol = max(g_LodColor.Load(int3(hitPx, 0)).rgb, 0.0);
+            float  hitLodD = max(g_LodDepth.Load(int3(hitPx, 0)), lodDist);
+            float3 hitDir  = normalize(waterRel + R * tHi);
+            float3 fogH    = EvalDirectionalLodFogColor(baseFogC, hitDir, 0u);
+            float  fogTH   = clamp(1.0 - exp(-max(hitLodD - fogStart, 0.0) * max(g_LodParams.w, 0.0)), 0.0, 0.85);
+            reflCol        = lerp(reflCol, fogH, fogTH);
+        }
+
+        // Smooth edge vignette + reflection distance fade
+        float2 eDist = min(hitUv, 1.0 - hitUv);
+        float  edgeW = smoothstep(0.005, 0.075, min(eDist.x, eDist.y));
+        float  distW = 1.0 - smoothstep(tMax * 0.72, tMax, tHi);
+        outSsrCol    = reflCol;
+        outSsrWeight = edgeW * distW * 0.96;
+        return (outSsrWeight > 0.01);
+    }
+
+    // No geometry hit -> sample EXACT on-screen sky & 3D volumetric pixel-art clouds from g_Color0!
+    float4 skyClip = mul(float4(R * 2000.0, 1.0), g_ViewProj);
+    if (skyClip.w > 0.1) {
+        float2 skyNdc = skyClip.xy * rcp(skyClip.w);
+        float2 skyUv  = float2(skyNdc.x * 0.5 + 0.5, yDown ? (0.5 - skyNdc.y * 0.5) : (skyNdc.y * 0.5 + 0.5));
+        if (all(skyUv > 0.008) && all(skyUv < 0.992)) {
+            int2  skyPx   = UvToOutPx(skyUv);
+            float skyNatD = hasNatGbD ? g_NativeDepth.Load(int3(skyPx, 0)) : g_Depth0.SampleLevel(g_PointClamp, skyUv, 0);
+            float skyLodD = g_LodDepth.Load(int3(skyPx, 0));
+            if (IsFarSkyDepth(skyNatD) && skyLodD <= 1.0) {
+                float2 eDist = min(skyUv, 1.0 - skyUv);
+                float  edgeW = smoothstep(0.008, 0.095, min(eDist.x, eDist.y));
+                outSsrCol    = max(g_Color0.SampleLevel(g_LinearClamp, skyUv, 0).rgb, 0.0);
+                outSsrWeight = edgeW * 0.92;
+                return (outSsrWeight > 0.01);
+            }
+        }
+    }
+    return false;
+}
+
 float3 ApplyTexelSnapAndNormalRelief(float2 uv, float3 hdrHere) {
     if (g_GbufSize.x <= 1u || g_GbufSize.y <= 1u) {
         return hdrHere;
@@ -1435,6 +1630,42 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                     // Strictly cloudless directional atmospheric fog color (forward Mie solar aureole + zenith lift matching ApplyOutdoorFog!)
                     float3 baseFogC = (g_LodFogColor.a > 0.5) ? max(g_LodFogColor.rgb, 0.0) : float3(0.0, 0.0, 0.0);
                     float3 fogCol   = EvalDirectionalLodFogColor(baseFogC, rayDirP, dimIdP);
+
+                    // 1. Hybrid Full-Resolution Screen-Space Reflection (SSR) on Overworld LOD Water:
+                    //    Replaces coarse 8m clipmap blobs & fake oval clouds with pixel-sharp reflections of
+                    //    actual cliffs, trees, windmills, airships, AND VibrantPT's real 3D volumetric clouds!
+                    if (dimIdP == 0u && isLodWater) {
+                        float3 ssrCol;
+                        float  ssrWeight;
+                        float  ssrFresnel;
+                        if (TraceLodWaterSsr(rayDirP * lodDist, lodWorld, rayDirP, lodDist, maxDist,
+                                             baseFogC, fogStart, hasNatGbD, fragCoord,
+                                             ssrCol, ssrWeight, ssrFresnel)) {
+                            // Preserve shallow shoreline & sun specular glint while cleanly replacing fallback reflection
+                            float  dayW     = smoothstep(-0.08, 0.18, g_PostGradeD.w);
+                            float  rainW    = saturate(g_SunDirAndRain.w);
+                            float3 skyAmbW  = max(lerp(baseFogC, g_SkyZenithAndHum.rgb, 0.45), float3(0.015, 0.025, 0.040));
+                            float3 deepBody = lerp(float3(0.0005, 0.0012, 0.0026),
+                                                   float3(0.026, 0.088, 0.122) * skyAmbW, dayW) * (1.0 - 0.30 * rainW);
+                            float3 baseW    = lerp(lodHdr, deepBody, saturate(ssrFresnel * 0.88));
+                            float3 specKeep = max(lodHdr - max(baseFogC, g_SkyZenithAndHum.rgb) * (ssrFresnel * 1.15) - deepBody * 1.5, 0.0);
+                            float3 ssrWater = lerp(baseW, ssrCol, ssrFresnel) + specKeep;
+                            lodHdr = lerp(lodHdr, ssrWater, ssrWeight);
+                        }
+                    }
+
+                    // 2. Painterly Aerial Color Perspective (1:1 parity with indirect_spec.hlsl on distant LOD shadows!)
+                    //    Steers shadowed back-sides of LOD trees & cliffs into atmospheric cool slate-blue!
+                    if (dimIdP == 0u && !isLodWater && g_PostArtA.y > 0.005) {
+                        float  apDist = smoothstep(18.0, 110.0, lodDist);
+                        float  rL     = Luminance(lodHdr);
+                        float  shBand = 1.0 - smoothstep(0.16, 0.92, rL);
+                        float  apW    = apDist * shBand * saturate(g_PostArtA.y * 0.44);
+                        float3 skyAtm = max(lerp(baseFogC, g_SkyZenithAndHum.rgb, 0.48), float3(0.03, 0.06, 0.14));
+                        float  saL    = max(Luminance(skyAtm), 1e-4);
+                        float3 atmHue = skyAtm * (rL * rcp(saL));
+                        lodHdr        = lerp(lodHdr, atmHue * float3(0.82, 0.93, 1.20), apW);
+                    }
 
                     // Shared Physical Atmosphere (Rayleigh + Mie g=0.72 + Alpenglow + Analytical Valley Mist)
                     if (dimIdP == 0u && ((g_Flags & (POST_FLAG_PHYSICAL_ATMO | POST_FLAG_VALLEY_MIST | POST_FLAG_ALPENGLOW)) != 0u)) {

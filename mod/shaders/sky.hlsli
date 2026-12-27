@@ -808,18 +808,21 @@ float3 EvaluateSkyNoCloudsEx(float3 rayDir, float skySteps, float sunsetWarmth) 
         }
     }
 
-    // Smooth radial Mie solar aureole + 22-degree ice halo + solar/lunar glow added AFTER skySteps dithering (zero bullseye rings!)
+    // Smooth radial Mie solar aureole + cold-biome 22-degree ice halo + solar/lunar glow added AFTER skySteps dithering
     skyCol += dayMid * (VdotSM2 * 0.16 * dayT * (1.0 - rain));
 #ifdef VIBRANTPT_TEXEL_KEY_HLSLI
     if (g_SkyOpticsA.z > 0.01 && d.y > 0.0) {
+        uint mPhH, sDmH, aurMH; bool isColdH;
+        UnpackSkyArtFlags(mPhH, sDmH, aurMH, isColdH);
         float haloFade = (1.0 - 0.65 * rain) * smoothstep(0.0, 0.06, d.y) * g_SkyOpticsA.z;
-        if (sunEl > 0.01) {
+        // Gate daytime 22-degree ice-crystal halo strictly to cold/snowy biomes (eliminates rainbow rings in clear warm skies!)
+        if (sunEl > 0.01 && isColdH) {
             float r22    = (cosSun - 0.9272) * 58.0;
             float ring22 = exp(-(r22 * r22));
             float py     = (d.y - sunDir.y) * 14.0;
-            float parhel = ring22 * exp(-(py * py)) * 1.45;
-            float3 haloC = lerp(float3(1.00, 0.88, 0.74), float3(0.84, 0.94, 1.05), saturate((cosSun - 0.915) * 45.0));
-            skyCol += haloC * ((ring22 * 0.11 + parhel * 0.14) * haloFade * smoothstep(0.01, 0.12, sunEl));
+            float parhel = ring22 * exp(-(py * py)) * 1.20;
+            float3 haloC = float3(0.96, 0.97, 1.00);
+            skyCol += haloC * ((ring22 * 0.045 + parhel * 0.065) * haloFade * smoothstep(0.01, 0.12, sunEl));
         } else if (nightF > 0.05) {
             float c1     = (cosSun - 0.985) * 20.0;
             float c2     = (cosSun - 0.950) * 12.0;
