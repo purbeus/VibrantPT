@@ -59,7 +59,7 @@ inline VibrantPtSettings MakeDefaultVibrantPtSettings() {
     s.enableBloom = true;
     s.bloomStrength = 1.2500f;
     s.exposurePct = 1.0500f;
-    s.saturationPct = 1.1500f;
+    s.saturationPct = 1.0400f;
     s.showVersionBadge = true;
     s.debugView = 0;
     s.foliageSssStrength = 1.0000f;

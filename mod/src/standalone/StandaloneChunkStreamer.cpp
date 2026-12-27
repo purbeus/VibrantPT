@@ -2653,21 +2653,29 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
     }
     if (fn == "soul_torch" || fn == "soul_wall_torch" || fn == "soul_lantern" ||
         fn == "soul_campfire") {
-        bool ext = false;
-        if (has("campfire")) {
-            DecodedBlockStates ds{};
-            if (TryReadBlockStatesSafe(blkPtr, ds) && ds.extinguished) ext = true;
+        DecodedBlockStates ds{};
+        const bool hasStates = TryReadBlockStatesSafe(blkPtr, ds);
+        if (has("campfire") && hasStates && ds.extinguished) {
+            return storeAndReturn(LiveLodBlockVisual{});
         }
-        return storeAndReturn(ext ? LiveLodBlockVisual{} : LiveLodBlockVisual{ 115u, 224u, 255u, C, 0u, 14u, 2u });
+        // Hanging soul lanterns (e.g. under airship hulls/gondolas) emit as compact solid glowing blocks!
+        if (fn == "soul_lantern" && hasStates && ds.hanging) {
+            return storeAndReturn(LiveLodBlockVisual{ 115u, 224u, 255u, static_cast<uint8_t>(S | E | C), 0u, 15u, 0u });
+        }
+        return storeAndReturn(LiveLodBlockVisual{ 115u, 224u, 255u, C, 0u, 14u, 2u });
     }
     if (fn == "torch" || fn == "wall_torch" || fn == "lantern" || fn == "campfire") {
-        bool ext = false;
-        if (has("campfire")) {
-            DecodedBlockStates ds{};
-            if (TryReadBlockStatesSafe(blkPtr, ds) && ds.extinguished) ext = true;
+        DecodedBlockStates ds{};
+        const bool hasStates = TryReadBlockStatesSafe(blkPtr, ds);
+        if (has("campfire") && hasStates && ds.extinguished) {
+            return storeAndReturn(LiveLodBlockVisual{});
+        }
+        // Hanging lanterns (e.g. under airship gondolas/rigging) emit as solid glowing blocks so mid-air lights stay intact!
+        if (fn == "lantern" && hasStates && ds.hanging) {
+            return storeAndReturn(LiveLodBlockVisual{ 255u, 196u, 96u, static_cast<uint8_t>(S | E), 0u, 15u, 0u });
         }
         const uint8_t lvl = (fn == "lantern" || fn == "campfire") ? 15u : 14u;
-        return storeAndReturn(ext ? LiveLodBlockVisual{} : LiveLodBlockVisual{ 255u, 186u, 86u, 0u, 0u, lvl, 1u });
+        return storeAndReturn(LiveLodBlockVisual{ 255u, 186u, 86u, 0u, 0u, lvl, 1u });
     }
     // Unreceived client subchunk placeholders (Bedrock 1.26 SubChunkRequestMode):
     // MUST NEVER be treated as solid (136,134,128) cubes! Mark specialKind=4 so CaptureLiveLodChunkSnapshot skips/retries.
@@ -2684,7 +2692,7 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
         fn == "short_grass" || fn == "tall_grass" || fn == "tallgrass" || fn == "fern" ||
         fn == "large_fern" || fn == "deadbush" || fn == "seagrass" || fn == "kelp" ||
         fn == "snow_layer" || fn == "vine" || fn == "glow_lichen" || fn == "rail" ||
-        fn == "redstone_wire" || fn == "carpet" || has("_flower") || fn == "dandelion" ||
+        fn == "redstone_wire" || has("_flower") || fn == "dandelion" ||
         fn == "poppy" || fn == "double_plant" || fn == "sapling" || fn == "sugar_cane" ||
         fn == "reeds" || fn == "wheat" || fn == "carrots" || fn == "potatoes") {
         return storeAndReturn(LiveLodBlockVisual{});
@@ -2756,7 +2764,7 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
     if (has("brick"))    return storeAndReturn(LiveLodBlockVisual{ 150u, 96u, 82u, S, 0u, 0u, 0u });
     if (has("planks") || has("log") || has("wood") || has("oak")) return storeAndReturn(LiveLodBlockVisual{ 162u, 130u, 78u, S, 0u, 0u, 0u });
     if (has("pumpkin")) return storeAndReturn(LiveLodBlockVisual{ 216u, 122u, 24u, S, 0u, 0u, 0u });
-    if (has("terracotta") || has("concrete") || has("wool") || has("glass")) {
+    if (has("terracotta") || has("concrete") || has("wool") || has("carpet") || has("banner") || has("glass")) {
         if (has("white"))      return storeAndReturn(LiveLodBlockVisual{ 226u, 228u, 230u, S, 0u, 0u, 0u });
         if (has("light_gray") || has("silver")) return storeAndReturn(LiveLodBlockVisual{ 154u, 154u, 148u, S, 0u, 0u, 0u });
         if (has("gray"))       return storeAndReturn(LiveLodBlockVisual{ 72u, 76u, 80u, S, 0u, 0u, 0u });
@@ -2788,7 +2796,24 @@ LiveLodBlockVisual ClassifyBlockForLiveLod(const void* blkPtr, const BedrockStru
     if (has("mangrove"))   return storeAndReturn(LiveLodBlockVisual{ 118u, 54u, 48u, S, 0u, 0u, 0u });
     if (has("bamboo"))     return storeAndReturn(LiveLodBlockVisual{ 198u, 178u, 88u, S, 0u, 0u, 0u });
     if (has("jungle"))     return storeAndReturn(LiveLodBlockVisual{ 162u, 118u, 84u, S, 0u, 0u, 0u });
-    const bool isStructuralPartial = has("stairs") || has("slab") || has("fence") || has("trapdoor") || has("door") || has("grate") || has("chain") || has("bars") || (has("wall") && !has("sign") && !has("banner") && !has("torch"));
+    // Airship gondola, engine & rigging detail blocks (non-full structural blocks previously skipped as air)
+    if (has("anvil") || fn == "cauldron" || fn == "hopper") {
+        return storeAndReturn(LiveLodBlockVisual{ 68u, 68u, 72u, S, 0u, 0u, 0u });
+    }
+    if (fn == "bell") {
+        return storeAndReturn(LiveLodBlockVisual{ 238u, 198u, 68u, S, 0u, 0u, 0u });
+    }
+    if (fn == "grindstone") {
+        return storeAndReturn(LiveLodBlockVisual{ 142u, 138u, 132u, S, 0u, 0u, 0u });
+    }
+    if (fn == "lectern" || fn == "composter" || has("chest") || has("sign") || fn == "scaffolding") {
+        if (fn == "ender_chest") return storeAndReturn(LiveLodBlockVisual{ 38u, 48u, 58u, S, 0u, 0u, 0u });
+        return storeAndReturn(LiveLodBlockVisual{ 156u, 122u, 74u, S, 0u, 0u, 0u });
+    }
+    if (fn == "lightning_rod") {
+        return storeAndReturn(LiveLodBlockVisual{ 186u, 108u, 78u, S, 0u, 0u, 0u });
+    }
+    const bool isStructuralPartial = has("stairs") || has("slab") || has("fence") || has("trapdoor") || has("door") || has("grate") || has("chain") || has("bars") || has("wall");
     if (isOpaque || isFull || isStructuralPartial) {
         static std::atomic<uint32_t> sUnknownLogCount{ 0u };
         if (!isStructuralPartial && sUnknownLogCount.fetch_add(1u, std::memory_order_relaxed) < 8u && g_LogFn != nullptr) {
@@ -2943,10 +2968,19 @@ bool TryReadChunk3dBiomeQuartsSafe(
 }
 
 void ApplyLiveBiomeTint(const LiveBiomePalette& pal, uint8_t tintMode, uint8_t& r, uint8_t& g, uint8_t& b) noexcept {
-    if (tintMode == 3u) { r = 97u;  g = 153u; b = 97u;  return; } // spruce
-    if (tintMode == 4u) { r = 128u; g = 167u; b = 85u;  return; } // birch
-    if (tintMode == 1u) { r = pal.gr; g = pal.gg; b = pal.gb; }
-    else if (tintMode == 2u) { r = pal.fr; g = pal.fg; b = pal.fb; }
+    // Multiply biome colormap by vanilla grayscale texture luminance (grass_top ~0.78, oak_leaves ~0.62,
+    // spruce_leaves ~0.58, birch_leaves ~0.66) so live-captured trees & grass match native VibrantPT 1:1!
+    if (tintMode == 3u) { r = 56u;  g = 89u;  b = 56u;  return; } // spruce (97,153,97) * 0.58
+    if (tintMode == 4u) { r = 84u;  g = 110u; b = 56u;  return; } // birch (128,167,85) * 0.66
+    if (tintMode == 1u) {
+        r = static_cast<uint8_t>((static_cast<uint32_t>(pal.gr) * 199u) / 255u);
+        g = static_cast<uint8_t>((static_cast<uint32_t>(pal.gg) * 199u) / 255u);
+        b = static_cast<uint8_t>((static_cast<uint32_t>(pal.gb) * 199u) / 255u);
+    } else if (tintMode == 2u) {
+        r = static_cast<uint8_t>((static_cast<uint32_t>(pal.fr) * 158u) / 255u);
+        g = static_cast<uint8_t>((static_cast<uint32_t>(pal.fg) * 158u) / 255u);
+        b = static_cast<uint8_t>((static_cast<uint32_t>(pal.fb) * 158u) / 255u);
+    }
 }
 
 bool CaptureLiveLodChunkSnapshot(
@@ -3182,7 +3216,7 @@ bool CaptureLiveLodChunkSnapshot(
                 const uint32_t availForCol   = (outSnap.spanCount + remainingCols < BEDROCK_LOD_LIVE_MAX_SPANS)
                     ? (BEDROCK_LOD_LIVE_MAX_SPANS - outSnap.spanCount - remainingCols)
                     : 1u;
-                const uint32_t maxKeep = std::min<uint32_t>(colSpanCount, std::min<uint32_t>((dimId == 0) ? 6u : 8u, availForCol));
+                const uint32_t maxKeep = std::min<uint32_t>(colSpanCount, std::min<uint32_t>((dimId == 0) ? 10u : 8u, availForCol));
                 for (uint32_t si = 0u; si < maxKeep && outSnap.spanCount < BEDROCK_LOD_LIVE_MAX_SPANS; ++si) {
                     outSnap.spans[outSnap.spanCount++] = colSpans[si];
                 }
@@ -3516,7 +3550,11 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                         }
                     }
                 }
-                for (int r = 0; r <= 8; ++r) {
+                const int lodSpiralR = std::clamp(
+                    static_cast<int>(std::ceil(g_DetectedNativeChunks.load(std::memory_order_relaxed))) + 1,
+                    8, 16
+                );
+                for (int r = 0; r <= lodSpiralR; ++r) {
                     for (int dx = -r; dx <= r; ++dx) {
                         for (int dz = -r; dz <= r; ++dz) {
                             if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
@@ -3700,23 +3738,22 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                     LiveBiomePalette camQ[16]{};
                     if (TryReadChunk3dBiomeQuartsSafe(camLc.get(), mStructs, std::clamp(camCy * 16, -64, 319), camQ)) {
                         const LiveBiomePalette& refP = camQ[5];
-                        auto encodeShift24 = [](uint32_t liveRgb, uint8_t refR, uint8_t refG, uint8_t refB) noexcept -> uint32_t {
-                            if (liveRgb == 0u || refG < 24u) return 0u;
+                        auto encodeShift24 = [](uint32_t liveRgb, float refR, float refG, float refB) noexcept -> uint32_t {
+                            if (liveRgb == 0u || refG < 18.0f) return 0u;
                             const float lr = static_cast<float>((liveRgb >> 16u) & 0xFFu);
                             const float lg = static_cast<float>((liveRgb >> 8u)  & 0xFFu);
                             const float lb = static_cast<float>( liveRgb         & 0xFFu);
-                            const float dr = std::fabs(lr - static_cast<float>(refR)) +
-                                             std::fabs(lg - static_cast<float>(refG)) +
-                                             std::fabs(lb - static_cast<float>(refB));
-                            if (dr <= 26.0f) return 0u;
+                            const float dr = std::fabs(lr - refR) + std::fabs(lg - refG) + std::fabs(lb - refB);
+                            if (dr <= 22.0f) return 0u;
                             auto enc = [](float num, float den) noexcept -> uint32_t {
-                                const float mul = std::clamp(num / std::max(den, 24.0f), 0.55f, 1.65f);
+                                const float mul = std::clamp(num / std::max(den, 18.0f), 0.65f, 1.35f);
                                 return static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround((mul - 0.50f) * 200.0f)), 1, 255));
                             };
-                            return (enc(lr, static_cast<float>(refR)) << 16u) | (enc(lg, static_cast<float>(refG)) << 8u) | enc(lb, static_cast<float>(refB));
+                            return (enc(lr, refR) << 16u) | (enc(lg, refG) << 8u) | enc(lb, refB);
                         };
-                        const uint32_t gSh = encodeShift24(liveG, refP.gr, refP.gg, refP.gb);
-                        const uint32_t fSh = encodeShift24(liveF, refP.fr, refP.fg, refP.fb);
+                        // Compare against textured vanilla reference (grass_top ~0.78, leaves ~0.62) to match ApplyLiveBiomeTint 1:1
+                        const uint32_t gSh = encodeShift24(liveG, refP.gr * 0.78f, refP.gg * 0.78f, refP.gb * 0.78f);
+                        const uint32_t fSh = encodeShift24(liveF, refP.fr * 0.62f, refP.fg * 0.62f, refP.fb * 0.62f);
                         dxr::RenderDragonUnpackPass::SetLivePackShiftRgb24(gSh, fSh);
                         const uint64_t curRecapEpoch = mLastWorldResetEpoch + 1ull;
                         if (mLastLivePackRecapEpoch != curRecapEpoch && (gSh != 0u || fSh != 0u)) {

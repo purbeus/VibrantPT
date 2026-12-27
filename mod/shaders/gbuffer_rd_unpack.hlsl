@@ -493,7 +493,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             g_PackStats.InterlockedAdd(4u,  sRgb.g);
             g_PackStats.InterlockedAdd(8u,  sRgb.b);
             g_PackStats.InterlockedAdd(12u, 1u);
-        } else if (blkClass == 1u && (c0.r + c0.g + c0.b) > 0.15) {
+        } else if (blkClass == 1u && (c0.r + c0.g + c0.b) > 0.15 && (c0.r + c0.g + c0.b) < 2.05 &&
+                   c0.g >= c0.r * 0.80 && c0.g >= c0.b * 0.95) {
+            // Filter out bright yellow/red/white flowers so the foliage sampler reflects true green leaf canopies
             uint3 sRgb = uint3(round(saturate(c0.rgb) * 255.0));
             g_PackStats.InterlockedAdd(16u, sRgb.r);
             g_PackStats.InterlockedAdd(20u, sRgb.g);
