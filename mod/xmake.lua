@@ -187,5 +187,5 @@ target("VibrantPT")
 
     add_headerfiles("src/**.h", "src/**.hpp")
     add_files("src/**.cpp")
-    add_includedirs("src", "../build/generated/dxil")
+    add_includedirs("../build/generated/dxil", "src")
 target_end()

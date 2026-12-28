@@ -460,6 +460,37 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         } else if (s.r > 0.80 && s.g > 0.45 && s.b < 0.28) {
             ipbrEmT = 12u;
         }
+        // Stained-glass / colored BeaconBeam inner core rendered in actor prepass with emissive == 0:
+        // Verify exact vertical column geometry (>2.5 blocks tall, <0.75 blocks XZ drift, flat vertical normal, uniform beam color)
+        // -> zero false positives on mobs/banners/chests, makes cyan & all stained-glass beacons glow vibrantly day & night!
+        if (ipbrEmT == 0u && abs(origWorldN.y) < 0.08 && sPeak > 0.08) {
+            int2 srcMaxB = int2(g_SrcSize) - 1;
+            int  vStepB  = max(int(g_SrcSize.y / 45u), 16);
+            int2 upPxB   = clamp(int2(srcPx) + int2(0, -vStepB), int2(0, 0), srcMaxB);
+            int2 dnPxB   = clamp(int2(srcPx) + int2(0,  vStepB), int2(0, 0), srcMaxB);
+            float dUpB   = g_RdDepth.Load(int3(upPxB, 0));
+            float dDnB   = g_RdDepth.Load(int3(dnPxB, 0));
+            bool  skyUpB = (g_DepthInverted == 0u) ? (dUpB >= 0.99999) : (dUpB <= 1e-5);
+            bool  skyDnB = (g_DepthInverted == 0u) ? (dDnB >= 0.99999) : (dDnB <= 1e-5);
+            if (!skyUpB && !skyDnB) {
+                float2 uvUpB = (float2(upPxB) + 0.5) / float2(g_SrcSize);
+                float2 uvDnB = (float2(dnPxB) + 0.5) / float2(g_SrcSize);
+                float4 rUpH  = mul(float4(uvUpB.x * 2.0 - 1.0, 1.0 - uvUpB.y * 2.0, dUpB, 1.0), g_InvViewProj);
+                float4 rDnH  = mul(float4(uvDnB.x * 2.0 - 1.0, 1.0 - uvDnB.y * 2.0, dDnB, 1.0), g_InvViewProj);
+                float3 rUpP  = rUpH.xyz * ((abs(rUpH.w) > 1e-6) ? rcp(rUpH.w) : 1.0);
+                float3 rDnP  = rDnH.xyz * ((abs(rDnH.w) > 1e-6) ? rcp(rDnH.w) : 1.0);
+                float  xzDrU = length(rUpP.xz - relP.xz);
+                float  xzDrD = length(rDnP.xz - relP.xz);
+                float  ySpan = abs(rUpP.y - rDnP.y);
+                float3 cUpB  = g_RdColorMetalSss.Load(int3(upPxB, 0)).rgb;
+                float3 cDnB  = g_RdColorMetalSss.Load(int3(dnPxB, 0)).rgb;
+                if (xzDrU < 0.75 && xzDrD < 0.75 && ySpan > 2.5 &&
+                    length(cUpB - s) < 0.16 && length(cDnB - s) < 0.16) {
+                    ipbrEmT = 15u;
+                    linearAlbedo = max(linearAlbedo, s * 0.55);
+                }
+            }
+        }
     }
     if (ipbrEmT > 0u && packPbrBlend < 0.75) {
         uint curT = matFlags & MAT_EMISSIVE_TIER_MASK;

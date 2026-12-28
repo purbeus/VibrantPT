@@ -1206,14 +1206,14 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                         float nearBeaconW = (!isActorFwd && !isPortalFwd && excessPeak > 0.24 && hdrPeak > prePeak + 0.24)
                             ? smoothstep(1.20, 2.50, hdrPeak)
                             : 0.0;
-                        // A4/B6.3: Distant & Daytime BeaconBeam HDR core over sky/clouds/terrain —
-                        // catches BOTH additive beams over dark sky AND 0.20x-pre-exposed alpha-blended beams that
-                        // darken bright daytime white clouds (hdr < preF), while rejecting wide horizontal clouds!
+                        // A4/B6.3: Distant, Daytime & Stained-Glass BeaconBeam HDR core over sky/clouds/terrain —
+                        // catches additive beams over dark sky AND 0.20x alpha-blended / tinted beams that darken
+                        // bright clouds or aurora (hdr < preF), while rejecting wide horizontal clouds!
                         float farBeaconW = 0.0;
-                        if (!isActorFwd && !isPortalFwd && excessPeak > 0.020) {
-                            if (isSkyDepth && addPeak > 0.12 && hdrPeak > prePeak * 1.35 + 0.10) {
+                        if (!isPortalFwd && excessPeak > 0.020) {
+                            if (!isActorFwd && isSkyDepth && addPeak > 0.12 && hdrPeak > prePeak * 1.35 + 0.10) {
                                 farBeaconW = smoothstep(0.12, 0.42, addPeak);
-                            } else {
+                            } else if (!isActorFwd || (isSkyDepth && hdrLum < preLum)) {
                                 // Signed-abs narrow vertical beam check (tests both hOffB and 2*hOffB for twin beams!)
                                 int2 szMaxB = int2(g_OutSize) - 1;
                                 int  hOffB  = max(int(g_OutSize.x / 100u), 16);
@@ -1433,11 +1433,10 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
 
                 float  farZ      = (g_DepthInverted != 0u) ? 0.001 : 0.999;
                 float3 rayDirP   = normalize(ReconstructRelPos(sampleUv, farZ));
-                float  lodDistXZ = length(rayDirP.xz) * lodDist;
-                float  innerClip = max(fadeStart - 16.0, 32.0);
-                // Strict hardware-depth handoff: native chunks ALWAYS win 100% (0% LOD-over-real-chunk overwrite),
-                // and near-camera LODs are already clipped in PSLodTerrain before depth write + feathered cleanly at innerClipXZ!
-                float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(innerClip, innerClip + 12.0, lodDistXZ) : 0.0;
+                // Strict hardware-depth handoff + exact per-chunk/per-subchunk live native mask in PSLodTerrain:
+                // native chunks ALWAYS win 100%, and PSLodTerrain already clips every loaded native chunk/subchunk
+                // before Reverse-Z depth write -> ZERO circular Realms void moat, ZERO near-camera invisible LODs!
+                float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(1.5, 3.0, lodDist) : 0.0;
 
                 if (lodWeight > 0.001) {
                     float4 lodTap       = g_LodColor.Load(int3(px, 0));
