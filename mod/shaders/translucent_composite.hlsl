@@ -59,8 +59,10 @@ bool TraceLodWaterReflection(float3 startWorld, float3 R, float3 skyBg, out floa
     if (cTapPt.a < 0.05 || cTapPt.a > 0.90) return false; // Empty or distant water surface -> let sky reflect cleanly
     float4 cTap = g_LodColorClipmap.SampleLevel(g_LinearClamp, hitUv, 0);
 
-    // 2-tap finite-difference slope normal from 512x512 heightfield clipmap for true directional mountain shading
-    const float hStepUv = 1.0 / 512.0;
+    // 2-tap finite-difference slope normal from dynamic-resolution heightfield clipmap (512^2 or 1024^2)
+    uint clipW = 512u, clipH = 512u;
+    g_LodHeightClipmap.GetDimensions(clipW, clipH);
+    const float hStepUv   = rcp(max(float(clipW), 256.0));
     const float texBlocks = clipSize * hStepUv;
     float hC = g_LodHeightClipmap.SampleLevel(g_LinearClamp, hitUv, 0) * 1023.0;
     float hX = g_LodHeightClipmap.SampleLevel(g_LinearClamp, clamp(hitUv + float2(hStepUv, 0.0), 0.002, 0.998), 0) * 1023.0;

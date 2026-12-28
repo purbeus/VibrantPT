@@ -194,205 +194,6 @@ float3 EvalDirectionalLodFogColor(float3 baseFogCol, float3 rayDirP, uint dimIdP
     return max(fogCol, 0.0);
 }
 
-// Quintic C2 value noise for smooth organic SSR water normal perturbation (0 extra VRAM)
-float SsrHash2(float2 cell) {
-    int2 ic = int2(floor(cell));
-    uint h  = uint(ic.x * 374761393) ^ uint(ic.y * 668265263) ^ 0x9E3779B9u;
-    h       = (h ^ (h >> 13u)) * 1274126177u;
-    return float((h ^ (h >> 16u)) & 0xFFFFu) * (1.0 / 65535.0);
-}
-float SsrNoise2D(float2 p) {
-    float2 i = floor(p);
-    float2 f = p - i;
-    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    return lerp(lerp(SsrHash2(i), SsrHash2(i + float2(1.0, 0.0)), u.x),
-                lerp(SsrHash2(i + float2(0.0, 1.0)), SsrHash2(i + float2(1.0, 1.0)), u.x), u.y);
-}
-float2 SsrWaveGrad(float2 p, float eps) {
-    float hC = SsrNoise2D(p);
-    return float2(SsrNoise2D(p + float2(eps, 0.0)) - hC, SsrNoise2D(p + float2(0.0, eps)) - hC) * rcp(eps);
-}
-
-// Full-Resolution Hybrid Screen-Space Reflection (SSR) for BedrockLOD Water (0 MB extra VRAM!)
-// Reflects exact crisp 1-block grey cliff faces, windmills, giant trees, autumn forests, airships,
-// AND VibrantPT's real 3D volumetric pixel-art clouds directly onto LOD water, falling back cleanly
-// to the clipmap reflection only when the reflected ray exits the screen or goes behind an occluder!
-bool TraceLodWaterSsr(
-    float3 waterRel,
-    float3 waterWorld,
-    float3 rayDirP,
-    float  lodDist,
-    float  maxDist,
-    float3 baseFogC,
-    float  fogStart,
-    bool   hasNatGbD,
-    float2 fragCoord,
-    out float3 outSsrCol,
-    out float  outSsrWeight,
-    out float  outFresnel
-) {
-    outSsrCol    = float3(0.0, 0.0, 0.0);
-    outSsrWeight = 0.0;
-    float3 V     = -rayDirP;
-    float  rain  = saturate(g_SunDirAndRain.w);
-
-    // Subtle organic wave normal matching lod_terrain.hlsl (attenuates cleanly at distance & steep overhead angles)
-    float3 wN = float3(0.0, 1.0, 0.0);
-    float  wAtt = (1.0 - smoothstep(140.0, 560.0, lodDist)) * (1.0 - 0.35 * rain);
-    if (wAtt > 0.01) {
-        float2 wt   = waterWorld.xz - floor(waterWorld.xz * (1.0 / 256.0)) * 256.0;
-        float  tW   = g_CamUp.w * 1.15;
-        float2 p0   = float2(wt.x * 0.145 + wt.y * 0.085, -wt.x * 0.085 + wt.y * 0.145) + float2(tW * 0.22, -tW * 0.16);
-        float2 g0   = SsrWaveGrad(p0, 0.14);
-        float2 p1   = float2(wt.x * 0.42 - wt.y * 0.26, wt.x * 0.26 + wt.y * 0.42) + float2(-tW * 0.46, tW * 0.34);
-        float2 g1   = SsrWaveGrad(p1, 0.16);
-        float2 grad = float2(g0.x * 0.86 - g0.y * 0.51, g0.x * 0.51 + g0.y * 0.86) * 0.42
-                    + float2(g1.x * 0.85 + g1.y * 0.53, -g1.x * 0.53 + g1.y * 0.85) * (0.48 * (1.0 - smoothstep(110.0, 300.0, lodDist)));
-        float amp   = 0.032 * wAtt;
-        wN          = normalize(float3(grad.x * amp, 1.0, grad.y * amp));
-    }
-
-    float omvW = saturate(1.0 - saturate(dot(wN, V)));
-    float omv2 = omvW * omvW;
-    float waterReflScale = (g_PostArtB.w > 0.001) ? saturate(g_PostArtB.w) : 1.0;
-    outFresnel = saturate((0.02 + 0.98 * (omv2 * omv2 * omvW) + (omv2 * omv2) * 0.22) * waterReflScale);
-
-    float3 R = reflect(rayDirP, wN);
-    if (R.y < 0.005) {
-        R = normalize(float3(R.x, 0.005, R.z));
-    }
-
-    bool   yDown  = (g_Flags & POST_FLAG_D3D12_Y_DOWN) != 0u;
-    float  xi     = frac(52.9829189 * frac(dot(fragCoord + float2(29.0, 53.0), float2(0.06711056, 0.00583715))));
-    float  tMax   = min(maxDist * 0.85, 1280.0);
-    float  tPrev  = 0.0;
-    float  tHit   = 0.0;
-    float2 hitUv  = float2(0.0, 0.0);
-    bool   hitGeo = false;
-    bool   hitNat = false;
-
-    // Distance-adaptive exponential screen-space steps + 3-step binary refinement (14 steps far ocean, 20 steps near/mid)
-    uint  ssrSteps = (lodDist > 640.0) ? 14u : 20u;
-    float invSteps = rcp(float(ssrSteps));
-    [loop] for (uint si = 0u; si < ssrSteps; ++si) {
-        float u = (float(si) + 0.35 + 0.65 * xi) * invSteps;
-        float t = 3.5 + (tMax - 3.5) * (u * u * 0.78 + u * 0.22);
-        float3 pRel = waterRel + R * t;
-        float4 clip = mul(float4(pRel, 1.0), g_ViewProj);
-        if (clip.w <= 0.1) break;
-        float2 ndc = clip.xy * rcp(clip.w);
-        float2 suv = float2(ndc.x * 0.5 + 0.5, yDown ? (0.5 - ndc.y * 0.5) : (ndc.y * 0.5 + 0.5));
-        if (!all(suv > 0.004) || !all(suv < 0.996)) break;
-
-        int2  spx      = UvToOutPx(suv);
-        float natD     = hasNatGbD ? g_NativeDepth.Load(int3(spx, 0)) : g_Depth0.SampleLevel(g_PointClamp, suv, 0);
-        bool  isNatSky = IsFarSkyDepth(natD);
-        float natLin   = isNatSky ? 1e6 : length(ReconstructRelPos(suv, natD));
-        float lodLin   = g_LodDepth.Load(int3(spx, 0));
-        bool  hasLodH  = (lodLin > 1.0);
-        float sceneLin = hasLodH ? min(natLin, lodLin) : natLin;
-        if (sceneLin > 5e5) { tPrev = t; continue; }
-
-        bool  isNatH = (!isNatSky && natLin <= sceneLin + 0.5);
-        // Reject water-on-water self-intersections
-        if (!isNatH && g_LodColor.Load(int3(spx, 0)).a < 0.75) { tPrev = t; continue; }
-        if (isNatH && g_GbufSize.x > 1u && g_GbufSize.y > 1u) {
-            uint pfH = uint(round(g_Color1.Load(int3(UvToGbufPx(suv), 0)).a * 255.0));
-            if ((pfH & MAT_FLAG_WATER_TRANSMISSIVE) != 0u) { tPrev = t; continue; }
-        }
-
-        float rayLin = length(pRel);
-        float err    = rayLin - sceneLin;
-        float thick  = max(t * 0.24, 14.0);
-        if (err > 0.0 && err < thick) {
-            // Confirm hit surface actually stands above the water plane (prevents foreground terrain leaking under water)
-            float3 sceneDir = normalize(pRel);
-            float  hitY     = g_CamPos.y + sceneDir.y * sceneLin;
-            if (hitY >= waterWorld.y - 1.2) {
-                tHit   = t;
-                hitUv  = suv;
-                hitGeo = true;
-                hitNat = isNatH;
-                break;
-            }
-        }
-        tPrev = t;
-    }
-
-    if (hitGeo) {
-        // 3-step binary refinement for crisp voxel-accurate cliff & tree silhouettes
-        float tLo = tPrev;
-        float tHi = tHit;
-        [unroll] for (uint bi = 0u; bi < 3u; ++bi) {
-            float  tM   = 0.5 * (tLo + tHi);
-            float3 pM   = waterRel + R * tM;
-            float4 clM  = mul(float4(pM, 1.0), g_ViewProj);
-            if (clM.w <= 0.1) break;
-            float2 ndM  = clM.xy * rcp(clM.w);
-            float2 uvM  = float2(ndM.x * 0.5 + 0.5, yDown ? (0.5 - ndM.y * 0.5) : (ndM.y * 0.5 + 0.5));
-            if (!all(uvM > 0.004) || !all(uvM < 0.996)) break;
-            int2   pxM  = UvToOutPx(uvM);
-            float  nDM  = hasNatGbD ? g_NativeDepth.Load(int3(pxM, 0)) : g_Depth0.SampleLevel(g_PointClamp, uvM, 0);
-            bool   nsM  = IsFarSkyDepth(nDM);
-            float  nLM  = nsM ? 1e6 : length(ReconstructRelPos(uvM, nDM));
-            float  lLM  = g_LodDepth.Load(int3(pxM, 0));
-            float  sLM  = (lLM > 1.0) ? min(nLM, lLM) : nLM;
-            bool   inM  = (!nsM && nLM <= sLM + 0.5);
-            if (sLM < 5e5 && length(pM) >= sLM && (inM || g_LodColor.Load(int3(pxM, 0)).a >= 0.75)) {
-                tHi    = tM;
-                hitUv  = uvM;
-                hitNat = inM;
-            } else {
-                tLo    = tM;
-            }
-        }
-
-        int2 hitPx = UvToOutPx(hitUv);
-        float3 reflCol;
-        if (hitNat) {
-            // Exact VibrantPT path-traced native geometry (windmills, giant tree, autumn foliage, airships, beacons!)
-            reflCol = max(g_Color0.SampleLevel(g_LinearClamp, hitUv, 0).rgb, 0.0);
-        } else {
-            // Exact full-resolution BedrockLOD geometry (crisp grey rocky cliff walls, trees, silhouettes!)
-            reflCol = max(g_LodColor.Load(int3(hitPx, 0)).rgb, 0.0);
-            float  hitLodD = max(g_LodDepth.Load(int3(hitPx, 0)), lodDist);
-            float3 hitDir  = normalize(waterRel + R * tHi);
-            float3 fogH    = EvalDirectionalLodFogColor(baseFogC, hitDir, 0u);
-            float  fogTH   = clamp(1.0 - exp(-max(hitLodD - fogStart, 0.0) * max(g_LodParams.w, 0.0)), 0.0, 0.85);
-            reflCol        = lerp(reflCol, fogH, fogTH);
-        }
-
-        // Smooth edge vignette + reflection distance fade
-        float2 eDist = min(hitUv, 1.0 - hitUv);
-        float  edgeW = smoothstep(0.005, 0.075, min(eDist.x, eDist.y));
-        float  distW = 1.0 - smoothstep(tMax * 0.72, tMax, tHi);
-        outSsrCol    = reflCol;
-        outSsrWeight = edgeW * distW * 0.96;
-        return (outSsrWeight > 0.01);
-    }
-
-    // No geometry hit -> sample EXACT on-screen sky & 3D volumetric pixel-art clouds from g_Color0!
-    float4 skyClip = mul(float4(R * 2000.0, 1.0), g_ViewProj);
-    if (skyClip.w > 0.1) {
-        float2 skyNdc = skyClip.xy * rcp(skyClip.w);
-        float2 skyUv  = float2(skyNdc.x * 0.5 + 0.5, yDown ? (0.5 - skyNdc.y * 0.5) : (skyNdc.y * 0.5 + 0.5));
-        if (all(skyUv > 0.008) && all(skyUv < 0.992)) {
-            int2  skyPx   = UvToOutPx(skyUv);
-            float skyNatD = hasNatGbD ? g_NativeDepth.Load(int3(skyPx, 0)) : g_Depth0.SampleLevel(g_PointClamp, skyUv, 0);
-            float skyLodD = g_LodDepth.Load(int3(skyPx, 0));
-            if (IsFarSkyDepth(skyNatD) && skyLodD <= 1.0) {
-                float2 eDist = min(skyUv, 1.0 - skyUv);
-                float  edgeW = smoothstep(0.008, 0.095, min(eDist.x, eDist.y));
-                outSsrCol    = max(g_Color0.SampleLevel(g_LinearClamp, skyUv, 0).rgb, 0.0);
-                outSsrWeight = edgeW * 0.78;
-                outFresnel   = min(outFresnel, 0.58 * waterReflScale);
-                return (outSsrWeight > 0.01);
-            }
-        }
-    }
-    return false;
-}
-
 float3 ApplyTexelSnapAndNormalRelief(float2 uv, float3 hdrHere) {
     if (g_GbufSize.x <= 1u || g_GbufSize.y <= 1u) {
         return hdrHere;
@@ -1405,35 +1206,40 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                         float nearBeaconW = (!isActorFwd && !isPortalFwd && excessPeak > 0.24 && hdrPeak > prePeak + 0.24)
                             ? smoothstep(1.20, 2.50, hdrPeak)
                             : 0.0;
-                        // A4/B6.3: Distant BeaconBeam HDR core over opaqueDepth==1.0 (sky/LOD) — catches full-height narrow
-                        // vertical sub-pixel beams against dark night sky & clouds while rejecting wide horizontal clouds!
+                        // A4/B6.3: Distant & Daytime BeaconBeam HDR core over sky/clouds/terrain —
+                        // catches BOTH additive beams over dark sky AND 0.20x-pre-exposed alpha-blended beams that
+                        // darken bright daytime white clouds (hdr < preF), while rejecting wide horizontal clouds!
                         float farBeaconW = 0.0;
                         if (!isActorFwd && !isPortalFwd && excessPeak > 0.020) {
                             if (isSkyDepth && addPeak > 0.12 && hdrPeak > prePeak * 1.35 + 0.10) {
                                 farBeaconW = smoothstep(0.12, 0.42, addPeak);
-                            } else if (isSkyDepth || (addPeak > 0.04 && hdrPeak > prePeak * 1.15 + 0.04)) {
-                                // Signed-abs narrow vertical beam check (catches mid & far beams over night sky, sunrise & horizon haze!)
+                            } else {
+                                // Signed-abs narrow vertical beam check (tests both hOffB and 2*hOffB for twin beams!)
                                 int2 szMaxB = int2(g_OutSize) - 1;
                                 int  hOffB  = max(int(g_OutSize.x / 100u), 16);
                                 int  vOffB  = max(int(g_OutSize.y / 120u), 10);
                                 float2 invSB = rcp(max(float2(g_OutSize), float2(1.0, 1.0)));
-                                int2 lPxB = clamp(int2(px) + int2(-hOffB, 0), int2(0, 0), szMaxB);
-                                int2 rPxB = clamp(int2(px) + int2( hOffB, 0), int2(0, 0), szMaxB);
-                                int2 uPxB = clamp(int2(px) + int2(0, -vOffB), int2(0, 0), szMaxB);
-                                int2 dPxB = clamp(int2(px) + int2(0,  vOffB), int2(0, 0), szMaxB);
-                                float3 lAddB = abs(g_SrcColor5.Load(int3(lPxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(lPxB) + 0.5) * invSB, 0).rgb);
-                                float3 rAddB = abs(g_SrcColor5.Load(int3(rPxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(rPxB) + 0.5) * invSB, 0).rgb);
-                                float3 uAddB = abs(g_SrcColor5.Load(int3(uPxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(uPxB) + 0.5) * invSB, 0).rgb);
-                                float3 dAddB = abs(g_SrcColor5.Load(int3(dPxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(dPxB) + 0.5) * invSB, 0).rgb);
-                                float  lPkB  = max(lAddB.r, max(lAddB.g, lAddB.b));
-                                float  rPkB  = max(rAddB.r, max(rAddB.g, rAddB.b));
-                                float  uPkB  = max(uAddB.r, max(uAddB.g, uAddB.b));
-                                float  dPkB  = max(dAddB.r, max(dAddB.g, dAddB.b));
-                                float  cAbs  = max(abs(fwdSigned.r), max(abs(fwdSigned.g), abs(fwdSigned.b)));
-                                float  hThr  = isSkyDepth ? 0.35 : 0.28;
-                                float  vThr  = isSkyDepth ? 0.25 : 0.35;
+                                int2 lPxB  = clamp(int2(px) + int2(-hOffB, 0), int2(0, 0), szMaxB);
+                                int2 rPxB  = clamp(int2(px) + int2( hOffB, 0), int2(0, 0), szMaxB);
+                                int2 l2PxB = clamp(int2(px) + int2(-hOffB * 2, 0), int2(0, 0), szMaxB);
+                                int2 r2PxB = clamp(int2(px) + int2( hOffB * 2, 0), int2(0, 0), szMaxB);
+                                int2 uPxB  = clamp(int2(px) + int2(0, -vOffB), int2(0, 0), szMaxB);
+                                int2 dPxB  = clamp(int2(px) + int2(0,  vOffB), int2(0, 0), szMaxB);
+                                float3 lAddB  = abs(g_SrcColor5.Load(int3(lPxB,  0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(lPxB)  + 0.5) * invSB, 0).rgb);
+                                float3 rAddB  = abs(g_SrcColor5.Load(int3(rPxB,  0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(rPxB)  + 0.5) * invSB, 0).rgb);
+                                float3 l2AddB = abs(g_SrcColor5.Load(int3(l2PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(l2PxB) + 0.5) * invSB, 0).rgb);
+                                float3 r2AddB = abs(g_SrcColor5.Load(int3(r2PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(r2PxB) + 0.5) * invSB, 0).rgb);
+                                float3 uAddB  = abs(g_SrcColor5.Load(int3(uPxB,  0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(uPxB)  + 0.5) * invSB, 0).rgb);
+                                float3 dAddB  = abs(g_SrcColor5.Load(int3(dPxB,  0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(dPxB)  + 0.5) * invSB, 0).rgb);
+                                float  lPkB   = min(max(lAddB.r,  max(lAddB.g,  lAddB.b)),  max(l2AddB.r, max(l2AddB.g, l2AddB.b)));
+                                float  rPkB   = min(max(rAddB.r,  max(rAddB.g,  rAddB.b)),  max(r2AddB.r, max(r2AddB.g, r2AddB.b)));
+                                float  uPkB   = max(uAddB.r, max(uAddB.g, uAddB.b));
+                                float  dPkB   = max(dAddB.r, max(dAddB.g, dAddB.b));
+                                float  cAbs   = max(abs(fwdSigned.r), max(abs(fwdSigned.g), abs(fwdSigned.b)));
+                                float  hThr   = isSkyDepth ? 0.42 : 0.28;
+                                float  vThr   = isSkyDepth ? 0.22 : 0.38;
                                 if (min(lPkB, rPkB) < cAbs * hThr && max(uPkB, dPkB) > cAbs * vThr) {
-                                    farBeaconW = smoothstep(0.020, 0.10, cAbs);
+                                    farBeaconW = smoothstep(0.018, 0.085, cAbs);
                                 }
                             }
                         }
@@ -1542,12 +1348,16 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                             }
                             float3 normalFwdCol  = lerp(smokeCol, opaqueCol, opaqueFwdW);
                             float3 nearBeaconCol = hdr * ((hdrPeak > 5.5) ? ((5.5 + (hdrPeak - 5.5) * 0.25) * rcp(hdrPeak)) : 1.0);
-                            // Preserve luminous cyan-white HDR core on distant night & sunrise beacons (never dim or turn charcoal over bright sky!)
+                            // Preserve luminous cyan-white HDR core on distant night & daytime beacons:
+                            // Recover darkened 0.20x alpha-blended beams over bright daytime white clouds (hdr < preF)
+                            // so beacon beams NEVER turn solid dark charcoal/black against clouds or bright sky!
                             float3 farBoostAdd   = fwdAdd * lerp(6.50, 1.85, dayFwdW);
                             float  farAddL       = Luminance(farBoostAdd);
                             if (farBeaconW > 0.05 && farAddL < 0.85) {
-                                float3 beamTint = (farAddL > 1e-4) ? (farBoostAdd * rcp(farAddL)) : normalize(max(hdr, float3(0.45, 0.62, 0.72)));
-                                farBoostAdd = beamTint * lerp(0.95, 0.55, dayFwdW);
+                                float3 recBeam  = (hdrLum < preLum) ? max(hdr * 3.8, float3(0.45, 0.72, 0.92)) : max(hdr, float3(0.45, 0.68, 0.88));
+                                float  recPeak  = max(recBeam.r, max(recBeam.g, recBeam.b));
+                                float3 beamTint = (farAddL > 1e-4) ? (farBoostAdd * rcp(farAddL)) : (recBeam * rcp(max(recPeak, 1e-4)));
+                                farBoostAdd     = beamTint * lerp(1.15, 0.95, dayFwdW);
                             }
                             float3 farRawCol     = preF + farBoostAdd;
                             float  farPeak       = max(farRawCol.r, max(farRawCol.g, farRawCol.b));
@@ -1557,7 +1367,9 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                             float3 beaconCol     = max(preF + max(beaconCore - preF, 0.0), max(beaconCore, preF));
                             savedBeaconCol       = beaconCol;
                             savedBeaconAdd       = max(beaconCol - preF, 0.0);
-                            hdr = lerp(normalFwdCol, beaconCol, beaconW);
+                            // Blend from preF on sky/darkened pixels so anti-aliased beam edges never mix in darkened opaqueCol!
+                            float3 beaconBase    = (isSkyDepth || hdrLum < preLum) ? preF : normalFwdCol;
+                            hdr = lerp(beaconBase, beaconCol, beaconW);
                         }
                     }
                 }
@@ -1619,9 +1431,13 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                 bool   isGlassOverL = (c7Lod.a > 0.44 && c7Lod.a <= 0.88);
                 bool   isBlockLodC7 = (c7Lod.a > 0.37 && c7Lod.a <= 0.44) || (c7Lod.a > 0.88); // Copper grate or Nether portal
 
-                // Strict hardware-depth handoff: native chunks ALWAYS win 100% (0% LOD-over-real-chunk overwrite
-                // or checkerboard at any render distance!), while empty sky fills with BedrockLOD beyond 8..14m near-clip.
-                float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(8.0, 14.0, lodDist) : 0.0;
+                float  farZ      = (g_DepthInverted != 0u) ? 0.001 : 0.999;
+                float3 rayDirP   = normalize(ReconstructRelPos(sampleUv, farZ));
+                float  lodDistXZ = length(rayDirP.xz) * lodDist;
+                float  innerClip = max(fadeStart - 16.0, 32.0);
+                // Strict hardware-depth handoff: native chunks ALWAYS win 100% (0% LOD-over-real-chunk overwrite),
+                // and near-camera LODs are already clipped in PSLodTerrain before depth write + feathered cleanly at innerClipXZ!
+                float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(innerClip, innerClip + 12.0, lodDistXZ) : 0.0;
 
                 if (lodWeight > 0.001) {
                     float4 lodTap       = g_LodColor.Load(int3(px, 0));
@@ -1630,37 +1446,15 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                     bool   isLodEm      = (lodTap.a > 1.25);
                     bool   isLodLitPool = (lodTap.a > 1.08 && !isLodEm);
                     float  fogStart     = max(g_LodFogColor.a, 16.0);
-                    float  horT     = smoothstep(maxDist * 0.76, maxDist, lodDist);
-                    float  farZ     = (g_DepthInverted != 0u) ? 0.001 : 0.999;
-                    float3 rayDirP  = normalize(ReconstructRelPos(sampleUv, farZ));
-                    float3 lodWorld = g_CamPos.xyz + rayDirP * lodDist;
-                    uint   dimIdP   = uint(round(max(g_PostArtC.w, 0.0)));
+                    float  horT         = smoothstep(maxDist * 0.76, maxDist, lodDist);
+                    float3 lodWorld     = g_CamPos.xyz + rayDirP * lodDist;
+                    uint   dimIdP       = uint(round(max(g_PostArtC.w, 0.0)));
                     // Strictly cloudless directional atmospheric fog color (forward Mie solar aureole + zenith lift matching ApplyOutdoorFog!)
                     float3 baseFogC = (g_LodFogColor.a > 0.5) ? max(g_LodFogColor.rgb, 0.0) : float3(0.0, 0.0, 0.0);
                     float3 fogCol   = EvalDirectionalLodFogColor(baseFogC, rayDirP, dimIdP);
 
-                    // 1. Hybrid Full-Resolution Screen-Space Reflection (SSR) on Overworld LOD Water:
-                    //    Replaces coarse 8m clipmap blobs & fake oval clouds with pixel-sharp reflections of
-                    //    actual cliffs, trees, windmills, airships, AND VibrantPT's real 3D volumetric clouds!
-                    if (dimIdP == 0u && isLodWater) {
-                        float3 ssrCol;
-                        float  ssrWeight;
-                        float  ssrFresnel;
-                        if (TraceLodWaterSsr(rayDirP * lodDist, lodWorld, rayDirP, lodDist, maxDist,
-                                             baseFogC, fogStart, hasNatGbD, fragCoord,
-                                             ssrCol, ssrWeight, ssrFresnel)) {
-                            // Preserve shallow shoreline & sun specular glint while cleanly replacing fallback reflection
-                            float  dayW     = smoothstep(-0.08, 0.18, g_PostGradeD.w);
-                            float  rainW    = saturate(g_SunDirAndRain.w);
-                            float3 skyAmbW  = max(lerp(baseFogC, g_SkyZenithAndHum.rgb, 0.45), float3(0.015, 0.025, 0.040));
-                            float3 deepBody = lerp(float3(0.0005, 0.0012, 0.0026),
-                                                   float3(0.018, 0.060, 0.086) * skyAmbW * 0.72, dayW) * (1.0 - 0.30 * rainW);
-                            float3 baseW    = lerp(lodHdr, deepBody, saturate(ssrFresnel * 0.90 + 0.18));
-                            float3 specKeep = clamp(lodHdr - max(baseFogC, g_SkyZenithAndHum.rgb) * (ssrFresnel * 1.25) - deepBody * 1.6, 0.0, 1.5);
-                            float3 ssrWater = lerp(baseW, ssrCol, ssrFresnel) + specKeep * 0.65;
-                            lodHdr = lerp(lodHdr, ssrWater, ssrWeight);
-                        }
-                    }
+                    // Pure world-space LOD water reflections (1024x1024 height/color clipmap + blocky world-space clouds)
+                    // are rendered directly in BedrockLOD's PSLodTerrain with zero SSR artifacts and zero post-pass overhead!
 
                     // 2. Painterly Aerial Color Perspective (1:1 parity with indirect_spec.hlsl on distant LOD shadows!)
                     //    Steers genuine shadowed back-sides of daytime LOD trees & cliffs into atmospheric cool slate-blue,
