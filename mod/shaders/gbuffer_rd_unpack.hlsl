@@ -452,13 +452,10 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         }
     }
     else if (entityMask >= 0.5 && blkClass == 0u) {
-        // v1.3 W1: Glowing Nether/Overworld mob eyes and cores (Endermen, Blazes, Magma Cubes)
+        // Trust native Mojang MERS emissive channel (Endermen/Spider eyes, Blazes, Magma Cubes, Glow Squid, Warden, Allay)
+        // without blanket orange/magenta RGB heuristics that falsely lit up Decorated Pot trim, Shulker Boxes, and Banners.
         if (emissive > 0.01) {
             ipbrEmT = max(ipbrEmT, uint(clamp(round(emissive * 15.0) + 2.0, 6.0, 14.0)));
-        } else if (s.r > 0.55 && s.b > 0.55 && s.g < min(s.r, s.b) * 0.65 && (s.r + s.b) > 1.25) {
-            ipbrEmT = 13u;
-        } else if (s.r > 0.80 && s.g > 0.45 && s.b < 0.28) {
-            ipbrEmT = 12u;
         }
         // Stained-glass / colored BeaconBeam inner core rendered in actor prepass with emissive == 0:
         // Verify exact vertical column geometry (>2.5 blocks tall, <0.75 blocks XZ drift, flat vertical normal, uniform beam color)
