@@ -388,16 +388,22 @@ void RayQueryLightingPass::Dispatch(
             mTop4GridOrigin[1]  = camCell[1] * 32 - 128;
             mTop4GridOrigin[2]  = camCell[2] * 32 - 128;
         }
-        const bool gridGeoCooldownOk = (mLastGridTlasGeoGen == UINT64_MAX) || (frameIndex < mLastGridFrame) || ((frameIndex - mLastGridFrame) >= 15u);
+        const uint32_t gridAge      = (mLastGridTlasGeoGen == UINT64_MAX) ? 60u : ((frameIndex >= mLastGridFrame) ? (frameIndex - mLastGridFrame) : 30u);
+        const bool     gridCooldownOk = (gridAge >= 30u);
         const uint32_t maxLights    = std::max(asManager.ActiveEmissiveLightCount(), asManager.EmissiveSlotHighWater());
         const int64_t  lightDelta   = std::abs(static_cast<int64_t>(maxLights) - static_cast<int64_t>(mLastSortedLightCount));
         const bool     urgentEdit   = asManager.ConsumeUrgentEmissiveChange();
         const uint32_t treeAge      = (frameIndex >= mLastTreeFrame) ? (frameIndex - mLastTreeFrame) : 30u;
         const bool     initialSort  = (mLastSortedEmissiveGen == UINT64_MAX) || (mLastSortedEmissiveGen == 0u);
-        const bool     needGrid     = (emGen != mLastGridEmissiveGen) || camCellMoved || !mTop4GridValid || (tlasGeoGen != mLastGridTlasGeoGen && gridGeoCooldownOk);
         const bool     needTree     = initialSort || camCellMoved || urgentEdit ||
                                       (lightDelta >= 96) ||
-                                      ((emGen != mLastSortedEmissiveGen) && (treeAge >= 30u));
+                                      ((emGen != mLastSortedEmissiveGen) && (treeAge >= 35u));
+        // Debounce background streaming grid rebuilds AND stagger away from needTree frames so
+        // 16K bitonic sort + 8-pass/131K-ray Top4Grid NEVER double-spike 1% lows on the same frame!
+        // Player block/torch edits (urgentEdit), camera cell crossings, and first frame remain instant (0-frame lag).
+        const bool     urgentGrid   = urgentEdit || camCellMoved || !mTop4GridValid;
+        const bool     bgGridDirty  = (emGen != mLastGridEmissiveGen) || (tlasGeoGen != mLastGridTlasGeoGen);
+        const bool     needGrid     = urgentGrid || (bgGridDirty && gridCooldownOk && !needTree);
         uint32_t sortedCount        = abi::kEmitterSortCapacity;
 
         if (needTree) {

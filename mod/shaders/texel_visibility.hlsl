@@ -48,6 +48,8 @@ void CSVisibility(uint3 dtid : SV_DispatchThreadID) {
                     InterlockedAdd(g_SharcWorkList[SHARC_WORK_COUNT_IDX].x, 1u, wIdx);
                     if (wIdx < SHARC_MAX_WORK_ITEMS) {
                         g_SharcWorkList[wIdx] = uint2(PackSlotLod(pSlot, 7u), (px.x & 0xFFFFu) | ((px.y & 0xFFFFu) << 16u));
+                    } else {
+                        InterlockedAnd(g_TexelCache[pSlot].sampleCount, 0x7FFFFFFFu);
                     }
                 }
                 }
@@ -67,6 +69,8 @@ void CSVisibility(uint3 dtid : SV_DispatchThreadID) {
                         InterlockedAdd(g_SharcWorkList[SHARC_WORK_COUNT_IDX].x, 1u, wIdxG);
                         if (wIdxG < SHARC_MAX_WORK_ITEMS) {
                             g_SharcWorkList[wIdxG] = uint2(PackSlotLod(giSlot, 6u), (px.x & 0xFFFFu) | ((px.y & 0xFFFFu) << 16u));
+                        } else {
+                            InterlockedAnd(g_TexelCache[giSlot].sampleCount, 0x7FFFFFFFu);
                         }
                     }
                 }
@@ -92,6 +96,8 @@ void CSVisibility(uint3 dtid : SV_DispatchThreadID) {
             InterlockedAdd(g_SharcWorkList[SHARC_WORK_COUNT_IDX].x, 1u, wIdx);
             if (wIdx < SHARC_MAX_WORK_ITEMS) {
                 g_SharcWorkList[wIdx] = uint2(packedF, (px.x & 0xFFFFu) | ((px.y & 0xFFFFu) << 16u));
+            } else {
+                InterlockedAnd(g_TexelCache[fSlot].sampleCount, 0x7FFFFFFFu);
             }
         }
         return;
@@ -125,6 +131,8 @@ void CSVisibility(uint3 dtid : SV_DispatchThreadID) {
         if (workIdx < SHARC_MAX_WORK_ITEMS) {
             uint packedPx = (px.x & 0xFFFFu) | ((px.y & 0xFFFFu) << 16u);
             g_SharcWorkList[workIdx] = uint2(packed, packedPx);
+        } else {
+            InterlockedAnd(g_TexelCache[slot].sampleCount, 0x7FFFFFFFu);
         }
     }
 }

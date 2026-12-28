@@ -3138,12 +3138,13 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
                 tSwapW = hook.mLastSwapW;
                 tSwapH = hook.mLastSwapH;
             }
-            uint32_t tVramUsed = 0u, tVramBudget = 0u;
-            QueryLocalVramMb(tDev, tVramUsed, tVramBudget);
-            core::SettingsStore::Instance().ApplyLowVramDefaultsIfFirstRun(tVramBudget);
-            // w65: Start from existing TelemetrySnapshot so FrameTelemetry's 24-query GPU stages,
-            // P50/P95/P99/1% Low, and actor counts are NEVER overwritten with zeros!
             core::TelemetrySnapshot ts = core::SettingsStore::Instance().Telemetry();
+            // Avoid redundant per-frame DXGI VRAM queries when FrameTelemetry already refreshes every 30 frames
+            uint32_t tVramUsed = ts.vramUsageMb, tVramBudget = ts.vramBudgetMb;
+            if (!RenderDragonFrontend::Instance().IsRenderDragonPrimary() || tVramBudget == 0u) {
+                QueryLocalVramMb(tDev, tVramUsed, tVramBudget);
+                core::SettingsStore::Instance().ApplyLowVramDefaultsIfFirstRun(tVramBudget);
+            }
             ts.presentMs     = presentMs;
             ts.fps           = (presentMs > 0.1) ? (1000.0 / presentMs) : 0.0;
             if (tlasMs > 0.0 || dsMs > 0.0) {

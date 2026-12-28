@@ -151,6 +151,7 @@ bool AccelerationStructureManager::Initialize(ID3D12Device* device, const BlasBu
     mBlasFreePoolMaxCount         = isLowVram ? 96u : 256u;
     mBlasFreePoolMaxBytes         = isLowVram ? (16ull * 1024ull * 1024ull) : (48ull * 1024ull * 1024ull);
     if (isLowVram) {
+        mConfig.maxBlasBuildsPerFrame   = std::min(mConfig.maxBlasBuildsPerFrame, 3u);
         mConfig.maxTlasInstances        = std::min(mConfig.maxTlasInstances, 4096u);
         mConfig.maxScratchBytesPerFrame = std::min<uint64_t>(mConfig.maxScratchBytesPerFrame, 8ull * 1024ull * 1024ull);
     } else {
@@ -673,9 +674,10 @@ void AccelerationStructureManager::BuildTLASOnDirectList(
             });
 
             for (const auto& r : mRankedPendingScratch) {
+                const uint32_t maxNewAllocsThisFrame = (mConfig.maxTlasInstances <= 4096u) ? 1u : 2u;
                 if (buildsDone >= mConfig.maxBlasBuildsPerFrame ||
                     scratchOffset >= mConfig.maxScratchBytesPerFrame ||
-                    (buildsDone > 0u && newBlasAllocsDone >= 3u)) {
+                    (buildsDone > 0u && newBlasAllocsDone >= maxNewAllocsThisFrame)) {
                     break;
                 }
                 auto pIt = mPendingSubchunks.find(r.key);
@@ -883,9 +885,10 @@ void AccelerationStructureManager::BuildTLASOnDirectList(
         }
         if (!mPendingCompactions.empty() && mCompactionReadback) {
             uint32_t compactedThisFrame = 0u;
+            const uint32_t maxCompactsThisFrame = (buildsDone > 0u) ? 2u : 4u;
             const D3D12_RANGE rbAll{ 0u, static_cast<SIZE_T>(kCompactionRingSlots) * static_cast<SIZE_T>(kMaxCompactionQueries) * sizeof(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC) };
             const D3D12_RANGE rbEmpty{ 0u, 0u }; uint8_t* mappedRb = nullptr;
-            while (!mPendingCompactions.empty() && compactedThisFrame < kMaxCompactionQueries) {
+            while (!mPendingCompactions.empty() && compactedThisFrame < maxCompactsThisFrame) {
                 const PendingBlasCompaction pc = mPendingCompactions.front();
                 if (curDirectFrame < pc.buildDirectFrame + 8ull) break;
                 mPendingCompactions.pop_front();
@@ -901,7 +904,7 @@ void AccelerationStructureManager::BuildTLASOnDirectList(
                 const uint32_t reqAlloc = static_cast<uint32_t>(AlignUp64(cDesc.CompactedSizeInBytes, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT));
                 int32_t chosenArena = -1; PoolAllocation chosenAlloc{};
                 for (size_t ai = 0u; ai < mCompactedBlasArenas.size(); ++ai) { chosenAlloc = mCompactedBlasArenas[ai].allocator.Allocate(reqAlloc, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT); if (chosenAlloc.Valid()) { chosenArena = static_cast<int32_t>(ai); break; } }
-                if (chosenArena < 0 && mCompactedBlasArenas.size() < 16u) {
+                if (chosenArena < 0 && mCompactedBlasArenas.size() < 16u && buildsDone == 0u) {
                     CompactedBlasArena newArena{}; constexpr uint32_t kArenaBytes = 16u * 1024u * 1024u;
                     if (CreateBuffer(mDevice5.Get(), kArenaBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, newArena.buffer)) {
                         newArena.allocator.Reset(kArenaBytes); chosenAlloc = newArena.allocator.Allocate(reqAlloc, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
@@ -1048,7 +1051,8 @@ void AccelerationStructureManager::BuildTLASOnDirectList(
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> toRelease;
         {
             std::lock_guard<std::mutex> lock(mDataMutex);
-            const size_t drainBudget = (mBlasDestroyQueue.size() > 64u) ? 32u : 8u;
+            // Smooth per-frame COM release budget so kernel deallocations never hitch 1% lows
+            const size_t drainBudget = (mBlasDestroyQueue.size() > 96u) ? 8u : 4u;
             const size_t n = std::min(drainBudget, mBlasDestroyQueue.size());
             if (n > 0u) {
                 toRelease.reserve(n);

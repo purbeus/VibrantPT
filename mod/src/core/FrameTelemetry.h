@@ -115,6 +115,11 @@ public:
     static void QueryLocalVramMb(ID3D12Device* dev, uint32_t& outUsedMb, uint32_t& outBudgetMb) noexcept;
     static void ReleaseCachedVramAdapter() noexcept;
 
+    /// Logs hardware adapter/CPU/RAM/VRAM once and active settings whenever revision changes.
+    void LogHardwareAndSettingsIfNeeded(ID3D12Device* device, uint32_t renderW, uint32_t renderH, uint32_t outW, uint32_t outH) noexcept;
+    /// Flushes accumulated rolling [VPT_PERF] telemetry summary immediately (e.g. on world exit / shutdown).
+    void FlushPeriodicPerfLog(const char* tag = "VPT_PERF_FINAL") noexcept;
+
 private:
     FrameTelemetry() = default;
 
@@ -202,6 +207,61 @@ private:
     std::atomic<bool>                       mBenchCompletedAtomic{ false };
     std::string                             mBenchCsvPath;
     std::vector<BenchRow>                   mBenchRows;
+
+    // Periodic 10s aggregated [VPT_PERF] logger (zero per-frame heap allocs)
+    struct PerfWindowAccum {
+        uint32_t frames        = 0u;
+        uint32_t hitches33     = 0u;
+        uint32_t hitches50     = 0u;
+        double   maxPresentMs  = 0.0;
+        double   presentMs     = 0.0;
+        double   totalVptGpuMs = 0.0;
+        double   unpackMs      = 0.0;
+        double   actorSkinMs   = 0.0;
+        double   tlasMs        = 0.0;
+        double   transUnpackMs = 0.0;
+        double   b0Ms          = 0.0;
+        double   b1VisMs       = 0.0;
+        double   b2TraceMs     = 0.0;
+        double   b3ResMs       = 0.0;
+        double   b4vMs         = 0.0;
+        double   b4aMs         = 0.0;
+        double   b4bMs         = 0.0;
+        double   dlssMs        = 0.0;
+        double   c2TransMs     = 0.0;
+        double   hdrBlitMs     = 0.0;
+        double   glassMs       = 0.0;
+        double   postMs        = 0.0;
+        double   prehudMs      = 0.0;
+        double   mojangPreMs   = 0.0;
+        double   mojangMidMs   = 0.0;
+        double   mojangFwdMs   = 0.0;
+        double   mojangPostMs  = 0.0;
+        double   presentWaitMs = 0.0;
+        double   cpuPreDxrMs   = 0.0;
+        double   cpuDxrMs      = 0.0;
+        double   cpuPresentMs  = 0.0;
+        double   streamerMs    = 0.0;
+        double   cpuReflexMs   = 0.0;
+        double   cpuHooksMs    = 0.0;
+        double   cpuGameLogicMs= 0.0;
+        uint32_t lastVramUsed  = 0u;
+        uint32_t lastVramBudg  = 0u;
+        uint32_t lastRw        = 0u;
+        uint32_t lastRh        = 0u;
+        uint32_t lastOw        = 0u;
+        uint32_t lastOh        = 0u;
+        uint32_t lastTlas      = 0u;
+        uint32_t lastEmit      = 0u;
+        uint32_t lastActDraws  = 0u;
+        uint32_t lastActTris   = 0u;
+    };
+    PerfWindowAccum                         mPerfWin{};
+    uint64_t                                mLastPerfLogMs       = 0ull;
+    uint64_t                                mLastHitchLogMs      = 0ull;
+    uint64_t                                mLastLoggedSettingsRev = 0ull;
+    uint32_t                                mLastLoggedResSig    = 0u;
+    bool                                    mHwLogged            = false;
 };
 
 } // namespace vibrantpt::core

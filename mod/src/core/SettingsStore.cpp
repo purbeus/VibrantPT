@@ -202,6 +202,8 @@ void ApplyQualityPreset(VibrantPtSettings& s, int presetIndex) noexcept {
         s.reflectionQuality  = 1; // Performance
         s.sharcUpdateRate    = 0; // 1/8
         s.bloomQuality       = 1; // Fast Dual
+        s.halfRateGi         = true;
+        s.postAaMode         = 0; // Off (DLSS RR already anti-aliases)
         break;
     case 2: // Quality
         s.dlssMode           = 2; // Balanced
@@ -211,6 +213,7 @@ void ApplyQualityPreset(VibrantPtSettings& s, int presetIndex) noexcept {
         s.reflectionQuality  = 2; // High
         s.sharcUpdateRate    = 1; // 1/4
         s.bloomQuality       = 2; // Full
+        s.halfRateGi         = false;
         break;
     case 3: // Ultra
         s.dlssMode           = 3; // Quality
@@ -220,6 +223,7 @@ void ApplyQualityPreset(VibrantPtSettings& s, int presetIndex) noexcept {
         s.reflectionQuality  = 2; // High
         s.sharcUpdateRate    = 2; // 1/2
         s.bloomQuality       = 2; // Full
+        s.halfRateGi         = false;
         break;
     default: // 1 = Balanced (Default)
         s.dlssMode           = 1; // Performance
@@ -229,6 +233,7 @@ void ApplyQualityPreset(VibrantPtSettings& s, int presetIndex) noexcept {
         s.reflectionQuality  = 1; // Performance
         s.sharcUpdateRate    = 1; // 1/4
         s.bloomQuality       = 1; // Fast Dual
+        s.halfRateGi         = false;
         break;
     }
 }

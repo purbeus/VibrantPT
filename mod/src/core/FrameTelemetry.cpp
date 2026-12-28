@@ -106,6 +106,7 @@ bool FrameTelemetry::EnsureResources(ID3D12Device* device, ID3D12CommandQueue* q
 }
 
 void FrameTelemetry::ReleaseResources() noexcept {
+    FlushPeriodicPerfLog("VPT_PERF_FINAL");
     mTimestampReadback.Reset();
     mTimestampHeap.Reset();
     mGpuTimestampFreq = 0ull;
@@ -113,6 +114,210 @@ void FrameTelemetry::ReleaseResources() noexcept {
     std::memset(mSlotHasFwdSplice, 0, sizeof(mSlotHasFwdSplice));
     std::memset(mSlotFrameIdx, 0, sizeof(mSlotFrameIdx));
     ReleaseCachedVramAdapter();
+}
+
+void FrameTelemetry::LogHardwareAndSettingsIfNeeded(
+    ID3D12Device* device,
+    uint32_t      renderW,
+    uint32_t      renderH,
+    uint32_t      outW,
+    uint32_t      outH
+) noexcept {
+    if (!mHwLogged && device != nullptr) {
+        mHwLogged = true;
+        char gpuName[128]{ "Unknown" };
+        uint32_t dedVramMb = 0u, sharedSysMb = 0u, budgMb = 0u, usedMb = 0u;
+        uint32_t venId = 0u, devId = 0u;
+        {
+            std::lock_guard<std::mutex> lock(g_VramAdapterMutex);
+            const LUID luid = device->GetAdapterLuid();
+            if (!g_CachedVramAdapter ||
+                g_CachedVramLuid.LowPart != luid.LowPart ||
+                g_CachedVramLuid.HighPart != luid.HighPart) {
+                g_CachedVramAdapter.Reset();
+                Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+                if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+                    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter1;
+                    if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter1)))) {
+                        adapter1.As(&g_CachedVramAdapter);
+                        g_CachedVramLuid = luid;
+                    }
+                }
+            }
+            if (g_CachedVramAdapter) {
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(g_CachedVramAdapter->GetDesc1(&desc))) {
+                    ::WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, gpuName, static_cast<int>(sizeof(gpuName)), nullptr, nullptr);
+                    dedVramMb   = static_cast<uint32_t>(desc.DedicatedVideoMemory / (1024ull * 1024ull));
+                    sharedSysMb = static_cast<uint32_t>(desc.SharedSystemMemory / (1024ull * 1024ull));
+                    venId       = desc.VendorId;
+                    devId       = desc.DeviceId;
+                }
+                DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+                if (SUCCEEDED(g_CachedVramAdapter->QueryVideoMemoryInfo(0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                    usedMb = static_cast<uint32_t>(vmi.CurrentUsage / (1024ull * 1024ull));
+                    budgMb = static_cast<uint32_t>(vmi.Budget / (1024ull * 1024ull));
+                }
+            }
+        }
+        SYSTEM_INFO si{};
+        ::GetSystemInfo(&si);
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        uint32_t ramTotalMb = 0u, ramAvailMb = 0u;
+        if (::GlobalMemoryStatusEx(&ms)) {
+            ramTotalMb = static_cast<uint32_t>(ms.ullTotalPhys / (1024ull * 1024ull));
+            ramAvailMb = static_cast<uint32_t>(ms.ullAvailPhys / (1024ull * 1024ull));
+        }
+        const auto s = SettingsStore::Instance().Snapshot();
+        const bool isLowVram = s.simulate4GbVram || (budgMb > 0u && budgMb <= 5120u);
+        char hwBuf[512]{};
+        std::snprintf(
+            hwBuf, sizeof(hwBuf),
+            "[VPT_HW] gpu=\"%s\" ven=0x%04X dev=0x%04X dedVram=%uMB vram=%u/%uMB sharedSys=%uMB ramAvail=%u/%uMB cpuCores=%u tier=%s",
+            gpuName, venId, devId, dedVramMb, usedMb, budgMb, sharedSysMb, ramAvailMb, ramTotalMb,
+            static_cast<unsigned>(si.dwNumberOfProcessors),
+            isLowVram ? "LowVram4GB" : "Desktop8GB+"
+        );
+        AsyncLogger::Instance().LogCalibration(hwBuf);
+    }
+
+    const uint64_t rev = SettingsStore::Instance().Revision();
+    const uint32_t resSig = (renderW & 0xFFFFu) ^ ((renderH & 0xFFFFu) << 16u) ^ ((outW & 0xFFFFu) * 31u) ^ ((outH & 0xFFFFu) * 131u);
+    if (rev != mLastLoggedSettingsRev || (renderW > 0u && resSig != mLastLoggedResSig)) {
+        mLastLoggedSettingsRev = rev;
+        if (renderW > 0u) mLastLoggedResSig = resSig;
+        const auto s = SettingsStore::Instance().Snapshot();
+        const int preset = MatchQualityPreset(s);
+        char sBuf[512]{};
+        std::snprintf(
+            sBuf, sizeof(sBuf),
+            "[VPT_SETTINGS] preset=%d pipe=%d dlss=%d(rr=%d,pre=%d) res=%ux%u->%ux%u halfGi=%d di=%d vol=%d refl=%d sharc=%d bloom=%d postAa=%d vsyncOff=%d maxLat=%d reflex=%d lodEdge=%d sim4gb=%d",
+            preset, s.lightingPipeline, s.dlssMode, s.enableDlssRr ? 1 : 0, s.dlssRrPreset,
+            renderW, renderH, outW, outH,
+            s.halfRateGi ? 1 : 0, s.directLightSamples, s.volumetricQuality, s.reflectionQuality,
+            s.sharcUpdateRate, s.bloomQuality, s.postAaMode, s.unlockVsync ? 1 : 0, s.maxFrameLatency,
+            s.reflexMode, s.lodEdgeDecontaminate ? 1 : 0, s.simulate4GbVram ? 1 : 0
+        );
+        AsyncLogger::Instance().LogCalibration(sBuf);
+    }
+}
+
+void FrameTelemetry::FlushPeriodicPerfLog(const char* tag) noexcept {
+    if (mPerfWin.frames < 10u) {
+        mPerfWin = {};
+        return;
+    }
+    const double invN = 1.0 / static_cast<double>(mPerfWin.frames);
+    const double avgPres   = mPerfWin.presentMs * invN;
+    const double avgFps    = (avgPres > 0.05) ? (1000.0 / avgPres) : 0.0;
+    const double avgVptGpu = mPerfWin.totalVptGpuMs * invN;
+    const double avgUnp    = mPerfWin.unpackMs * invN;
+    const double avgSkin   = mPerfWin.actorSkinMs * invN;
+    const double avgTlas   = mPerfWin.tlasMs * invN;
+    const double avgTrUnp  = mPerfWin.transUnpackMs * invN;
+    const double avgB0     = mPerfWin.b0Ms * invN;
+    const double avgB1     = mPerfWin.b1VisMs * invN;
+    const double avgB2     = mPerfWin.b2TraceMs * invN;
+    const double avgB3     = mPerfWin.b3ResMs * invN;
+    const double avgB4v    = mPerfWin.b4vMs * invN;
+    const double avgB4a    = mPerfWin.b4aMs * invN;
+    const double avgB4b    = mPerfWin.b4bMs * invN;
+    const double avgDlss   = mPerfWin.dlssMs * invN;
+    const double avgC2     = mPerfWin.c2TransMs * invN;
+    const double avgBlit   = mPerfWin.hdrBlitMs * invN;
+    const double avgGlass  = mPerfWin.glassMs * invN;
+    const double avgPost   = mPerfWin.postMs * invN;
+    const double avgPrehud = mPerfWin.prehudMs * invN;
+    const double avgMojPre = mPerfWin.mojangPreMs * invN;
+    const double avgMojMid = mPerfWin.mojangMidMs * invN;
+    const double avgMojFwd = mPerfWin.mojangFwdMs * invN;
+    const double avgMojPst = mPerfWin.mojangPostMs * invN;
+    const double avgWait   = mPerfWin.presentWaitMs * invN;
+    const double avgCpuPre = mPerfWin.cpuPreDxrMs * invN;
+    const double avgCpuDxr = mPerfWin.cpuDxrMs * invN;
+    const double avgCpuPrs = mPerfWin.cpuPresentMs * invN;
+    const double avgCpuStr = mPerfWin.streamerMs * invN;
+    const double avgCpuRfx = mPerfWin.cpuReflexMs * invN;
+    const double avgCpuHk  = mPerfWin.cpuHooksMs * invN;
+    const double avgCpuGm  = mPerfWin.cpuGameLogicMs * invN;
+
+    // Compute P50/P95/P99 and 1%-low FPS from rolling 240-frame history
+    double p50 = avgPres, p95 = avgPres, p99 = avgPres, onePctLow = avgFps;
+    {
+        std::array<float, kHistorySize> sorted{};
+        uint32_t hCount = 0u;
+        {
+            std::lock_guard<std::mutex> lock(mHistoryMutex);
+            hCount = mHistory.count;
+            if (hCount >= 4u) {
+                std::copy_n(mHistory.presentMs.begin(), hCount, sorted.begin());
+            }
+        }
+        if (hCount >= 4u) {
+            std::sort(sorted.begin(), sorted.begin() + hCount);
+            p50 = sorted[(hCount * 50u) / 100u];
+            p95 = sorted[std::min(hCount - 1u, (hCount * 95u) / 100u)];
+            p99 = sorted[std::min(hCount - 1u, (hCount * 99u) / 100u)];
+            onePctLow = (p99 > 0.05) ? (1000.0 / p99) : 0.0;
+        }
+    }
+
+    // Auto-classify primary bottleneck for instant first-try triage
+    const double avgMojAll = avgMojPre + avgMojMid + avgMojFwd + avgMojPst;
+    const double avgGpuAll = avgVptGpu + avgMojAll;
+    const char* bottleneck = "BALANCED";
+    if (avgWait > avgGpuAll * 0.45 && avgWait > 4.0) {
+        bottleneck = (avgCpuGm > 8.0) ? "CPU_OR_VSYNC_WAIT" : "PACING_VSYNC_OR_CPU_WAIT";
+    } else if (avgCpuStr > 4.0 || avgCpuDxr > 6.0 || avgCpuPre > 6.0) {
+        bottleneck = (avgCpuStr >= avgCpuDxr && avgCpuStr >= avgCpuPre) ? "CPU:Streamer" : "CPU:DxrSubmit";
+    } else {
+        struct StageCost { const char* name; double ms; };
+        const StageCost stages[] = {
+            { "GPU:b4a_Direct",    avgB4a },
+            { "GPU:b4b_IndSpec",   avgB4b },
+            { "GPU:DLSS_RR",       avgDlss },
+            { "GPU:b2_SharcTrace", avgB2 },
+            { "GPU:b3_SharcRes",   avgB3 },
+            { "GPU:b4v_Volum",     avgB4v },
+            { "GPU:FinalPost",     avgPost },
+            { "GPU:TLAS_BLAS",     avgTlas + avgSkin },
+            { "GPU:b0_LightTree",  avgB0 },
+            { "GPU:b1_SharcVis",   avgB1 },
+            { "GPU:C2_Transl",     avgC2 + avgGlass },
+            { "GPU:Mojang+LOD",    avgMojAll },
+        };
+        double bestMs = 0.0;
+        for (const auto& st : stages) {
+            if (st.ms > bestMs) {
+                bestMs = st.ms;
+                bottleneck = st.name;
+            }
+        }
+    }
+
+    char line[1024]{};
+    std::snprintf(
+        line, sizeof(line),
+        "[%s] n=%u fps=%.1f(1%%=%.1f) pres=%.2f(p50=%.2f p95=%.2f p99=%.2f max=%.1f h33=%u h50=%u) "
+        "BOTTLENECK=%s | gpuTotal=%.2f vpt=%.2f(unp=%.2f skin=%.2f tlas=%.2f tUnp=%.2f b0=%.2f b1=%.2f b2=%.2f b3=%.2f b4v=%.2f b4a=%.2f b4b=%.2f dlss=%.2f c2=%.2f blit=%.2f gls=%.2f post=%.2f hud=%.2f) "
+        "moj=%.2f(pre=%.2f mid=%.2f fwd=%.2f pst=%.2f) wait=%.2f | "
+        "cpu(pre=%.2f dxr=%.2f prs=%.2f str=%.2f rfx=%.2f hk=%.2f gm=%.2f) | "
+        "vram=%u/%uMB res=%ux%u->%ux%u scene(tlas=%u emit=%u actD=%u actT=%u)",
+        tag ? tag : "VPT_PERF",
+        mPerfWin.frames, avgFps, onePctLow, avgPres, p50, p95, p99, mPerfWin.maxPresentMs,
+        mPerfWin.hitches33, mPerfWin.hitches50, bottleneck,
+        avgGpuAll, avgVptGpu,
+        avgUnp, avgSkin, avgTlas, avgTrUnp, avgB0, avgB1, avgB2, avgB3, avgB4v, avgB4a, avgB4b,
+        avgDlss, avgC2, avgBlit, avgGlass, avgPost, avgPrehud,
+        avgMojAll, avgMojPre, avgMojMid, avgMojFwd, avgMojPst, avgWait,
+        avgCpuPre, avgCpuDxr, avgCpuPrs, avgCpuStr, avgCpuRfx, avgCpuHk, avgCpuGm,
+        mPerfWin.lastVramUsed, mPerfWin.lastVramBudg,
+        mPerfWin.lastRw, mPerfWin.lastRh, mPerfWin.lastOw, mPerfWin.lastOh,
+        mPerfWin.lastTlas, mPerfWin.lastEmit, mPerfWin.lastActDraws, mPerfWin.lastActTris
+    );
+    AsyncLogger::Instance().LogCalibration(line);
+    mPerfWin = {};
 }
 
 uint32_t FrameTelemetry::BeginSpliceSlot(uint32_t frameIdx, bool hasForwardSplice) noexcept {
@@ -284,7 +489,11 @@ void FrameTelemetry::OnPresent(
         QueryLocalVramMb(device, used, budget);
         snap.vramUsageMb  = used;
         snap.vramBudgetMb = budget;
+        if (budget > 0u) {
+            SettingsStore::Instance().ApplyLowVramDefaultsIfFirstRun(budget);
+        }
     }
+    LogHardwareAndSettingsIfNeeded(device, renderW, renderH, outW, outH);
 
     // Readback oldest completed timestamp slot (mWriteCursor points to oldest slot)
     const uint32_t readSlot = mWriteCursor % kTimestampRingSlots;
@@ -376,15 +585,74 @@ void FrameTelemetry::OnPresent(
 
     SettingsStore::Instance().UpdateTelemetry(snap);
 
-    // Log hitches (> 33.3 ms) asynchronously when in-world
-    if (!isMenuOrPaused && presentMs > 33.3 && frameIdx > 30u) {
-        char buf[384]{};
+    // Log hitches (> 33.3 ms) asynchronously when in-world (rate-limited to 1/250ms so 25-30 FPS never spams)
+    const uint64_t nowMs = ::GetTickCount64();
+    if (!isMenuOrPaused && frameIdx > 30u && presentMs > 0.1 && presentMs < 2000.0) {
+        ++mPerfWin.frames;
+        if (presentMs > 33.3) ++mPerfWin.hitches33;
+        if (presentMs > 50.0) ++mPerfWin.hitches50;
+        if (presentMs > mPerfWin.maxPresentMs) mPerfWin.maxPresentMs = presentMs;
+        mPerfWin.presentMs      += snap.presentMs;
+        mPerfWin.totalVptGpuMs  += snap.totalVptGpuMs;
+        mPerfWin.unpackMs       += snap.unpackMs;
+        mPerfWin.actorSkinMs    += snap.actorSkinMs;
+        mPerfWin.tlasMs         += snap.tlasMs;
+        mPerfWin.transUnpackMs  += snap.transUnpackMs;
+        mPerfWin.b0Ms           += snap.b0Ms;
+        mPerfWin.b1VisMs        += snap.b1VisMs;
+        mPerfWin.b2TraceMs      += snap.b2TraceMs;
+        mPerfWin.b3ResMs        += snap.b3ResMs;
+        mPerfWin.b4vMs          += snap.b4vMs;
+        mPerfWin.b4aMs          += snap.b4aMs;
+        mPerfWin.b4bMs          += snap.b4bMs;
+        mPerfWin.dlssMs         += snap.dlssMs;
+        mPerfWin.c2TransMs      += snap.c2TransMs;
+        mPerfWin.hdrBlitMs      += snap.hdrBlitMs;
+        mPerfWin.glassMs        += snap.glassMs;
+        mPerfWin.postMs         += snap.postMs;
+        mPerfWin.prehudMs       += snap.prehudMs;
+        mPerfWin.mojangPreMs    += snap.mojangPreMs;
+        mPerfWin.mojangMidMs    += snap.mojangMidMs;
+        mPerfWin.mojangFwdMs    += snap.mojangFwdMs;
+        mPerfWin.mojangPostMs   += snap.mojangPostMs;
+        mPerfWin.presentWaitMs  += snap.presentWaitMs;
+        mPerfWin.cpuPreDxrMs    += snap.cpuPreDxrMs;
+        mPerfWin.cpuDxrMs       += snap.cpuDxrMs;
+        mPerfWin.cpuPresentMs   += snap.cpuPresentMs;
+        mPerfWin.streamerMs     += snap.streamerMs;
+        mPerfWin.cpuReflexMs    += snap.cpuReflexMs;
+        mPerfWin.cpuHooksMs     += snap.cpuHooksMs;
+        mPerfWin.cpuGameLogicMs += snap.cpuGameLogicMs;
+        mPerfWin.lastVramUsed    = snap.vramUsageMb;
+        mPerfWin.lastVramBudg    = snap.vramBudgetMb;
+        mPerfWin.lastRw          = snap.renderW;
+        mPerfWin.lastRh          = snap.renderH;
+        mPerfWin.lastOw          = snap.outputW;
+        mPerfWin.lastOh          = snap.outputH;
+        mPerfWin.lastTlas        = snap.activeTlas;
+        mPerfWin.lastEmit        = snap.activeEmit;
+        mPerfWin.lastActDraws    = snap.actorDraws;
+        mPerfWin.lastActTris     = snap.actorTris;
+
+        if (mLastPerfLogMs == 0ull) {
+            mLastPerfLogMs = nowMs;
+        } else if ((nowMs - mLastPerfLogMs) >= 10000ull) {
+            mLastPerfLogMs = nowMs;
+            FlushPeriodicPerfLog("VPT_PERF");
+        }
+    }
+    if (!isMenuOrPaused && presentMs > 33.3 && frameIdx > 30u && (nowMs - mLastHitchLogMs) >= 250ull) {
+        mLastHitchLogMs = nowMs;
+        char buf[640]{};
         std::snprintf(
             buf, sizeof(buf),
-            "[Hitch] f=%u present=%.2fms vptGpu=%.2fms (unp=%.2f tlas=%.2f rq=%.2f dlss=%.2f c2=%.2f glass=%.2f post=%.2f) mojangPre=%.2f mojangFwd=%.2f wait=%.2f",
-            frameIdx, snap.presentMs, snap.totalVptGpuMs, snap.unpackMs, snap.tlasMs,
-            snap.rayqueryMs, snap.dlssMs, snap.c2TransMs, snap.glassMs, snap.postMs,
-            snap.mojangPreMs, snap.mojangFwdMs, snap.presentWaitMs
+            "[Hitch] f=%u pres=%.2fms vptGpu=%.2fms (unp=%.2f skin=%.2f tlas=%.2f b0=%.2f b1=%.2f b2=%.2f b3=%.2f b4v=%.2f b4a=%.2f b4b=%.2f dlss=%.2f c2=%.2f gls=%.2f post=%.2f) moj(pre=%.2f fwd=%.2f pst=%.2f) wait=%.2f cpu(pre=%.2f dxr=%.2f prs=%.2f str=%.2f gm=%.2f) sc(tlas=%u emit=%u)",
+            frameIdx, snap.presentMs, snap.totalVptGpuMs, snap.unpackMs, snap.actorSkinMs, snap.tlasMs,
+            snap.b0Ms, snap.b1VisMs, snap.b2TraceMs, snap.b3ResMs, snap.b4vMs, snap.b4aMs, snap.b4bMs,
+            snap.dlssMs, snap.c2TransMs, snap.glassMs, snap.postMs,
+            snap.mojangPreMs, snap.mojangFwdMs, snap.mojangPostMs, snap.presentWaitMs,
+            snap.cpuPreDxrMs, snap.cpuDxrMs, snap.cpuPresentMs, snap.streamerMs, snap.cpuGameLogicMs,
+            snap.activeTlas, snap.activeEmit
         );
         AsyncLogger::Instance().LogHitch(buf);
     }

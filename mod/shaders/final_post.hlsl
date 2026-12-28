@@ -271,9 +271,11 @@ bool TraceLodWaterSsr(
     bool   hitGeo = false;
     bool   hitNat = false;
 
-    // 24 exponentially spaced screen-space steps from 3.5m -> tMax
-    [loop] for (uint si = 0u; si < 24u; ++si) {
-        float u = (float(si) + 0.35 + 0.65 * xi) * (1.0 / 24.0);
+    // Distance-adaptive exponential screen-space steps + 3-step binary refinement (14 steps far ocean, 20 steps near/mid)
+    uint  ssrSteps = (lodDist > 640.0) ? 14u : 20u;
+    float invSteps = rcp(float(ssrSteps));
+    [loop] for (uint si = 0u; si < ssrSteps; ++si) {
+        float u = (float(si) + 0.35 + 0.65 * xi) * invSteps;
         float t = 3.5 + (tMax - 3.5) * (u * u * 0.78 + u * 0.22);
         float3 pRel = waterRel + R * t;
         float4 clip = mul(float4(pRel, 1.0), g_ViewProj);

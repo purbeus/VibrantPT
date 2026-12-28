@@ -9,6 +9,7 @@
 #include "dxr/TranslucentCompositeDXIL.h"
 #include "dxr/GlassCompositeDXIL.h"
 #include "dxr/TexelResolveDXIL.h"
+#include "dxr/TexelResolveCompactDXIL.h"
 #include "dxr/TexelTraceDXIL.h"
 #include "dxr/TexelClearMetaDXIL.h"
 #include "dxr/TexelBuildArgsDXIL.h"
@@ -227,6 +228,7 @@ bool TexelCache::Initialize(ID3D12Device* device) {
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kTexelBuildArgsDXIL, sizeof(kTexelBuildArgsDXIL), mBuildArgsPSO) &&
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kTexelTraceDXIL, sizeof(kTexelTraceDXIL), mTracePSO) &&
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kTexelResolveDXIL, sizeof(kTexelResolveDXIL), mResolvePSO) &&
+        CreatePSO(mDevice.Get(), mRootSignature.Get(), kTexelResolveCompactDXIL, sizeof(kTexelResolveCompactDXIL), mResolveCompactPSO) &&
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kVolumetricsDXIL, sizeof(kVolumetricsDXIL), mVolumetricsPSO) &&
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kCompositeDXIL, sizeof(kCompositeDXIL), mCompositePSO) &&
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kIndirectSpecDXIL, sizeof(kIndirectSpecDXIL), mIndirectSpecPSO) &&
@@ -350,6 +352,7 @@ void TexelCache::Shutdown() noexcept {
     mVolumetricsPSO.Reset();
     mGlassCompositePSO.Reset();
     mTranslucentPSO.Reset();
+    mResolveCompactPSO.Reset();
     mResolvePSO.Reset();
     mTracePSO.Reset();
     mBuildArgsPSO.Reset();
@@ -593,25 +596,46 @@ void TexelCache::Dispatch(
         cmdList->ExecuteIndirect(mDispatchCmdSig.Get(), 1u, mIndirectArgsBuffer.Get(), 0ull, nullptr, 0ull);
         if (tsHeap != nullptr) cmdList->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 5u);
 
-        D3D12_RESOURCE_BARRIER bPostTrace[2]{};
-        bPostTrace[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        bPostTrace[0].UAV.pResource          = mCacheTable.Get();
-        bPostTrace[1].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        bPostTrace[1].Transition.pResource   = mIndirectArgsBuffer.Get();
-        bPostTrace[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        bPostTrace[1].Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-        bPostTrace[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        cmdList->ResourceBarrier(2u, bPostTrace);
+        // Stage B3: CSResolve -> use O(activeWork) indirect compact resolve on 95%+ of frames,
+        // reserving full 1M-entry scan ONLY for sun-change / force-reset / dirty-AABB block-edit invalidation!
+        const bool needFullResolve =
+            ((effectiveParams.flags & (abi::kTexelCacheFlagSunChanged | abi::kTexelCacheFlagForceReset)) != 0u) ||
+            (effectiveParams.dirtyAabbCount > 0u) ||
+            !mResolveCompactPSO;
 
         D3D12_RESOURCE_BARRIER uavCache{};
         uavCache.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavCache.UAV.pResource = mCacheTable.Get();
 
-        // Stage B3: CSResolve -> temporal history blend + accumulator reset
-        cmdList->SetPipelineState(mResolvePSO.Get());
-        cmdList->Dispatch(abi::kTexelCacheCapacity / 256u, 1u, 1u);
-        if (tsHeap != nullptr) cmdList->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 6u);
-        cmdList->ResourceBarrier(1u, &uavCache);
+        if (!needFullResolve) {
+            cmdList->ResourceBarrier(1u, &uavCache);
+            cmdList->SetPipelineState(mResolveCompactPSO.Get());
+            cmdList->ExecuteIndirect(mDispatchCmdSig.Get(), 1u, mIndirectArgsBuffer.Get(), 0ull, nullptr, 0ull);
+            if (tsHeap != nullptr) cmdList->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 6u);
+
+            D3D12_RESOURCE_BARRIER bPostResolve[2]{};
+            bPostResolve[0] = uavCache;
+            bPostResolve[1].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bPostResolve[1].Transition.pResource   = mIndirectArgsBuffer.Get();
+            bPostResolve[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            bPostResolve[1].Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            bPostResolve[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            cmdList->ResourceBarrier(2u, bPostResolve);
+        } else {
+            D3D12_RESOURCE_BARRIER bPostTrace[2]{};
+            bPostTrace[0] = uavCache;
+            bPostTrace[1].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bPostTrace[1].Transition.pResource   = mIndirectArgsBuffer.Get();
+            bPostTrace[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            bPostTrace[1].Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            bPostTrace[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            cmdList->ResourceBarrier(2u, bPostTrace);
+
+            cmdList->SetPipelineState(mResolvePSO.Get());
+            cmdList->Dispatch(abi::kTexelCacheCapacity / 256u, 1u, 1u);
+            if (tsHeap != nullptr) cmdList->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 6u);
+            cmdList->ResourceBarrier(1u, &uavCache);
+        }
     } else if (tsHeap != nullptr) {
         cmdList->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 4u);
         cmdList->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 5u);

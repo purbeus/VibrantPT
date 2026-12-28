@@ -91,6 +91,7 @@ rule("vibrantpt.dxil")
             { "translucent_composite.hlsl",      "CSTranslucent",     "cs_6_5", "TranslucentCompositeDXIL.h",        "kTranslucentCompositeDXIL" },
             { "glass_composite.hlsl",            "CSGlassComposite",  "cs_6_5", "GlassCompositeDXIL.h",              "kGlassCompositeDXIL" },
             { "texel_resolve.hlsl",              "CSResolve",         "cs_6_5", "TexelResolveDXIL.h",                "kTexelResolveDXIL" },
+            { "texel_resolve.hlsl",              "CSResolveCompact",  "cs_6_5", "TexelResolveCompactDXIL.h",         "kTexelResolveCompactDXIL" },
             { "texel_trace.hlsl",                "CSTrace",           "cs_6_5", "TexelTraceDXIL.h",                  "kTexelTraceDXIL" },
             { "texel_visibility.hlsl",           "CSClearWorkMeta",   "cs_6_5", "TexelClearMetaDXIL.h",              "kTexelClearMetaDXIL" },
             { "texel_visibility.hlsl",           "CSBuildTraceArgs",  "cs_6_5", "TexelBuildArgsDXIL.h",              "kTexelBuildArgsDXIL" },

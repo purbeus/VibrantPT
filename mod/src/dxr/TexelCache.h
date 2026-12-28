@@ -96,6 +96,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mBuildArgsPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mTracePSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mResolvePSO;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>   mResolveCompactPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mVolumetricsPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mCompositePSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mIndirectSpecPSO;
