@@ -1617,18 +1617,9 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                 bool   isGlassOverL = (c7Lod.a > 0.44 && c7Lod.a <= 0.88);
                 bool   isBlockLodC7 = (c7Lod.a > 0.37 && c7Lod.a <= 0.44) || (c7Lod.a > 0.88); // Copper grate or Nether portal
 
-                // Strict hardware-depth handoff + zero-X-ray co-planar rim crossfade:
-                //   - Empty sky pixels fill with 100% opaque BedrockLOD beyond tight 8..14m near-clip.
-                //   - Outer native perimeter pixels crossfade smoothly into BedrockLOD ONLY when native & LOD
-                //     depths agree within 6% (co-planar terrain/water match -> 0% X-ray dissolve through foreground!).
+                // Strict hardware-depth handoff: native chunks ALWAYS win 100% (0% LOD-over-real-chunk overwrite
+                // or checkerboard at any render distance!), while empty sky fills with BedrockLOD beyond 8..14m near-clip.
                 float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(8.0, 14.0, lodDist) : 0.0;
-                if (!natSky && !isBlockLodC7 && !isGlassOverL && lodWeight <= 0.001) {
-                    float natDist = length(ReconstructRelPos(sampleUv, rawNatD));
-                    float rimW    = smoothstep(fadeStart, fadeEnd, natDist);
-                    if (rimW > 0.001 && abs(lodDist - natDist) < max(natDist * 0.06, 5.0)) {
-                        lodWeight = rimW * 0.85;
-                    }
-                }
 
                 if (lodWeight > 0.001) {
                     float4 lodTap       = g_LodColor.Load(int3(px, 0));

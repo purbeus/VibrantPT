@@ -5,21 +5,21 @@
 #include "sky.hlsli"
 #include "physical_atmosphere.hlsli"
 
-// Fast 8-step exponential heightfield raymarch for distant LOD mountain/forest reflections in native water.
+// Refined heightfield raymarch for distant LOD mountain/forest reflections in native water
+// (binary-refined + grazing-damped so distant shoreline trees never stretch into dark barcode streaks).
 bool TraceLodWaterReflection(float3 startWorld, float3 R, float3 skyBg, out float3 outRefl) {
     outRefl = skyBg;
-    if ((g_CacheFlags & TEXEL_CACHE_FLAG_LOD_WATER_REFL) == 0u || g_LodAtmoParams.z < 0.5 || R.y <= 0.005) {
+    if ((g_CacheFlags & TEXEL_CACHE_FLAG_LOD_WATER_REFL) == 0u || g_LodAtmoParams.z < 0.5 || R.y <= 0.015) {
         return false;
     }
     float clipSize = max(g_LodClipParams.z, 256.0);
     float invClip  = rcp(clipSize);
-    float tPrev    = 80.0;
-    float hPrevErr = 1.0;
+    float tPrev    = 88.0;
     bool  hit      = false;
-    float tHit     = 0.0;
+    float tHi      = 0.0;
 
-    static const float kSteps[8] = { 96.0, 148.0, 228.0, 350.0, 540.0, 820.0, 1220.0, 1800.0 };
-    [unroll] for (uint s = 0u; s < 8u; ++s) {
+    static const float kSteps[10] = { 104.0, 144.0, 200.0, 280.0, 390.0, 540.0, 740.0, 1000.0, 1340.0, 1780.0 };
+    [unroll] for (uint s = 0u; s < 10u; ++s) {
         float  t   = kSteps[s];
         float3 p   = startWorld + R * t;
         float2 uv  = (p.xz - g_LodClipParams.xy) * invClip;
@@ -27,20 +27,30 @@ bool TraceLodWaterReflection(float3 startWorld, float3 R, float3 skyBg, out floa
         float  rawH = g_LodHeightClipmap.SampleLevel(g_LinearClamp, uv, 0);
         if (rawH <= 1e-4) { tPrev = t; continue; }
         float  mapH = rawH * 1023.0 - 64.0;
-        float  err  = p.y - mapH;
-        if (err <= 0.0) {
-            // Skip false flat-plane grazing self-hits right at water level on step 0
-            if (s == 0u && mapH <= startWorld.y + 1.5) { tPrev = t; hPrevErr = 1.0; continue; }
-            float fracT = saturate(hPrevErr * rcp(max(hPrevErr - err, 1e-3)));
-            tHit = lerp(tPrev, t, fracT);
-            hit  = true;
+        if (p.y <= mapH && mapH > startWorld.y + 2.0) {
+            tHi = t;
+            hit = true;
             break;
         }
-        tPrev    = t;
-        hPrevErr = err;
+        tPrev = t;
     }
     if (!hit) return false;
 
+    // 2-step binary refinement eliminates coarse-step shoreline spike stretching
+    float tLo = tPrev;
+    [unroll] for (uint bi = 0u; bi < 2u; ++bi) {
+        float  tMid  = 0.5 * (tLo + tHi);
+        float3 pMid  = startWorld + R * tMid;
+        float2 uvMid = clamp((pMid.xz - g_LodClipParams.xy) * invClip, 0.002, 0.998);
+        float  rawM  = g_LodHeightClipmap.SampleLevel(g_LinearClamp, uvMid, 0);
+        float  mapM  = rawM * 1023.0 - 64.0;
+        if (rawM > 1e-4 && pMid.y <= mapM && mapM > startWorld.y + 2.0) {
+            tHi = tMid;
+        } else {
+            tLo = tMid;
+        }
+    }
+    float  tHit  = tHi;
     float3 hitW  = startWorld + R * tHit;
     float2 hitUv = (hitW.xz - g_LodClipParams.xy) * invClip;
     // Point-sample alpha class tag so bilinear interpolation between water (1.0) and grass (0.25)
@@ -72,11 +82,12 @@ bool TraceLodWaterReflection(float3 startWorld, float3 R, float3 skyBg, out floa
         float  ndl     = max(dot(hitN, sunL), 0.0);
         float3 moonDir = (sunEl < 0.0 && sunL.y > 0.05) ? sunL : normalize(float3(-sunL.x, max(-sunL.y, 0.18), -sunL.z));
         float  moonNdl = max(dot(hitN, moonDir), 0.0);
-        float  slopeAo = lerp(0.72, 1.00, saturate(hitN.y));
-        float3 directS = alb * g_SunRadiance.rgb * (ndl * 0.88 * dayF * (1.0 - 0.72 * rain));
+        float  slopeAo = lerp(0.76, 1.00, saturate(hitN.y));
+        float3 directS = alb * g_SunRadiance.rgb * (ndl * 0.92 * dayF * (1.0 - 0.72 * rain));
         float3 directM = alb * float3(0.008, 0.013, 0.022) * (moonNdl * nightF * (1.0 - 0.65 * rain));
-        float3 amb     = alb * effSky * (slopeAo * lerp(0.14, 0.56, dayF));
-        lit = (directS + directM + amb) * 0.34;
+        // Softly lift golden-hour horizon sky bounce so distant tree reflections blend smoothly instead of harsh black silhouettes
+        float3 amb     = alb * max(effSky, skyBg * 0.35 * dayF) * (slopeAo * lerp(0.16, 0.62, dayF));
+        lit = (directS + directM + amb) * 0.38;
         if (cTapPt.a > 0.68 && cTapPt.a < 0.82) {
             lit += alb * lerp(1.5, 0.7, dayF) * 0.34; // True point-sampled emissive block hint
         }
@@ -100,10 +111,11 @@ bool TraceLodWaterReflection(float3 startWorld, float3 R, float3 skyBg, out floa
             (g_CacheFlags & TEXEL_CACHE_FLAG_ALPENGLOW) != 0u
         );
     }
-    // Clamp extreme grazing horizontal reflection streaks smoothly into horizon sky
-    float grazeFade = smoothstep(0.010, 0.085, R.y);
-    float distFade  = 1.0 - smoothstep(1200.0, 1800.0, tHit);
-    outRefl = lerp(skyBg, lit, distFade * grazeFade);
+    // Smooth entry past 96m DXR reflection horizon + grazing-angle fade (eliminates vertical comb streaks!)
+    float nearFade  = smoothstep(96.0, 152.0, tHit);
+    float grazeFade = smoothstep(0.025, 0.140, R.y);
+    float distFade  = 1.0 - smoothstep(1150.0, 1780.0, tHit);
+    outRefl = lerp(skyBg, lit, nearFade * distFade * grazeFade);
     return true;
 }
 

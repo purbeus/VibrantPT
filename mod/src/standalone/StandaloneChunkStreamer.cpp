@@ -2371,7 +2371,6 @@ void StandaloneChunkStreamer::NotifyBlockChanged(int32_t bx, int32_t by, int32_t
 
 namespace {
 std::atomic<int32_t> g_BiomeHashOff{ -1 };
-std::atomic<int32_t> g_BiomeSubVecOff{ -1 };
 
 bool IsValidBiomeIdent(const char* s, size_t n) noexcept {
     if (n < 3u || n > 40u) return false;
@@ -3658,14 +3657,15 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
         for (int ri = 0; ri < 4; ++ri) {
             if (rays[ri] >= 5) validRays[validCount++] = rays[ri];
         }
-        int baseRay = 0;
+        int pickedRay = 0;
+        int baseRay   = 0;
         if (validCount > 0) {
             std::sort(validRays, validRays + validCount);
             // Use minimum (or 2nd-smallest if 1 cardinal ray hits an unexplored void/border)
             // so lazily unloaded trailing chunks behind the player during flight never inflate rNat!
-            int picked = (validCount >= 3 && validRays[0] < 6) ? validRays[1] : validRays[0];
-            // Subtract 3 chunks for Bedrock's unmeshed ChunkSource server border ring
-            baseRay = std::max(6, picked - 3);
+            pickedRay = (validCount >= 3 && validRays[0] < 6) ? validRays[1] : validRays[0];
+            // Fallback when no RenderChunkBuilder::build peak is known yet: subtract 2ch for unmeshed border
+            baseRay = std::max(6, pickedRay - 2);
         }
         const float buildPeak = g_BuildWindowMaxChunks.exchange(0.0f, std::memory_order_relaxed);
         static float    sRecentBuildPeak = 0.0f;
@@ -3681,14 +3681,16 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                 sRecentBuildPeak = sRecentBuildPeak * 0.85f + buildPeak * 0.15f;
             }
         }
+        if (pickedRay >= 6 && sRecentBuildPeak > static_cast<float>(pickedRay)) {
+            sRecentBuildPeak = static_cast<float>(pickedRay);
+        }
+        // Prefer actual RenderChunkBuilder::build peak (capped by pickedRay, NOT pickedRay - 3!)
+        // so 8 RD reports ~8-9ch while 16 RD / 26 RD report their true 16ch / 26ch without freezing at 13ch!
         float obs = static_cast<float>(baseRay);
-        if (obs < 6.0f && sRecentBuildPeak >= 6.0f) {
-            obs = sRecentBuildPeak;
-        } else if (obs >= 6.0f && sRecentBuildPeak >= 6.0f) {
-            // ChunkSource often retains extra unmeshed server chunks beyond visual RD;
-            // prefer the actual rendered chunk peak (capped by baseRay + 2) so 8 RD reports ~8-10ch instead of 15ch!
-            obs = std::min(obs, sRecentBuildPeak + 1.0f);
-            obs = std::max(obs, 6.0f);
+        if (sRecentBuildPeak >= 6.0f) {
+            obs = (pickedRay >= 6)
+                ? std::clamp(sRecentBuildPeak, 6.0f, static_cast<float>(pickedRay))
+                : std::clamp(sRecentBuildPeak, 6.0f, 64.0f);
         }
         if (obs >= 6.0f && obs <= 64.0f) {
             const float prev = g_DetectedNativeChunks.load(std::memory_order_relaxed);
