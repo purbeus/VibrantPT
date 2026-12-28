@@ -453,36 +453,88 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     }
     else if (entityMask >= 0.5 && blkClass == 0u) {
         // Trust native Mojang MERS emissive channel (Endermen/Spider eyes, Blazes, Magma Cubes, Glow Squid, Warden, Allay)
-        // without blanket orange/magenta RGB heuristics that falsely lit up Decorated Pot trim, Shulker Boxes, and Banners.
-        if (emissive > 0.01) {
-            ipbrEmT = max(ipbrEmT, uint(clamp(round(emissive * 15.0) + 2.0, 6.0, 14.0)));
+        // without over-amplifying tiny sheen noise (<0.035) on Happy Ghasts/mobs or falsely lighting pots/banners.
+        if (emissive > 0.035) {
+            ipbrEmT = max(ipbrEmT, uint(clamp(round(emissive * 15.0), 2.0, 14.0)));
         }
         // Stained-glass / colored BeaconBeam inner core rendered in actor prepass with emissive == 0:
-        // Verify exact vertical column geometry (>2.5 blocks tall, <0.75 blocks XZ drift, flat vertical normal, uniform beam color)
-        // -> zero false positives on mobs/banners/chests, makes cyan & all stained-glass beacons glow vibrantly day & night!
+        // Verify BOTH tall vertical column geometry (ySpan > 1.2m, <0.65m XZ drift, flat vertical normal, uniform color)
+        // AND strict horizontal narrowness (<0.70m wide on BOTH left & right!) -> 100% rejects 4x4x4 Happy Ghasts & wide
+        // mob/banner faces while making single & triple stained-glass beacons glow vibrantly day & night!
         if (ipbrEmT == 0u && abs(origWorldN.y) < 0.08 && sPeak > 0.08) {
             int2 srcMaxB = int2(g_SrcSize) - 1;
             int  vStepB  = max(int(g_SrcSize.y / 45u), 16);
-            int2 upPxB   = clamp(int2(srcPx) + int2(0, -vStepB), int2(0, 0), srcMaxB);
-            int2 dnPxB   = clamp(int2(srcPx) + int2(0,  vStepB), int2(0, 0), srcMaxB);
-            float dUpB   = g_RdDepth.Load(int3(upPxB, 0));
-            float dDnB   = g_RdDepth.Load(int3(dnPxB, 0));
-            bool  skyUpB = (g_DepthInverted == 0u) ? (dUpB >= 0.99999) : (dUpB <= 1e-5);
-            bool  skyDnB = (g_DepthInverted == 0u) ? (dDnB >= 0.99999) : (dDnB <= 1e-5);
-            if (!skyUpB && !skyDnB) {
-                float2 uvUpB = (float2(upPxB) + 0.5) / float2(g_SrcSize);
-                float2 uvDnB = (float2(dnPxB) + 0.5) / float2(g_SrcSize);
-                float4 rUpH  = mul(float4(uvUpB.x * 2.0 - 1.0, 1.0 - uvUpB.y * 2.0, dUpB, 1.0), g_InvViewProj);
-                float4 rDnH  = mul(float4(uvDnB.x * 2.0 - 1.0, 1.0 - uvDnB.y * 2.0, dDnB, 1.0), g_InvViewProj);
-                float3 rUpP  = rUpH.xyz * ((abs(rUpH.w) > 1e-6) ? rcp(rUpH.w) : 1.0);
-                float3 rDnP  = rDnH.xyz * ((abs(rDnH.w) > 1e-6) ? rcp(rDnH.w) : 1.0);
-                float  xzDrU = length(rUpP.xz - relP.xz);
-                float  xzDrD = length(rDnP.xz - relP.xz);
-                float  ySpan = abs(rUpP.y - rDnP.y);
-                float3 cUpB  = g_RdColorMetalSss.Load(int3(upPxB, 0)).rgb;
-                float3 cDnB  = g_RdColorMetalSss.Load(int3(dnPxB, 0)).rgb;
-                if (xzDrU < 0.75 && xzDrD < 0.75 && ySpan > 2.5 &&
-                    length(cUpB - s) < 0.16 && length(cDnB - s) < 0.16) {
+            int  vStepH  = max(vStepB / 2, 8);
+            bool vertOk  = false;
+            float pxPerM = 0.0;
+            [unroll] for (int vi = 0; vi < 2; ++vi) {
+                if (vertOk) break;
+                int  vs    = (vi == 0) ? vStepB : vStepH;
+                int2 upPxB = clamp(int2(srcPx) + int2(0, -vs), int2(0, 0), srcMaxB);
+                int2 dnPxB = clamp(int2(srcPx) + int2(0,  vs), int2(0, 0), srcMaxB);
+                float dUpB = g_RdDepth.Load(int3(upPxB, 0));
+                float dDnB = g_RdDepth.Load(int3(dnPxB, 0));
+                bool skyUpB = (g_DepthInverted == 0u) ? (dUpB >= 0.99999) : (dUpB <= 1e-5);
+                bool skyDnB = (g_DepthInverted == 0u) ? (dDnB >= 0.99999) : (dDnB <= 1e-5);
+                if (!skyUpB && !skyDnB) {
+                    float2 uvUpB = (float2(upPxB) + 0.5) / float2(g_SrcSize);
+                    float2 uvDnB = (float2(dnPxB) + 0.5) / float2(g_SrcSize);
+                    float4 rUpH  = mul(float4(uvUpB.x * 2.0 - 1.0, 1.0 - uvUpB.y * 2.0, dUpB, 1.0), g_InvViewProj);
+                    float4 rDnH  = mul(float4(uvDnB.x * 2.0 - 1.0, 1.0 - uvDnB.y * 2.0, dDnB, 1.0), g_InvViewProj);
+                    float3 rUpP  = rUpH.xyz * ((abs(rUpH.w) > 1e-6) ? rcp(rUpH.w) : 1.0);
+                    float3 rDnP  = rDnH.xyz * ((abs(rDnH.w) > 1e-6) ? rcp(rDnH.w) : 1.0);
+                    float  xzDrU = length(rUpP.xz - relP.xz);
+                    float  xzDrD = length(rDnP.xz - relP.xz);
+                    float  ySpan = abs(rUpP.y - rDnP.y);
+                    float3 cUpB  = g_RdColorMetalSss.Load(int3(upPxB, 0)).rgb;
+                    float3 cDnB  = g_RdColorMetalSss.Load(int3(dnPxB, 0)).rgb;
+                    if (xzDrU < 0.65 && xzDrD < 0.65 && ySpan > 1.20 &&
+                        length(cUpB - s) < 0.16 && length(cDnB - s) < 0.16) {
+                        vertOk = true;
+                        pxPerM = (2.0 * float(vs)) * rcp(max(ySpan, 0.25));
+                    }
+                }
+            }
+            if (vertOk && pxPerM > 1.0) {
+                // Probe +/-0.38m and +/-0.62m horizontally in world-matched pixels:
+                // a 0.40m BeaconBeam MUST drop off on BOTH sides (even between 1m-spaced triple beacons!),
+                // whereas a 4.0m Happy Ghast stays flat & continuous on at least one side!
+                int h1 = clamp(int(round(0.38 * pxPerM)), 3, int(g_SrcSize.x / 10u));
+                int h2 = clamp(int(round(0.62 * pxPerM)), h1 + 2, int(g_SrcSize.x / 6u));
+                bool leftOff  = false;
+                bool rightOff = false;
+                [unroll] for (int hi = 0; hi < 2; ++hi) {
+                    int hs = (hi == 0) ? h1 : h2;
+                    int2 lPx = clamp(int2(srcPx) + int2(-hs, 0), int2(0, 0), srcMaxB);
+                    int2 rPx = clamp(int2(srcPx) + int2( hs, 0), int2(0, 0), srcMaxB);
+                    float dL = g_RdDepth.Load(int3(lPx, 0));
+                    float dR = g_RdDepth.Load(int3(rPx, 0));
+                    bool skyL = (g_DepthInverted == 0u) ? (dL >= 0.99999) : (dL <= 1e-5);
+                    bool skyR = (g_DepthInverted == 0u) ? (dR >= 0.99999) : (dR <= 1e-5);
+                    if (skyL) {
+                        leftOff = true;
+                    } else if (!leftOff) {
+                        float2 uvL = (float2(lPx) + 0.5) / float2(g_SrcSize);
+                        float4 rLH = mul(float4(uvL.x * 2.0 - 1.0, 1.0 - uvL.y * 2.0, dL, 1.0), g_InvViewProj);
+                        float3 rLP = rLH.xyz * ((abs(rLH.w) > 1e-6) ? rcp(rLH.w) : 1.0);
+                        float3 cL  = g_RdColorMetalSss.Load(int3(lPx, 0)).rgb;
+                        if (abs(dot(rLP - relP, origWorldN)) > 0.18 || length(rLP.xz - relP.xz) > 0.85 || length(cL - s) > 0.16) {
+                            leftOff = true;
+                        }
+                    }
+                    if (skyR) {
+                        rightOff = true;
+                    } else if (!rightOff) {
+                        float2 uvR = (float2(rPx) + 0.5) / float2(g_SrcSize);
+                        float4 rRH = mul(float4(uvR.x * 2.0 - 1.0, 1.0 - uvR.y * 2.0, dR, 1.0), g_InvViewProj);
+                        float3 rRP = rRH.xyz * ((abs(rRH.w) > 1e-6) ? rcp(rRH.w) : 1.0);
+                        float3 cR  = g_RdColorMetalSss.Load(int3(rPx, 0)).rgb;
+                        if (abs(dot(rRP - relP, origWorldN)) > 0.18 || length(rRP.xz - relP.xz) > 0.85 || length(cR - s) > 0.16) {
+                            rightOff = true;
+                        }
+                    }
+                }
+                if (leftOff && rightOff) {
                     ipbrEmT = 15u;
                     linearAlbedo = max(linearAlbedo, s * 0.55);
                 }

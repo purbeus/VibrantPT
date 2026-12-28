@@ -511,7 +511,8 @@ bool TraceClosestHit(
     float       tMax,
     uint        instanceMask,
     bool        hasRealAtlas,
-    out HitInfo outHit
+    out HitInfo outHit,
+    bool        skipFlora = false
 ) {
     outHit = (HitInfo)0;
 
@@ -534,10 +535,10 @@ bool TraceClosestHit(
                 q.CandidatePrimitiveIndex(),
                 q.CandidateTriangleBarycentrics()
             );
-            if (uv.x >= 1.5 && uv.x < 2099.5 && candT > 26.0) {
+            if (uv.x >= 1.5 && uv.x < 2099.5 && (skipFlora || candT > 26.0)) {
                 continue;
             }
-            if (((uv.x >= 2099.5 && uv.x < 4095.5) || uv.x <= -2.5) && candT > 44.0) {
+            if (((uv.x >= 2099.5 && uv.x < 4095.5) || uv.x <= -2.5) && (skipFlora || candT > 44.0)) {
                 q.CommitNonOpaqueTriangleHit();
             } else {
                 float3 candW = g_CameraPos.xyz + origin + dir * candT;

@@ -315,9 +315,11 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
         if (dot(N, L) > 0.001 && dot(geoN, L) > 0.01) {
             float3 F = F_Schlick(max(dot(V_spec, H), 0.0), max(F0, float3(0.06, 0.06, 0.06)));
             HitInfo hit;
-            bool gotRefl = (roughness <= 0.25 && distToCam <= 32.0)
-                ? TraceClosestHit(directOrigin, L, 0.01, reflMaxDist, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | entMask, hasAtlas, hit)
-                : TraceClosestHitOpaque(directOrigin, L, 0.01, reflMaxDist, RAY_MASK_OPAQUE | entMask, hasAtlas, hit);
+            // Always include RAY_MASK_CUTOUT in glossy reflections so structural cutouts (copper trapdoors,
+            // wooden trapdoors, doors, copper grates) reflect crisply on glossy stone/deepslate floors even
+            // when roughness > 0.25 or distToCam > 32m; skipFlora keeps rough/far reflections fast.
+            bool skipReflFlora = !(roughness <= 0.25 && distToCam <= 32.0);
+            bool gotRefl = TraceClosestHit(directOrigin, L, 0.01, reflMaxDist, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | entMask, hasAtlas, hit, skipReflFlora);
             if (gotRefl) {
                 if ((hit.instanceFlags & 4u) != 0u) {
                     hit.worldNormal = normalize(float3(-L.x, max(-L.y, 0.35), -L.z));

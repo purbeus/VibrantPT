@@ -1229,7 +1229,13 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         info.cutoutMaskId = static_cast<uint16_t>(wicMask);
         info.matIdTop     = resolveMat64(0);
         info.matIdSide    = resolveMat64(2);
-        info.shapeMeta    = static_cast<uint8_t>((trds.openBit ? 8u : 0u) | (trds.upsideDown ? 4u : 0u) | (trds.direction & 3));
+        int effTrapDir = trds.direction & 3;
+        if (!trds.hasDirection && trds.hasCardinalDir) {
+            // cardinalDir {0=north(-Z), 1=south(+Z), 2=west(-X), 3=east(+X)} -> GetTrapdoorBounds dir {3, 2, 1, 0}
+            static constexpr int kTrapCardToDir[4] = { 3, 2, 1, 0 };
+            effTrapDir = kTrapCardToDir[trds.cardinalDir & 3u];
+        }
+        info.shapeMeta    = static_cast<uint8_t>((trds.openBit ? 8u : 0u) | (trds.upsideDown ? 4u : 0u) | (effTrapDir & 3));
         if (wicMask > 0u) {
             info.voxelClass = 7u; // Perforated cutout trapdoor (automatic WIC 16x16 bitmask)
             info.shapeKind  = 1u;
@@ -3795,7 +3801,7 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                 }
                 const int lodSpiralR = std::clamp(
                     static_cast<int>(std::ceil(g_DetectedNativeChunks.load(std::memory_order_relaxed))),
-                    6, 10
+                    6, 12
                 );
                 for (int r = 0; r <= lodSpiralR; ++r) {
                     for (int dx = -r; dx <= r; ++dx) {
@@ -3826,6 +3832,55 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                         const void* liveStor = ResolveSubChunkStorage(lcChk.get(), sy, mStructs, dummyMinY, 0u);
                         if (liveStor != nullptr && liveStor != sit->second) {
                             EnqueueSubchunk(ck.cx, ck.cy, ck.cz, true);
+                        }
+                    }
+                }
+            }
+            // Live-LOD Subchunk-Mask Refresh Sweep (1/4-striped across r<=12):
+            // Catches chunks that previously aborted on sawPlaceholderSubchunk OR received new upper sky subchunks
+            // (e.g. airships / towers at Y=100..220 arriving after ground subchunks on Realms) so NO vertical slice is ever dropped!
+            if (interop::InteropHost::Instance().WantsLiveChunkSnapshots()) {
+                static uint32_t sLodSweepStripe = 0u;
+                const uint32_t lodStripe = (sLodSweepStripe++) & 3u;
+                const int lodSweepR = std::clamp(
+                    static_cast<int>(std::ceil(g_DetectedNativeChunks.load(std::memory_order_relaxed))),
+                    6, 12
+                );
+                for (int dx = -lodSweepR; dx <= lodSweepR; ++dx) {
+                    if ((static_cast<uint32_t>(dx + 32) & 3u) != lodStripe) continue;
+                    for (int dz = -lodSweepR; dz <= lodSweepR; ++dz) {
+                        const int32_t cx = camCx + dx;
+                        const int32_t cz = camCz + dz;
+                        std::shared_ptr<void> lcLod = SafeGetExistingChunk(chunkSrc, cx, cz, mStructs.csGetExistingChunkVidx);
+                        if (!lcLod) continue;
+                        uint32_t liveMask = 0u;
+                        for (int32_t sy = -4; sy <= 19; ++sy) {
+                            if (ResolveSubChunkStorage(lcLod.get(), sy, mStructs, dummyMinY, 0u) != nullptr ||
+                                ResolveSubChunkStorage(lcLod.get(), sy, mStructs, dummyMinY, 1u) != nullptr) {
+                                liveMask |= (1u << static_cast<uint32_t>(sy + 4));
+                            }
+                        }
+                        if (liveMask == 0u) continue;
+                        uint32_t newBits = 0u;
+                        {
+                            std::lock_guard<std::mutex> llk(g_LiveLodMutex);
+                            auto it = g_LiveLodSubchunkMask.find(Chunk2DKey{ cx, cz });
+                            if (it == g_LiveLodSubchunkMask.end()) {
+                                newBits = liveMask;
+                            } else {
+                                newBits = liveMask & ~it->second;
+                            }
+                        }
+                        if (newBits != 0u) {
+                            // Pass an exact newly-present subchunk bit so EnqueueLiveLodChunk accepts the upgrade cleanly
+                            int32_t hintCy = -999;
+                            for (int32_t sy = 19; sy >= -4; --sy) {
+                                if ((newBits & (1u << static_cast<uint32_t>(sy + 4))) != 0u) {
+                                    hintCy = sy;
+                                    break;
+                                }
+                            }
+                            EnqueueLiveLodChunk(cx, cz, false, hintCy);
                         }
                     }
                 }

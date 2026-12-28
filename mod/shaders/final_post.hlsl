@@ -693,40 +693,56 @@ void CSBloomPrefilter(uint3 tid : SV_DispatchThreadID) {
             float c7h = g_Color7.SampleLevel(g_PointClamp, suv, 0).a;
             if (c7h <= 0.10) {
                 float3 preH       = max(g_Color0.SampleLevel(g_LinearClamp, suv, 0).rgb, 0.0);
-                float3 fwdAdd     = max(s - preH, 0.0);
+                float3 fwdDiffH   = s - preH;
+                float3 fwdAdd     = max(fwdDiffH, 0.0);
                 float  fL         = Luminance(fwdAdd);
                 float  sPeak      = max(s.r, max(s.g, s.b));
                 float  preHPeak   = max(preH.r, max(preH.g, preH.b));
                 float  addPeakB   = max(fwdAdd.r, max(fwdAdd.g, fwdAdd.b));
-                float  excessPeak = max(abs(s.r - preH.r), max(abs(s.g - preH.g), abs(s.b - preH.b)));
+                float  excessPeak = max(abs(fwdDiffH.r), max(abs(fwdDiffH.g), abs(fwdDiffH.b)));
                 bool   isSkyB     = IsFarSkyDepth(g_Depth0.SampleLevel(g_PointClamp, suv, 0));
-                float  nearWB     = (excessPeak > 0.24 && sPeak > preHPeak + 0.24) ? smoothstep(1.20, 2.50, sPeak) : 0.0;
+                float  nearWB     = 0.0;
                 float  farWB      = 0.0;
-                if (isSkyB && addPeakB > 0.04 && sPeak > preHPeak * 1.15 + 0.03) {
-                    // Narrow vertical beam guard (BOTH sides must drop off within 3*hOff): prevents wide banners over night sky from getting 3.2x beacon bloom!
-                    float2 hOffU  = float2(max(1.0 / 100.0, 16.0 * srcTexel.x), 0.0);
+                if (excessPeak > 0.030) {
+                    // Unified narrow vertical BeaconBeam geometry guard across sky AND terrain (supports single & triple side-by-side beams!):
+                    // 3 horizontal taps (1x, 2x, 4x hOffU = 0.83%, 1.67%, 3.33% screen width) always find the air gap between triple beacons
+                    // while rejecting wide white/yellow hanging banners (8%..25% wide) so banners NEVER bloom like neon signs!
+                    float2 hOffU  = float2(max(1.0 / 120.0, 12.0 * srcTexel.x), 0.0);
                     float2 vOffU  = float2(0.0, max(1.0 / 120.0, 10.0 * srcTexel.y));
                     float3 l1B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv - hOffU,       0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv - hOffU,       0.001, 0.999), 0).rgb);
-                    float3 l2B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv - hOffU * 2.5, 0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv - hOffU * 2.5, 0.001, 0.999), 0).rgb);
+                    float3 l2B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv - hOffU * 2.0, 0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv - hOffU * 2.0, 0.001, 0.999), 0).rgb);
+                    float3 l3B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv - hOffU * 4.0, 0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv - hOffU * 4.0, 0.001, 0.999), 0).rgb);
                     float3 r1B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv + hOffU,       0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv + hOffU,       0.001, 0.999), 0).rgb);
-                    float3 r2B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv + hOffU * 2.5, 0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv + hOffU * 2.5, 0.001, 0.999), 0).rgb);
+                    float3 r2B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv + hOffU * 2.0, 0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv + hOffU * 2.0, 0.001, 0.999), 0).rgb);
+                    float3 r3B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv + hOffU * 4.0, 0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv + hOffU * 4.0, 0.001, 0.999), 0).rgb);
                     float3 u1B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv - vOffU,       0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv - vOffU,       0.001, 0.999), 0).rgb);
                     float3 d1B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv + vOffU,       0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv + vOffU,       0.001, 0.999), 0).rgb);
-                    float  lMinB  = min(max(l1B.r, max(l1B.g, l1B.b)), max(l2B.r, max(l2B.g, l2B.b)));
-                    float  rMinB  = min(max(r1B.r, max(r1B.g, r1B.b)), max(r2B.r, max(r2B.g, r2B.b)));
-                    float  vMaxB  = max(max(u1B.r, max(u1B.g, u1B.b)), max(d1B.r, max(d1B.g, d1B.b)));
-                    if (max(lMinB, rMinB) < addPeakB * 0.42 && vMaxB > addPeakB * 0.28) {
-                        farWB = smoothstep(0.04, 0.22, addPeakB);
+                    float3 u2B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv - vOffU * 5.0, 0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv - vOffU * 5.0, 0.001, 0.999), 0).rgb);
+                    float3 d2B    = abs(g_SrcColor5.SampleLevel(g_LinearClamp, clamp(suv + vOffU * 5.0, 0.001, 0.999), 0).rgb - g_Color0.SampleLevel(g_LinearClamp, clamp(suv + vOffU * 5.0, 0.001, 0.999), 0).rgb);
+                    float  lMinB  = min(max(l1B.r, max(l1B.g, l1B.b)), min(max(l2B.r, max(l2B.g, l2B.b)), max(l3B.r, max(l3B.g, l3B.b))));
+                    float  rMinB  = min(max(r1B.r, max(r1B.g, r1B.b)), min(max(r2B.r, max(r2B.g, r2B.b)), max(r3B.r, max(r3B.g, r3B.b))));
+                    float  vMax1B = max(max(u1B.r, max(u1B.g, u1B.b)), max(d1B.r, max(d1B.g, d1B.b)));
+                    float  vMax2B = max(max(u2B.r, max(u2B.g, u2B.b)), max(d2B.r, max(d2B.g, d2B.b)));
+                    float  hThrB  = isSkyB ? 0.44 : 0.34;
+                    float  vThrB  = isSkyB ? 0.24 : 0.30;
+                    if (max(lMinB, rMinB) < excessPeak * hThrB && vMax1B > excessPeak * vThrB && vMax2B > excessPeak * (vThrB * 0.72)) {
+                        nearWB = (sPeak > preHPeak + 0.24) ? smoothstep(1.20, 2.50, sPeak) : 0.0;
+                        farWB  = smoothstep(0.030, 0.16, excessPeak);
                     }
                 }
                 beaconWB          = max(nearWB, farWB);
-                float3 bBloomBase = (nearWB >= farWB) ? s : (preH + fwdAdd * lerp(1.65, 3.20, nightBloomFogW));
+                float3 bGainAdd   = (addPeakB > 0.03) ? (fwdAdd * lerp(1.85, 3.20, nightBloomFogW))
+                                                      : (max(s, float3(0.08, 0.08, 0.08)) * lerp(1.45, 2.10, nightBloomFogW));
+                float3 bBloomBase = (nearWB >= farWB) ? s : (preH + bGainAdd);
                 float  bPeak      = max(bBloomBase.r, max(bBloomBase.g, bBloomBase.b));
                 float3 bBloomCol  = bBloomBase * ((bPeak > 6.0) ? ((6.0 + (bPeak - 6.0) * 0.25) * rcp(bPeak)) : 1.0);
                 float3 nBloomCol  = s;
-                if (fL > 0.03) {
-                    float fCap = lerp(0.14, 0.28, nightBloomFogW);
-                    nBloomCol = preH + fwdAdd * (fCap * rcp(1.0 + fL * 1.10));
+                if (excessPeak > 0.03) {
+                    float fCap = lerp(0.14, 0.26, nightBloomFogW);
+                    // Prevent opaque forward white/yellow banners (even in front of bright sky!) from blooming
+                    float3 bannerSafe = min(s * 0.45, float3(0.55, 0.55, 0.55));
+                    float3 partSafe   = preH + fwdAdd * (fCap * rcp(1.0 + fL * 1.15));
+                    nBloomCol = (fL > 0.03 && sPeak > preHPeak + 0.12) ? min(partSafe, bannerSafe + preH * 0.35) : partSafe;
                 }
                 s = lerp(nBloomCol, bBloomCol, beaconWB);
             }
@@ -1223,48 +1239,60 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                         float excessPeak  = max(fwdExcess.r, max(fwdExcess.g, fwdExcess.b));
                         float minChanDrop = min(fwdSigned.r, min(fwdSigned.g, fwdSigned.b));
                         float hdrChroma   = max(hdr.r, max(hdr.g, hdr.b)) - min(hdr.r, min(hdr.g, hdr.b));
-                        float nearBeaconW = (!isActorFwd && !isPortalFwd && excessPeak > 0.24 && hdrPeak > prePeak + 0.24)
-                            ? smoothstep(1.20, 2.50, hdrPeak)
-                            : 0.0;
-                        // A4/B6.3: Distant, Daytime & Stained-Glass BeaconBeam HDR core over sky/clouds/terrain —
-                        // ALWAYS verify narrow vertical column geometry (BOTH left & right drop off within 3*hOff,
-                        // and continuous vertical beam above/below) so hanging banners over night sky & banner edges
-                        // NEVER trigger 6.5x beacon boosting or cyan-white edge fringes!
+                        float nearBeaconW = 0.0;
+                        // Unified near, distant, daytime & stained-glass BeaconBeam HDR core over sky/clouds/terrain:
+                        // 3 horizontal taps (1x, 2x, 4x hOffB = 0.83%, 1.67%, 3.33% screen width) ALWAYS locate the air gap
+                        // even on nearby triple side-by-side beacons, while tall vertical continuation (1x, 5x, 9x vOffB)
+                        // strictly rejects hanging banners (8%..25% wide, <=2 blocks tall) so banners NEVER glow like beacons!
                         float farBeaconW = 0.0;
-                        if (!isPortalFwd && excessPeak > 0.020 && (!isActorFwd || (isSkyDepth && hdrLum < preLum))) {
+                        if (!isPortalFwd && excessPeak > 0.020) {
                             int2 szMaxB = int2(g_OutSize) - 1;
-                            int  hOffB  = max(int(g_OutSize.x / 100u), 16);
+                            int  hOffB  = max(int(g_OutSize.x / 120u), 12);
                             int  vOffB  = max(int(g_OutSize.y / 120u), 10);
                             float2 invSB = rcp(max(float2(g_OutSize), float2(1.0, 1.0)));
-                            int2 lPxB  = clamp(int2(px) + int2(-hOffB, 0), int2(0, 0), szMaxB);
-                            int2 rPxB  = clamp(int2(px) + int2( hOffB, 0), int2(0, 0), szMaxB);
-                            int2 l2PxB = clamp(int2(px) + int2(-hOffB * 3, 0), int2(0, 0), szMaxB);
-                            int2 r2PxB = clamp(int2(px) + int2( hOffB * 3, 0), int2(0, 0), szMaxB);
-                            int2 uPxB  = clamp(int2(px) + int2(0, -vOffB), int2(0, 0), szMaxB);
-                            int2 dPxB  = clamp(int2(px) + int2(0,  vOffB), int2(0, 0), szMaxB);
-                            int2 u2PxB = clamp(int2(px) + int2(0, -vOffB * 4), int2(0, 0), szMaxB);
-                            int2 d2PxB = clamp(int2(px) + int2(0,  vOffB * 4), int2(0, 0), szMaxB);
-                            float3 lAddB  = abs(g_SrcColor5.Load(int3(lPxB,  0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(lPxB)  + 0.5) * invSB, 0).rgb);
-                            float3 rAddB  = abs(g_SrcColor5.Load(int3(rPxB,  0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(rPxB)  + 0.5) * invSB, 0).rgb);
+                            int2 l1PxB = clamp(int2(px) + int2(-hOffB,     0), int2(0, 0), szMaxB);
+                            int2 l2PxB = clamp(int2(px) + int2(-hOffB * 2, 0), int2(0, 0), szMaxB);
+                            int2 l3PxB = clamp(int2(px) + int2(-hOffB * 4, 0), int2(0, 0), szMaxB);
+                            int2 r1PxB = clamp(int2(px) + int2( hOffB,     0), int2(0, 0), szMaxB);
+                            int2 r2PxB = clamp(int2(px) + int2( hOffB * 2, 0), int2(0, 0), szMaxB);
+                            int2 r3PxB = clamp(int2(px) + int2( hOffB * 4, 0), int2(0, 0), szMaxB);
+                            int2 u1PxB = clamp(int2(px) + int2(0, -vOffB),     int2(0, 0), szMaxB);
+                            int2 d1PxB = clamp(int2(px) + int2(0,  vOffB),     int2(0, 0), szMaxB);
+                            int2 u2PxB = clamp(int2(px) + int2(0, -vOffB * 5), int2(0, 0), szMaxB);
+                            int2 d2PxB = clamp(int2(px) + int2(0,  vOffB * 5), int2(0, 0), szMaxB);
+                            int2 u3PxB = clamp(int2(px) + int2(0, -vOffB * 9), int2(0, 0), szMaxB);
+                            int2 d3PxB = clamp(int2(px) + int2(0,  vOffB * 9), int2(0, 0), szMaxB);
+                            float3 l1AddB = abs(g_SrcColor5.Load(int3(l1PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(l1PxB) + 0.5) * invSB, 0).rgb);
                             float3 l2AddB = abs(g_SrcColor5.Load(int3(l2PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(l2PxB) + 0.5) * invSB, 0).rgb);
+                            float3 l3AddB = abs(g_SrcColor5.Load(int3(l3PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(l3PxB) + 0.5) * invSB, 0).rgb);
+                            float3 r1AddB = abs(g_SrcColor5.Load(int3(r1PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(r1PxB) + 0.5) * invSB, 0).rgb);
                             float3 r2AddB = abs(g_SrcColor5.Load(int3(r2PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(r2PxB) + 0.5) * invSB, 0).rgb);
-                            float3 uAddB  = abs(g_SrcColor5.Load(int3(uPxB,  0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(uPxB)  + 0.5) * invSB, 0).rgb);
-                            float3 dAddB  = abs(g_SrcColor5.Load(int3(dPxB,  0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(dPxB)  + 0.5) * invSB, 0).rgb);
+                            float3 r3AddB = abs(g_SrcColor5.Load(int3(r3PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(r3PxB) + 0.5) * invSB, 0).rgb);
+                            float3 u1AddB = abs(g_SrcColor5.Load(int3(u1PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(u1PxB) + 0.5) * invSB, 0).rgb);
+                            float3 d1AddB = abs(g_SrcColor5.Load(int3(d1PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(d1PxB) + 0.5) * invSB, 0).rgb);
                             float3 u2AddB = abs(g_SrcColor5.Load(int3(u2PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(u2PxB) + 0.5) * invSB, 0).rgb);
                             float3 d2AddB = abs(g_SrcColor5.Load(int3(d2PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(d2PxB) + 0.5) * invSB, 0).rgb);
-                            float  lPkB   = min(max(lAddB.r,  max(lAddB.g,  lAddB.b)),  max(l2AddB.r, max(l2AddB.g, l2AddB.b)));
-                            float  rPkB   = min(max(rAddB.r,  max(rAddB.g,  rAddB.b)),  max(r2AddB.r, max(r2AddB.g, r2AddB.b)));
-                            float  uPkB   = max(uAddB.r,  max(uAddB.g,  uAddB.b));
-                            float  dPkB   = max(dAddB.r,  max(dAddB.g,  dAddB.b));
+                            float3 u3AddB = abs(g_SrcColor5.Load(int3(u3PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(u3PxB) + 0.5) * invSB, 0).rgb);
+                            float3 d3AddB = abs(g_SrcColor5.Load(int3(d3PxB, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(d3PxB) + 0.5) * invSB, 0).rgb);
+                            float  lPkB   = min(max(l1AddB.r, max(l1AddB.g, l1AddB.b)), min(max(l2AddB.r, max(l2AddB.g, l2AddB.b)), max(l3AddB.r, max(l3AddB.g, l3AddB.b))));
+                            float  rPkB   = min(max(r1AddB.r, max(r1AddB.g, r1AddB.b)), min(max(r2AddB.r, max(r2AddB.g, r2AddB.b)), max(r3AddB.r, max(r3AddB.g, r3AddB.b))));
+                            float  u1PkB  = max(u1AddB.r, max(u1AddB.g, u1AddB.b));
+                            float  d1PkB  = max(d1AddB.r, max(d1AddB.g, d1AddB.b));
                             float  u2PkB  = max(u2AddB.r, max(u2AddB.g, u2AddB.b));
                             float  d2PkB  = max(d2AddB.r, max(d2AddB.g, d2AddB.b));
+                            float  u3PkB  = max(u3AddB.r, max(u3AddB.g, u3AddB.b));
+                            float  d3PkB  = max(d3AddB.r, max(d3AddB.g, d3AddB.b));
                             float  cAbs   = max(abs(fwdSigned.r), max(abs(fwdSigned.g), abs(fwdSigned.b)));
-                            float  hThr   = isSkyDepth ? 0.42 : 0.28;
-                            float  vThr   = isSkyDepth ? 0.22 : 0.35;
-                            // Require BOTH left & right drop-off (max(lPkB, rPkB)) + tall vertical beam continuation!
+                            float  hThr   = isSkyDepth ? 0.44 : 0.34;
+                            float  vThr   = isSkyDepth ? 0.22 : 0.28;
                             bool   narrowBothSides = (max(lPkB, rPkB) < cAbs * hThr);
-                            bool   tallVertical    = (max(uPkB, dPkB) > cAbs * vThr) && (max(u2PkB, d2PkB) > cAbs * (vThr * 0.75));
+                            bool   tallVertical    = (max(u1PkB, d1PkB) > cAbs * vThr) &&
+                                                     (max(u2PkB, d2PkB) > cAbs * (vThr * 0.72)) &&
+                                                     (max(u3PkB, d3PkB) > cAbs * (vThr * 0.55) || (min(u1PkB, d1PkB) > cAbs * vThr && min(u2PkB, d2PkB) > cAbs * (vThr * 0.70)));
                             if (narrowBothSides && tallVertical) {
+                                nearBeaconW = (excessPeak > 0.24 && hdrPeak > prePeak + 0.24)
+                                    ? smoothstep(1.20, 2.50, hdrPeak)
+                                    : 0.0;
                                 farBeaconW = smoothstep(0.018, 0.085, cAbs);
                             }
                         }
@@ -1296,55 +1324,65 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                             // v1.3 W3b: Never let Mojang dark forward End/Overworld skyboxes overwrite VibrantPT sky (aurora/nebula/stars)
                             // while preserving soft warm firefly halos floating in front of bright sunrise skies!
                             hdr = preF;
-                        } else if (!isSkyDepth && !isActorFwd && beaconW <= 0.001 && hdrLum > preLum * 0.78 && hdrPeak > prePeak * 0.72 && ((max(preLum, prePeak * 0.72) > 2.0 && hdrLum < preLum) || (prePeak > 2.8 && hdrPeak < prePeak * 0.88))) {
-                            // Preserve glowing VibrantPT cores strictly under faint (<22% opacity) veils; never let lanterns punch through solid opaque banners
-                            hdr = preF;
                         } else {
                             // Strictly separate 100% opaque forward geometry (G-buffer actors + ActorBannerForwardPBR cloth/signs)
                             // from soft semi-transparent particles (fireflies, sparks, embers, smoke)!
-                            // NEVER multiply a semi-transparent particle's (1 - alpha) * preF outer halo by fwdDayCal (zero firefly soap bubbles).
+                            // Evaluate opaqueFwdW FIRST so bright lanterns behind an opaque white banner NEVER punch stray dots through cloth!
                             float3 fwdSub       = max(-fwdSigned, 0.0);
                             float  subPeak      = max(fwdSub.r, max(fwdSub.g, fwdSub.b));
+                            float  diffPeak     = max(addPeak, subPeak);
                             float  fwdDayCal    = lerp(1.25, 0.80, dayFwdW);
-                            float  partAlphaEst = saturate(max(addPeak, subPeak) * rcp(max(prePeak, 0.12) + 0.08));
+                            float  partAlphaEst = saturate(diffPeak * rcp(max(prePeak, 0.12) + 0.08));
 
                             float opaqueFwdW = isActorFwd ? 1.0 : 0.0;
                             if (opaqueFwdW < 0.999) {
-                                // 1. Background darkening / replacement (fireflies are purely additive with subPeak <= 0.004)
-                                float subOpaqueW = smoothstep(0.012, 0.036, subPeak) * smoothstep(0.18, 0.45, partAlphaEst);
-                                // 2. Dual-sign color replacement (adds in one RGB channel while subtracting in another -> opaque colored surface, never grey smoke or additive glow)
-                                float dualSignW  = smoothstep(0.015, 0.040, addPeak) * smoothstep(0.006, 0.018, subPeak);
-                                // 3. Solid multi-pixel opaque cloth over dark sky/cauldrons/walls (ActorBannerForwardPBR):
-                                //    verify both strong forward signal AND corner-safe horizontal+vertical spatial support at +/-sRad
-                                //    so tiny radially-decaying firefly orbs stay 100% in smokeCol while solid banner cloth is 100% opaque!
-                                float solidClothW = 0.0;
-                                if (addPeak > 0.035 && partAlphaEst > 0.42) {
-                                    int2   szMaxS = int2(g_OutSize) - 1;
-                                    int    sRad   = max(int(g_OutSize.y / 135u), 8); // ~16px at 4K, ~8px at 1080p
-                                    float2 invSS  = rcp(max(float2(g_OutSize), float2(1.0, 1.0)));
-                                    int2   pL     = clamp(int2(px) + int2(-sRad, 0), int2(0, 0), szMaxS);
-                                    int2   pR     = clamp(int2(px) + int2( sRad, 0), int2(0, 0), szMaxS);
-                                    int2   pU     = clamp(int2(px) + int2(0, -sRad), int2(0, 0), szMaxS);
-                                    int2   pD     = clamp(int2(px) + int2(0,  sRad), int2(0, 0), szMaxS);
-                                    float3 dL = abs(g_SrcColor5.Load(int3(pL, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(pL) + 0.5) * invSS, 0).rgb);
-                                    float3 dR = abs(g_SrcColor5.Load(int3(pR, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(pR) + 0.5) * invSS, 0).rgb);
-                                    float3 dU = abs(g_SrcColor5.Load(int3(pU, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(pU) + 0.5) * invSS, 0).rgb);
-                                    float3 dD = abs(g_SrcColor5.Load(int3(pD, 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(pD) + 0.5) * invSS, 0).rgb);
-                                    float  hSup = max(max(dL.r, max(dL.g, dL.b)), max(dR.r, max(dR.g, dR.b)));
-                                    float  vSup = max(max(dU.r, max(dU.g, dU.b)), max(dD.r, max(dD.g, dD.b)));
-                                    float  supW = smoothstep(0.025, 0.055, min(hSup, vSup));
-                                    solidClothW = supW * smoothstep(0.035, 0.080, addPeak) * smoothstep(0.42, 0.72, partAlphaEst);
-                                }
+                                // Corner-safe multi-pixel spatial support at +/-sRad/2 and +/-sRad:
+                                // separates solid banner cloth (all the way to the bottom border over bright sunrise sky!)
+                                // from small radially-decaying firefly orbs (which stay 100% in smokeCol with zero bubble edge!).
+                                int2   szMaxS = int2(g_OutSize) - 1;
+                                int    sRad   = max(int(g_OutSize.y / 140u), 8);
+                                int    sHalf  = max(sRad / 2, 4);
+                                float2 invSS  = rcp(max(float2(g_OutSize), float2(1.0, 1.0)));
+                                float3 dL1 = abs(g_SrcColor5.Load(int3(clamp(int2(px) + int2(-sRad,  0), 0, szMaxS), 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(clamp(int2(px) + int2(-sRad,  0), 0, szMaxS)) + 0.5) * invSS, 0).rgb);
+                                float3 dR1 = abs(g_SrcColor5.Load(int3(clamp(int2(px) + int2( sRad,  0), 0, szMaxS), 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(clamp(int2(px) + int2( sRad,  0), 0, szMaxS)) + 0.5) * invSS, 0).rgb);
+                                float3 dU1 = abs(g_SrcColor5.Load(int3(clamp(int2(px) + int2( 0, -sRad), 0, szMaxS), 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(clamp(int2(px) + int2( 0, -sRad), 0, szMaxS)) + 0.5) * invSS, 0).rgb);
+                                float3 dD1 = abs(g_SrcColor5.Load(int3(clamp(int2(px) + int2( 0,  sRad), 0, szMaxS), 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(clamp(int2(px) + int2( 0,  sRad), 0, szMaxS)) + 0.5) * invSS, 0).rgb);
+                                float3 dL0 = abs(g_SrcColor5.Load(int3(clamp(int2(px) + int2(-sHalf, 0), 0, szMaxS), 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(clamp(int2(px) + int2(-sHalf, 0), 0, szMaxS)) + 0.5) * invSS, 0).rgb);
+                                float3 dR0 = abs(g_SrcColor5.Load(int3(clamp(int2(px) + int2( sHalf, 0), 0, szMaxS), 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(clamp(int2(px) + int2( sHalf, 0), 0, szMaxS)) + 0.5) * invSS, 0).rgb);
+                                float3 dU0 = abs(g_SrcColor5.Load(int3(clamp(int2(px) + int2( 0,-sHalf), 0, szMaxS), 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(clamp(int2(px) + int2( 0,-sHalf), 0, szMaxS)) + 0.5) * invSS, 0).rgb);
+                                float3 dD0 = abs(g_SrcColor5.Load(int3(clamp(int2(px) + int2( 0, sHalf), 0, szMaxS), 0)).rgb - g_Color0.SampleLevel(g_LinearClamp, (float2(clamp(int2(px) + int2( 0, sHalf), 0, szMaxS)) + 0.5) * invSS, 0).rgb);
+                                float  hSup = max(max(max(dL1.r, max(dL1.g, dL1.b)), max(dR1.r, max(dR1.g, dR1.b))),
+                                                  max(max(dL0.r, max(dL0.g, dL0.b)), max(dR0.r, max(dR0.g, dR0.b))));
+                                float  vSup = max(max(max(dU1.r, max(dU1.g, dU1.b)), max(dD1.r, max(dD1.g, dD1.b))),
+                                                  max(max(dU0.r, max(dU0.g, dU0.b)), max(dD0.r, max(dD0.g, dD0.b))));
+                                float  supW = smoothstep(0.014, 0.036, min(hSup, vSup));
+
+                                // 1. Background darkening / replacement (fireflies are purely additive with subPeak <= 0.004):
+                                //    with spatial support, even subtle yellow-over-golden-horizon darkening stays 100% opaque!
+                                float subOpaqueW = smoothstep(0.008, 0.026, subPeak) * max(supW, smoothstep(0.18, 0.45, partAlphaEst));
+                                // 2. Dual-sign color replacement (adds in one RGB channel while subtracting in another -> opaque colored cloth)
+                                float dualSignW  = smoothstep(0.010, 0.030, addPeak) * smoothstep(0.005, 0.016, subPeak);
+                                // 3. Solid multi-pixel opaque cloth over dark roof OR bright sunrise sky (ActorBannerForwardPBR)
+                                float solidClothW = supW * smoothstep(0.022, 0.058, diffPeak) *
+                                                    max(smoothstep(0.010, 0.025, subPeak), smoothstep(0.28, 0.56, partAlphaEst));
                                 opaqueFwdW = saturate(max(max(subOpaqueW, dualSignW), solidClothW));
                             }
                             if (opaqueFwdW > 0.50) { isOpaqueFwdDrawn = true; }
 
-                            // Scene-uniform ceiling independent of isSkyDepth / preLum (zero sky-horizon seam & zero background watermark on hanging banners!)
-                            float  opaqueCeil = lerp(0.80, 2.20, dayFwdW);
-                            float3 opaqueCol  = hdr * fwdDayCal;
+                            // Preserve glowing VibrantPT cores strictly under faint (<22% opacity) non-opaque veils (NEVER punch lanterns through opaque banners!)
+                            if (!isSkyDepth && !isActorFwd && beaconW <= 0.001 && opaqueFwdW < 0.25 &&
+                                hdrLum > preLum * 0.78 && hdrPeak > prePeak * 0.72 &&
+                                ((max(preLum, prePeak * 0.72) > 2.0 && hdrLum < preLum) || (prePeak > 2.8 && hdrPeak < prePeak * 0.88))) {
+                                hdr = preF;
+                            } else {
+                            // Exposure-match unshadowed Mojang forward cloth/banners (!isActorFwd) to VibrantPT diffuse shading:
+                            // eliminates self-lit #FFFFFF / neon-yellow blowout under shaded roofs with ZERO sky-horizon seam!
+                            float  effGain    = isActorFwd ? fwdDayCal : lerp(0.42, 0.56, dayFwdW);
+                            float  opaqueCeil = isActorFwd ? lerp(0.80, 2.20, dayFwdW) : lerp(0.32, 0.72, dayFwdW);
+                            float3 opaqueCol  = hdr * effGain;
                             float  fOutLum    = Luminance(opaqueCol);
                             if (fOutLum > opaqueCeil) {
-                                opaqueCol *= (opaqueCeil + (fOutLum - opaqueCeil) * 0.20) * rcp(max(fOutLum, 1e-4));
+                                opaqueCol *= (opaqueCeil + (fOutLum - opaqueCeil) * 0.18) * rcp(max(fOutLum, 1e-4));
                             }
 
                             // C0-continuous translucent/additive particle synthesis (fireflies, sparks, embers, smoke, dust):
@@ -1379,28 +1417,26 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                             }
                             float3 normalFwdCol  = lerp(smokeCol, opaqueCol, opaqueFwdW);
                             float3 nearBeaconCol = hdr * ((hdrPeak > 5.5) ? ((5.5 + (hdrPeak - 5.5) * 0.25) * rcp(hdrPeak)) : 1.0);
-                            // Preserve luminous cyan-white HDR core on distant night & daytime beacons:
-                            // Recover darkened 0.20x alpha-blended beams over bright daytime white clouds (hdr < preF)
-                            // so beacon beams NEVER turn solid dark charcoal/black against clouds or bright sky!
-                            float3 farBoostAdd   = fwdAdd * lerp(6.50, 1.85, dayFwdW);
+                            // Preserve true stained-glass hue (emerald green, bright cyan, ruby, violet, white) on near & distant beacons!
+                            float3 farBoostAdd   = fwdAdd * lerp(6.50, 2.25, dayFwdW);
                             float  farAddL       = Luminance(farBoostAdd);
-                            if (farBeaconW > 0.05 && farAddL < 0.85) {
-                                float3 recBeam  = (hdrLum < preLum) ? max(hdr * 3.8, float3(0.45, 0.72, 0.92)) : max(hdr, float3(0.45, 0.68, 0.88));
-                                float  recPeak  = max(recBeam.r, max(recBeam.g, recBeam.b));
-                                float3 beamTint = (farAddL > 1e-4) ? (farBoostAdd * rcp(farAddL)) : (recBeam * rcp(max(recPeak, 1e-4)));
-                                farBoostAdd     = beamTint * lerp(1.15, 0.95, dayFwdW);
+                            if (farBeaconW > 0.05 && farAddL < 1.15) {
+                                float3 rawTint  = (hdrPeak > 0.06) ? max(hdr, float3(0.04, 0.04, 0.04)) : float3(0.45, 0.72, 0.92);
+                                float  rawPeak  = max(rawTint.r, max(rawTint.g, rawTint.b));
+                                float3 beamTint = (farAddL > 0.06) ? (farBoostAdd * rcp(max(max(farBoostAdd.r, max(farBoostAdd.g, farBoostAdd.b)), 1e-4)))
+                                                                   : (rawTint * rcp(max(rawPeak, 1e-4)));
+                                farBoostAdd     = beamTint * lerp(1.65, 1.35, dayFwdW);
                             }
                             float3 farRawCol     = preF + farBoostAdd;
                             float  farPeak       = max(farRawCol.r, max(farRawCol.g, farRawCol.b));
                             float3 farBeaconCol  = farRawCol * ((farPeak > 5.5) ? ((5.5 + (farPeak - 5.5) * 0.25) * rcp(farPeak)) : 1.0);
-                            // Additive/max HDR lift preserves full-height solid bright beacon cores over night sky & bright white clouds!
                             float3 beaconCore    = lerp(farBeaconCol, nearBeaconCol, nearBeaconW);
                             float3 beaconCol     = max(preF + max(beaconCore - preF, 0.0), max(beaconCore, preF));
                             savedBeaconCol       = beaconCol;
                             savedBeaconAdd       = max(beaconCol - preF, 0.0);
-                            // Blend from preF on sky/darkened pixels so anti-aliased beam edges never mix in darkened opaqueCol!
                             float3 beaconBase    = (isSkyDepth || hdrLum < preLum) ? preF : normalFwdCol;
                             hdr = lerp(beaconBase, beaconCol, beaconW);
+                            }
                         }
                     }
                 }
