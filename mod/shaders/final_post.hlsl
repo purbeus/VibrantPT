@@ -722,7 +722,9 @@ void CSBloomPrefilter(uint3 tid : SV_DispatchThreadID) {
             int2  outPxB    = UvToOutPx(suv);
             float rawNatDB  = hasNatGbB ? g_NativeDepth.Load(int3(outPxB, 0)) : g_Depth0.SampleLevel(g_PointClamp, suv, 0);
             bool  natSkyB   = IsFarSkyDepth(rawNatDB) && IsFarSkyDepth(g_Depth0.SampleLevel(g_PointClamp, suv, 0));
-            if (natSkyB) {
+            float c7LodB    = g_Color7.SampleLevel(g_PointClamp, suv, 0).a;
+            bool  blkLodB   = (c7LodB >= 0.05 && c7LodB <= 0.44) || (c7LodB > 0.88);
+            if (natSkyB && !blkLodB) {
                 float lodDistB = g_LodDepth.Load(int3(outPxB, 0));
                 if (lodDistB > 10.0) {
                     float4 c0TapB        = g_Color0.SampleLevel(g_PointClamp, suv, 0);
@@ -1409,11 +1411,14 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                 float maxDist   = max(g_LodParams.z, fadeEnd + 64.0);
                 if (!transSky) natSky = false;
 
-                // Check g_Color7 (written by CSTranslucent/CSGlassComposite) so stained glass, copper grates & portals
-                // are NEVER overwritten by opaque BedrockLOD terrain!
-                float4 c7Lod        = g_Color7.SampleLevel(g_PointClamp, sampleUv, 0);
-                bool   isGlassOverL = (c7Lod.a > 0.44 && c7Lod.a <= 0.88);
-                bool   isBlockLodC7 = (c7Lod.a > 0.37 && c7Lod.a <= 0.44) || (c7Lod.a > 0.88); // Copper grate or Nether portal
+                // Check g_Color7 (written by CSTranslucent/CSGlassComposite) so real rendered water,
+                // stained glass, copper grates & portals are NEVER overwritten by opaque BedrockLOD terrain!
+                // Real ocean water (c7.a in [0.05..0.37]) can extend 1-3 chunks beyond the deeper real seabed
+                // (leaving opaqueDepth == sky), so real water MUST ALWAYS block opaque LOD replacement!
+                float4 c7Lod         = g_Color7.SampleLevel(g_PointClamp, sampleUv, 0);
+                bool   isRealWaterC7 = (c7Lod.a >= 0.05 && c7Lod.a <= 0.37);
+                bool   isGlassOverL  = (c7Lod.a > 0.44 && c7Lod.a <= 0.88);
+                bool   isBlockLodC7  = isRealWaterC7 || (c7Lod.a > 0.37 && c7Lod.a <= 0.44) || (c7Lod.a > 0.88);
 
                 float  farZ      = (g_DepthInverted != 0u) ? 0.001 : 0.999;
                 float3 rayDirP   = normalize(ReconstructRelPos(sampleUv, farZ));

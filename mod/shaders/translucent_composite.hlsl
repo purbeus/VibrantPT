@@ -769,8 +769,11 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
         // Vertical falling water curtains are ~1 block thick: never measure empty air behind a fountain to far walls!
         float rawWaterThick = opqIsSky ? 24.0 : max(opqDist - distToCam, 0.02);
         float waterThick    = isVertWater ? min(rawWaterThick, 0.90) : rawWaterThick;
-        // Same-pixel UAV read (behindCol) avoids cross-wave UAV read-write data races on g_OutColor0
-        float3 bedCol = behindCol;
+        // Same-pixel UAV read (behindCol) avoids cross-wave UAV read-write data races on g_OutColor0.
+        // On horizontal ocean/lake water where deep seabed is beyond Minecraft's opaque render sphere (opqIsSky),
+        // NEVER let bright horizon sky leak up through the bottom of the ocean as bedCol!
+        bool   deepVoidBed  = opqIsSky && isTopWater && ((g_CacheFlags & TEXEL_CACHE_FLAG_EYE_IN_WATER) == 0u);
+        float3 bedCol       = deepVoidBed ? float3(0.0, 0.0, 0.0) : behindCol;
         float  clarity = clamp(g_MaterialParams.x * g_BiomeWaterMistParams.w, 0.25, 2.5);
         float  daySun  = saturate(g_SunRadiance.w * 3.5 + 0.15);
         float  pSky    = 0.0;
@@ -871,24 +874,26 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
                         }
                         shoreTexels = min(shoreTexels, bankTex);
                     }
+                    float foamDistFade  = 1.0 - smoothstep(24.0, 42.0, distToCam);
                     float lapSurge      = (g_ArtStyleD.z > 0.005) ? ((0.5 + 0.5 * sin(tFoam * 1.65 + float(fTex.x) * 0.11 + float(fTex.y) * 0.08)) * saturate(g_ArtStyleD.z)) : 0.0;
                     float maxFoamTexels = clamp(floor(1.5 + saturate(wave * 0.65 + cellN * 0.45) * 1.50 + lapSurge * 1.00), 1.0, 3.0);
-                    if (shoreTexels < maxFoamTexels) {
-                        float row0Pulse = 0.48 + 0.42 * smoothstep(0.18, 0.82, wave * 0.55 + cellN * 0.45 + lapSurge * 0.30);
-                        float crestW    = step(shoreTexels, 0.5) * row0Pulse;
-                        float midW      = step(0.5, shoreTexels) * step(shoreTexels, 1.5) * step(0.45, cellN * 0.55 + wave * 0.45 + lapSurge * 0.30);
-                        float tipW      = step(1.5, shoreTexels) * step(shoreTexels, 2.5) * step(0.58, cellN * 0.55 + wave * 0.35 + lapSurge * 0.35);
-                        float foamAmt   = saturate((crestW + midW * 0.62 + tipW * 0.38) * min(g_WaterOpticsA.x, 2.0) * 0.72);
-                        float3 foamCol  = max(bodyLight * 1.05, float3(0.05, 0.07, 0.09)) * float3(0.92, 0.97, 1.00);
+                    if (shoreTexels < maxFoamTexels && foamDistFade > 0.01) {
+                        float breakMask = smoothstep(0.28, 0.72, cellN * 0.58 + wave * 0.42 + lapSurge * 0.25);
+                        float crestW    = step(shoreTexels, 0.5) * breakMask * 0.78;
+                        float midW      = step(0.5, shoreTexels) * step(shoreTexels, 1.5) * step(0.48, cellN * 0.55 + wave * 0.45 + lapSurge * 0.30);
+                        float tipW      = step(1.5, shoreTexels) * step(shoreTexels, 2.5) * step(0.60, cellN * 0.55 + wave * 0.35 + lapSurge * 0.35);
+                        float foamAmt   = saturate((crestW + midW * 0.56 + tipW * 0.34) * min(g_WaterOpticsA.x, 1.8) * 0.65 * foamDistFade);
+                        float3 foamCol  = min(max(bodyLight * 0.72, float3(0.05, 0.07, 0.09)), float3(0.85, 0.92, 0.98)) * float3(0.92, 0.97, 1.00);
                         waterOut        = lerp(waterOut, foamCol, foamAmt);
                     }
                 } else {
+                    float foamDistFade = 1.0 - smoothstep(24.0, 42.0, distToCam);
                     float shoreDepth = (vertDepth >= 0.015) ? min(waterThick, vertDepth * 1.25) : 8.0;
                     float baseWidth  = clamp(g_WaterOpticsA.y, 0.05, 0.24);
                     float lapWave    = 0.72 + 0.38 * sin(tFoam * 1.35 + snapWorld.x * 0.95 + snapWorld.z * 0.75)
                                             + 0.22 * sin(tFoam * 2.15 - snapWorld.x * 1.55 + snapWorld.z * 1.25);
                     float dynWidth   = baseWidth * max(lapWave, 0.28);
-                    if (shoreDepth < dynWidth * 1.25) {
+                    if (shoreDepth < dynWidth * 1.25 && foamDistFade > 0.01) {
                         float2 fPos    = worldPos.xz * 4.48;
                         float  fN1     = CloudValueNoise(fPos + float2(tFoam * 0.55, -tFoam * 0.35));
                         float  fN2     = CloudValueNoise(fPos * 2.15 - float2(tFoam * 0.85, tFoam * 0.60) + float2(13.7, -9.2));
@@ -896,8 +901,8 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
                         float  fProx   = smoothstep(dynWidth * 1.20, 0.015, shoreDepth);
                         float  crestW  = step(0.54, cellN + fProx * 0.34) * smoothstep(dynWidth * 0.48, 0.01, shoreDepth);
                         float  laceW   = step(0.62, cellN + fProx * 0.22) * fProx * (1.0 - smoothstep(0.76, 0.90, cellN));
-                        float  foamAmt = saturate((crestW * 0.80 + laceW * 0.40) * min(g_WaterOpticsA.x, 2.0) * 0.74);
-                        float3 foamCol = max(bodyLight * 1.05, float3(0.05, 0.07, 0.09)) * float3(0.92, 0.97, 1.00);
+                        float  foamAmt = saturate((crestW * 0.72 + laceW * 0.38) * min(g_WaterOpticsA.x, 1.8) * 0.68 * foamDistFade);
+                        float3 foamCol = min(max(bodyLight * 0.72, float3(0.05, 0.07, 0.09)), float3(0.85, 0.92, 0.98)) * float3(0.92, 0.97, 1.00);
                         waterOut       = lerp(waterOut, foamCol, foamAmt);
                     }
                 }
