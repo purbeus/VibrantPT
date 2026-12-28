@@ -1118,6 +1118,7 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
         bool isFwdOverlayHand = isHandPx;
         bool isRailRelit      = false;
         bool isOpaqueFwdDrawn = false;
+        float  fwdGlowKeepW   = 0.0;
         float  beaconW        = 0.0;
         float3 savedBeaconAdd = float3(0.0, 0.0, 0.0);
         float3 savedBeaconCol = float3(0.0, 0.0, 0.0);
@@ -1267,32 +1268,27 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                             }
                             float3 basePortal = fwdAdd * (2.60 * rcp(1.0 + fLum * 0.85));
                             hdr = preF * 0.32 + basePortal + vortex * saturate(0.45 + fLum * 1.8);
-                        } else if (isSkyDepth && !isActorFwd && beaconW <= 0.001 && hdrLum <= preLum + 0.015) {
+                        } else if (isSkyDepth && !isActorFwd && beaconW <= 0.001 && addPeak <= 0.003 && hdrLum <= preLum + 0.005) {
                             // v1.3 W3b: Never let Mojang dark forward End/Overworld skyboxes overwrite VibrantPT sky (aurora/nebula/stars)
+                            // while preserving soft warm firefly halos floating in front of bright sunrise skies!
                             hdr = preF;
                         } else if (!isSkyDepth && !isActorFwd && beaconW <= 0.001 && hdrLum > preLum * 0.45 && ((max(preLum, prePeak * 0.72) > 2.0 && hdrLum < preLum) || (prePeak > 2.8 && hdrPeak < prePeak * 0.88))) {
                             // w89e: Preserve glowing VibrantPT cores under faint 0.20x veils without letting lanterns punch through solid opaque banners
                             hdr = preF;
                         } else {
-                            // Hardware-tagged actors/banners/signs are 100% opaque; reserve additive/smoke path for soft particles!
-                            // Measure chroma strictly on the forward DELTA (fwdAdd), NOT hdrChroma (which inherits background chroma),
-                            // and route purely additive radial-glow particles (fireflies, sparks, embers) identically over sky & terrain
-                            // so fireflies never flatten into hard discs or develop dark tree-silhouette notches!
-                            float addChroma     = max(fwdAdd.r, max(fwdAdd.g, fwdAdd.b)) - min(fwdAdd.r, min(fwdAdd.g, fwdAdd.b));
-                            bool  isAdditiveGlow = !isActorFwd && (minChanDrop > -0.004) && (hdrLum >= preLum - 0.002) &&
-                                                   (addPeak > 0.002) && (addChroma > addPeak * 0.22);
-                            float darkOverlayW  = isSkyDepth ? 0.0 : smoothstep(0.0005, 0.003, preLum - hdrLum);
-                            float dropW         = isSkyDepth ? 0.0 : smoothstep(0.0005, 0.003, -minChanDrop);
-                            float chromaW       = (isSkyDepth || isAdditiveGlow) ? 0.0 : smoothstep(0.008, 0.024, addChroma);
-                            float opaqueBrightW = (!isSkyDepth && !isAdditiveGlow) ? smoothstep(0.018, 0.060, hdrLum - preLum) : 0.0;
-                            bool  isWhiteCloth  = (!isSkyDepth && !isAdditiveGlow && excessMag > 0.015 && preLum >= 0.14 && hdrLum >= preLum - 0.01);
-                            float opaqueFwdW    = isAdditiveGlow ? 0.0 : ((isActorFwd || isWhiteCloth) ? 1.0 : saturate(max(max(darkOverlayW, dropW), max(chromaW, opaqueBrightW))));
+                            // Strictly separate 100% opaque hardware-tagged actors/banners/signs (isActorFwd) from soft forward particles!
+                            // NEVER multiply a semi-transparent particle's (1 - alpha) * preF background by fwdDayCal — doing so shifts
+                            // background luminance by 20-55% across the sprite bounding circle (creating sharp-edged firefly "soap bubbles").
+                            float3 fwdSub       = max(-fwdSigned, 0.0);
+                            float  subPeak      = max(fwdSub.r, max(fwdSub.g, fwdSub.b));
+                            float  fwdDayCal    = lerp(1.55, 0.80, dayFwdW);
+                            float  partAlphaEst = saturate(max(addPeak, subPeak) * rcp(max(prePeak, 0.14) + 0.08));
+                            bool   isWhiteCloth = (!isSkyDepth && subPeak < 0.010 && addPeak > 0.06 && preLum >= 0.14 && hdrLum >= preLum - 0.01);
+                            float  opaqueFwdW   = isActorFwd
+                                ? 1.0
+                                : (isWhiteCloth ? smoothstep(0.45, 0.85, partAlphaEst) : 0.0);
                             if (opaqueFwdW > 0.50) { isOpaqueFwdDrawn = true; }
 
-                            float  fwdDayCal  = lerp(1.55, 0.80, dayFwdW);
-                            float  roomCeil   = (isSkyDepth || isAdditiveGlow)
-                                ? 3.20
-                                : lerp(max(preLum * 2.6 + 0.16, 0.30), 2.50, smoothstep(0.35, 0.95, preLum));
                             float  opaqueCeil = isSkyDepth ? 4.00 : lerp(0.95, 2.20, dayFwdW);
                             float3 opaqueCol  = hdr * fwdDayCal;
                             float  fOutLum    = Luminance(opaqueCol);
@@ -1300,48 +1296,32 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                                 opaqueCol *= (opaqueCeil + (fOutLum - opaqueCeil) * 0.20) * rcp(max(fOutLum, 1e-4));
                             }
 
+                            // C0-continuous translucent/additive particle synthesis (fireflies, sparks, embers, smoke, dust):
+                            // Smoothly meets raw boundary value at excessMag==0.002 with ZERO bubble edge or concentric ring banding!
                             float3 smokeCol = opaqueCol;
-                            if (opaqueFwdW < 0.999 && fLum > 0.0005) {
-                                float3 smokeAdd  = fwdAdd * (isAdditiveGlow ? lerp(1.35, 0.90, dayFwdW) : fwdDayCal);
-                                float  smokeLum  = Luminance(smokeAdd);
-                                // Smooth natural halo taper for additive fireflies (zero hard outer disc ring!)
-                                float  outerTrim = isAdditiveGlow
-                                    ? smoothstep(0.001, 0.014, smokeLum)
-                                    : smoothstep(0.015, 0.050, smokeLum);
-                                float  compRate  = isAdditiveGlow ? lerp(0.35, 0.65, dayFwdW) : lerp(0.85, 1.45, dayFwdW);
-                                float3 fwdScaled = smokeAdd * (outerTrim * rcp(1.0 + smokeLum * compRate));
-                                if (g_DebugView == 0u && (g_Flags & FINAL_POST_FLAG_BAYER_CRUSH) != 0u && beaconW <= 0.25 &&
-                                    (isAdditiveGlow || fLum < 0.18)) {
-                                    if (isAdditiveGlow) {
-                                        // Clean, fine DitherTracer Bayer quantization on additive firefly halos (zero flat disc or notch!)
-                                        uint2 bF = px & 3u;
-                                        float bThrF = kBayer4x4D[(bF.y << 2u) | bF.x];
-                                        float fNorm = smokeLum * rcp(1.0 + smokeLum);
-                                        float qNorm = min(floor(fNorm * 12.0 + bThrF) * (1.0 / 12.0), 0.98);
-                                        float qLumF = qNorm * rcp(max(1.0 - qNorm, 0.02));
-                                        float3 qAdd = (smokeLum > 1e-4) ? (fwdScaled * (qLumF * rcp(smokeLum))) : float3(0.0, 0.0, 0.0);
-                                        fwdScaled = lerp(fwdScaled, qAdd, 0.55 * smoothstep(0.003, 0.040, smokeLum));
-                                    } else {
-                                        float  pStep  = max(floor(float(g_OutSize.y) * (1.0 / 480.0) + 0.5), 2.0);
-                                        uint2  cellPx = uint2(floor(float2(px) / pStep));
-                                        float2 snapUv = clamp((float2(cellPx) + 0.5) * pStep * rcp(max(float2(g_OutSize), float2(1.0, 1.0))), 0.001, 0.999);
-                                        float3 sSrc   = max(g_SrcColor5.SampleLevel(g_PointClamp, snapUv, 0).rgb, 0.0);
-                                        float3 sPre   = max(g_Color0.SampleLevel(g_PointClamp, snapUv, 0).rgb, 0.0);
-                                        float3 sAdd   = max(sSrc - sPre, 0.0) * fwdDayCal;
-                                        float  sRawL  = Luminance(sAdd);
-                                        float  sDarkW = smoothstep(0.015, 0.10, sRawL);
-                                        if (sDarkW > 0.001) {
-                                            float  sLum   = sRawL * smoothstep(0.015, 0.050, sRawL);
-                                            uint   bIdx   = ((cellPx.x & 3u) + (cellPx.y & 3u) * 4u) & 15u;
-                                            float bThr = kBayer4x4D[bIdx];
-                                            float qLum = floor(sLum * 8.0 + bThr) * 0.125;
-                                            float3 qFwd = (sRawL > 1e-4) ? (sAdd * (qLum * rcp(sRawL)) * rcp(1.0 + qLum * lerp(0.85, 1.45, dayFwdW))) : float3(0.0, 0.0, 0.0);
-                                            fwdScaled  = lerp(fwdScaled, qFwd, sDarkW);
-                                        }
-                                    }
-                                }
-                                smokeCol = preF + fwdScaled;
-                                float smkOutLum = Luminance(smokeCol);
+                            if (opaqueFwdW < 0.999) {
+                                float  addChroma = max(fwdAdd.r, max(fwdAdd.g, fwdAdd.b)) - min(fwdAdd.r, min(fwdAdd.g, fwdAdd.b));
+                                float  glowDom   = saturate(addPeak * rcp(addPeak + subPeak + 1e-4));
+                                float  isGlowW   = smoothstep(0.32, 0.72, glowDom) * smoothstep(0.05, 0.25, addChroma * rcp(max(addPeak, 1e-4)));
+                                fwdGlowKeepW     = max(fwdGlowKeepW, isGlowW * smoothstep(0.003, 0.020, addPeak));
+
+                                // Preserve background cleanly under warm firefly halos (zero darkened blue-drained disc over sunrise sky/wood!)
+                                float  subKeep   = isSkyDepth ? 0.0 : (1.0 - isGlowW * 0.92);
+                                float3 basePart  = max(preF - fwdSub * subKeep, 0.0);
+                                float  glowGain  = lerp(lerp(1.40, 0.85, dayFwdW), lerp(1.30, 0.92, dayFwdW), isGlowW);
+                                float3 scaledAdd = fwdAdd * glowGain;
+                                float  addLum    = Luminance(scaledAdd);
+                                float  compRate  = lerp(lerp(0.80, 1.35, dayFwdW), lerp(0.32, 0.60, dayFwdW), isGlowW);
+                                float3 fwdScaled = scaledAdd * rcp(1.0 + addLum * compRate);
+
+                                float  edgeBlend = smoothstep(0.002, 0.007, excessMag);
+                                float3 edgeRef   = isSkyDepth ? preF : hdr;
+                                smokeCol         = lerp(edgeRef, basePart + fwdScaled, edgeBlend);
+
+                                float  roomCeil  = (isSkyDepth || isGlowW > 0.45)
+                                    ? 3.20
+                                    : lerp(max(preLum * 2.6 + 0.16, 0.30), 2.50, smoothstep(0.35, 0.95, preLum));
+                                float  smkOutLum = Luminance(smokeCol);
                                 if (smkOutLum > roomCeil) {
                                     smokeCol *= (roomCeil + (smkOutLum - roomCeil) * 0.20) * rcp(max(smkOutLum, 1e-4));
                                 }
@@ -1398,10 +1378,14 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                                (g_Color7.SampleLevel(g_PointClamp, sampleUv, 0).a <= 0.1);
             }
             if (doDetailPost) {
+                float3 preGlowDetail = hdr;
                 hdr = ApplyTexelSnapAndNormalRelief(sampleUv, hdr);
-                // WO-020: Stage D Bayer lighting crush
+                // WO-020: Stage D Bayer lighting crush (exempt glowing firefly halos so they never get stepped rings!)
                 if (g_DebugView == 0u && (g_Flags & FINAL_POST_FLAG_BAYER_CRUSH) != 0u) {
                     hdr = ApplyStageDBayerCrush(sampleUv, hdr);
+                }
+                if (fwdGlowKeepW > 0.001) {
+                    hdr = lerp(hdr, preGlowDetail, fwdGlowKeepW);
                 }
             }
         }
@@ -1436,7 +1420,7 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
                 // Strict hardware-depth handoff + exact per-chunk/per-subchunk live native mask in PSLodTerrain:
                 // native chunks ALWAYS win 100%, and PSLodTerrain already clips every loaded native chunk/subchunk
                 // before Reverse-Z depth write -> ZERO circular Realms void moat, ZERO near-camera invisible LODs!
-                float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(1.5, 3.0, lodDist) : 0.0;
+                float lodWeight = (!isBlockLodC7 && natSky) ? smoothstep(3.0, 6.0, lodDist) : 0.0;
 
                 if (lodWeight > 0.001) {
                     float4 lodTap       = g_LodColor.Load(int3(px, 0));

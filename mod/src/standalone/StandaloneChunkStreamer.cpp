@@ -335,7 +335,10 @@ void TryCaptureBuildInfo(void* self, void* renderChunkGeometry) noexcept {
                     interop::InteropHost::Instance().SetDetectedNativeDistBlocks(fastUp * 16.0f);
                 }
             }
-            interop::InteropHost::Instance().NotifyChunkBuilt(cx, cy, cz, g_LatestChunkSource.load(std::memory_order_acquire));
+            // Prefer full-world Dimension::mChunkSource over RenderChunkBuilder::mLocalSource (tiny 3x3 worker window)
+            void* fullCs = g_ActiveDimChunkSource.load(std::memory_order_acquire);
+            if (fullCs == nullptr) fullCs = g_FallbackChunkSource.load(std::memory_order_acquire);
+            interop::InteropHost::Instance().NotifyChunkBuilt(cx, cy, cz, fullCs);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }

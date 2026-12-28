@@ -322,7 +322,8 @@ bool TryReadEnvironment(
                 static const void* sLastHostDim = nullptr;
                 static const void* sLastHostLvl = nullptr;
                 static int32_t     sLastHostDimId = -999;
-                if (dim != sLastHostDim || level != sLastHostLvl || outDimId != sLastHostDimId) {
+                const bool hostInactive = (sHostApi->IsWorldActive != nullptr && sHostApi->IsWorldActive() == 0);
+                if (dim != sLastHostDim || level != sLastHostLvl || outDimId != sLastHostDimId || hostInactive) {
                     sLastHostDim   = dim;
                     sLastHostLvl   = level;
                     sLastHostDimId = outDimId;
