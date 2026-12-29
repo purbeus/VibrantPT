@@ -55,7 +55,8 @@ public:
         ID3D12Resource*                     nativeDepthInput  = nullptr,
         const BedrockLodOutputsV1*          lodOutputs        = nullptr,
         ID3D12Resource*                     currVolumetricInput = nullptr,
-        ID3D12Resource*                     fwdDepthStencilInput = nullptr
+        ID3D12Resource*                     fwdDepthStencilInput = nullptr,
+        bool                                nativeAlbedoIsLinear = false
     );
 
     [[nodiscard]] bool IsInitialized() const noexcept { return mInitialized; }

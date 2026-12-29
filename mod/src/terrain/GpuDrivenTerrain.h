@@ -68,8 +68,12 @@ inline constexpr uint32_t kTerrainQuadFlagHasTile   = 1u << 7;
     return static_cast<uint16_t>(norm + 0.5f);
 }
 
-inline constexpr uint32_t kTerrainQuadExtraAlphaTint = 1u << 0;
-inline constexpr uint32_t kTerrainQuadExtraSnowIce   = 1u << 1;
+inline constexpr uint32_t kTerrainQuadExtraAlphaTint   = 1u << 0; // Retail grass_side.tga alpha biome-tint mask
+inline constexpr uint32_t kTerrainQuadExtraSparkle     = 1u << 1; // Driven strictly by MaterialPropertyTable (material_properties.json)
+inline constexpr uint32_t kTerrainQuadExtraLanternBody = 1u << 2; // Exact lantern.png body UV (x=0..6, y=2..9 / 9..15) + glowing core
+inline constexpr uint32_t kTerrainQuadExtraLanternCap  = 1u << 3; // Exact lantern.png top cap UV (x=1..5, y=0..2)
+inline constexpr uint32_t kTerrainQuadExtraTorchFlame  = 1u << 4; // Exact torch_on.png flame head emissive gating (y >= 0.48)
+inline constexpr uint32_t kTerrainQuadExtraGlassClear  = 1u << 5; // Clear colorless glass (no tint, crisp specular reflection)
 
 /// Helper to pack an exact 4-corner quad into a 40-byte TerrainQuad.
 [[nodiscard]] inline TerrainQuad PackExactTerrainQuad(

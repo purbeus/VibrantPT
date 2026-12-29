@@ -1044,8 +1044,8 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
                 ? ((meta.tileFlags & dxr::kSimpleMetaFlagCutout) != 0u)
                 : ((defaultSliceFlags & kTerrainQuadFlagCutout) != 0u);
 
-            // Lower exposed top water face (+Y) from integer y+1.0 to exact Minecraft 14/16 (0.875) liquid level
-            if (isWaterQuad && nyS > 64) {
+            // Lower exposed top water face (+Y at integer y+1.0) to exact Minecraft 14/16 (0.875) liquid level
+            if (isWaterQuad && nyS > 64 && (p0[1] - std::floor(p0[1] - 0.01f)) > 0.98f) {
                 p0[1] -= 0.125f;
                 p1[1] -= 0.125f;
                 p2[1] -= 0.125f;
@@ -1105,12 +1105,8 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
             // Fallback PBR from exact StandaloneChunkStreamer ipbrClass (used when !HAS_MERS)
             const uint8_t ipbr       = hasMeta ? static_cast<uint8_t>(meta.ipbrClass & 0x7Fu) : 0u;
             const bool    alphaTint  = hasMeta && ((meta.ipbrClass & dxr::kSimpleMetaIpbrAlphaTintBit) != 0u);
-            uint8_t extraFlags8 = 0u;
+            uint8_t extraFlags8      = hasMeta ? static_cast<uint8_t>((meta.tintRgb24 >> 24u) & 0xFFu) : 0u;
             if (alphaTint) extraFlags8 |= static_cast<uint8_t>(kTerrainQuadExtraAlphaTint);
-            // Crystal micro-sparkle strictly on genuine snow/packed_ice/blue_ice (NEVER grass/moss/dirt!)
-            if (ipbr == 31u || (matId == 5u && ipbr == 39u)) {
-                extraFlags8 |= static_cast<uint8_t>(kTerrainQuadExtraSnowIce);
-            }
 
             uint8_t rough8 = 204u;
             uint8_t metal4 = 0u;
@@ -1134,11 +1130,16 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
             } else if ((ipbr >= 14u && ipbr <= 25u) || ipbr == 54u || ipbr == 55u || ipbr == 57u || ipbr == 58u || ipbr == 61u || ipbr == 62u || ipbr == 63u) {
                 emis4 = 15u; rough8 = 96u;
             }
+            // Lantern caps are solid dark iron (never glowing); lantern body & torch gate emission per-texel in PSTerrain
+            if ((extraFlags8 & kTerrainQuadExtraLanternCap) != 0u) {
+                emis4 = 0u; metal4 = 12u; rough8 = 88u;
+            }
 
-            uint32_t tintRgb24 = (hasMeta && meta.tintRgb24 != 0u)
-                ? (meta.tintRgb24 & 0x00FFFFFFu)
+            const uint32_t rawRgb24 = hasMeta ? (meta.tintRgb24 & 0x00FFFFFFu) : 0u;
+            uint32_t tintRgb24 = (rawRgb24 != 0u)
+                ? rawRgb24
                 : (isWaterQuad ? 0x2D73D2u : kMat64Rgb[matId]);
-            if (tileId16 > 0u && !alphaTint && (qFlags & kTerrainQuadFlagBiomeTint) == 0u && tintRgb24 == 0u) {
+            if (tileId16 > 0u && !alphaTint && (qFlags & kTerrainQuadFlagBiomeTint) == 0u && rawRgb24 == 0u) {
                 tintRgb24 = 0xFFFFFFu;
             }
 

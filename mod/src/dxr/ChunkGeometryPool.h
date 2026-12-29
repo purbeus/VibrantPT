@@ -48,7 +48,7 @@ struct SimpleQuadMeta {
     uint16_t tileId    = 0u; // 1-based tile index into BlockVisualRegistry 64-col 2D atlas (0 = fallback flat RGB)
     uint8_t  tileFlags = 0u; // bit0=hasMers, bit1=biomeTint, bit2=cutout, bit3=water, bit4=glass, bit5=crossQuad, bit6=skipSimpleRaster, bit7=foliage
     uint8_t  ipbrClass = 0u; // [0..6]=0..66 iPBR class; bit7 (0x80)=alphaTintMask (retail grass_side.tga)
-    uint32_t tintRgb24 = 0u; // 0x00RRGGBB exact biome/pack tint (0 = white/neutral)
+    uint32_t tintRgb24 = 0u; // [0..23]=0x00RRGGBB biome/pack tint; [24..31]=kTerrainQuadExtra* semantic surface/UV flags
 };
 
 inline constexpr uint8_t kSimpleMetaIpbrAlphaTintBit     = 0x80u;

@@ -109,6 +109,25 @@ public:
     /// RENDER_TARGET/DEPTH_WRITE and NON_PIXEL_SHADER_RESOURCE for RayQuery + DLSS-RR + FinalPost.
     void TransitionGbuffersForRayQuery(ID3D12GraphicsCommandList* cmdList, bool toSrv) noexcept;
 
+    /// Exact 2x2 / 3x3 sub-pixel downsample from native-res unjittered Simple G-buffer (mColortex1..4 + mDepthD32f, SRV)
+    /// into DLSS-RR internal-res targets (dstC1..dstC4 + dstDepth, UAV).
+    [[nodiscard]] bool HasDownsamplePipeline() const noexcept { return mDownsamplePso != nullptr; }
+    bool DispatchDownsampleToScaled(
+        ID3D12GraphicsCommandList*          cmdList,
+        ID3D12Resource*                     dstC1,
+        ID3D12Resource*                     dstC2,
+        ID3D12Resource*                     dstC3,
+        ID3D12Resource*                     dstC4,
+        ID3D12Resource*                     dstDepth,
+        uint32_t                            dstW,
+        uint32_t                            dstH,
+        const camera::CameraHistoryTracker& ptCam,
+        uint32_t                            subOx,
+        uint32_t                            subOy,
+        bool                                useExactSubPx,
+        uint32_t                            frameSlot
+    ) noexcept;
+
     /// Phase 5C: Hardware depth-tested composite of FinalPost's full-res LDR output + converted
     /// Reverse-Z terrain depth onto Mojang's Simple-mode SceneColor + SceneDepth (1x..8x MSAA).
     bool CompositeFinalLdrToSimple(
@@ -143,6 +162,7 @@ private:
 
     bool CreateActorPipeline(ID3D12Device* device) noexcept;
     bool CreateSimpleCompPipeline(ID3D12Device* device) noexcept;
+    bool CreateDownsamplePipeline(ID3D12Device* device) noexcept;
     ID3D12PipelineState* GetOrCreateSimpleCompPso(DXGI_FORMAT rtvFmt, DXGI_FORMAT dsvFmt, uint32_t sampleCount, bool mojangIsReverseZ, bool isPtLdr = false) noexcept;
     void DeferReleaseRenderTargetsLocked() noexcept;
     void TickDeferredReleasesLocked() noexcept;
@@ -155,6 +175,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mActorSrvHeap; // 4 SRVs (1 per frame slot) + 4*3 SRVs for simpleColor composite
     Microsoft::WRL::ComPtr<ID3D12RootSignature>  mSimpleCompRootSig;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mSimpleCompPsos;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>  mDownsampleRootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  mDownsamplePso;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mDownsampleHeap; // kFrameSlots * 10 (5 SRV + 5 UAV)
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mDownsampleCbUpload[kFrameSlots];
+    uint8_t*                                     mDownsampleCbMapped[kFrameSlots]{};
 
     // 5 Clean Semantic G-Buffer MRTs + Reverse-Z Depth + Native RGBA16F HDR
     Microsoft::WRL::ComPtr<ID3D12Resource> mColortex1;        // R8G8B8A8_UNORM (unpolluted albedo + matFlags)

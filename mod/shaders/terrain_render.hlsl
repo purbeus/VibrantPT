@@ -25,9 +25,13 @@ static const uint TQUAD_FLAG_GLASS      = 1u << 5;
 static const uint TQUAD_FLAG_CROSS_UV   = 1u << 6;
 static const uint TQUAD_FLAG_HAS_TILE   = 1u << 7;
 
-// TerrainQuad::packedSemantic[24..31] extra flags
-static const uint TQUAD_EXTRA_ALPHA_TINT = 1u << 0; // Retail grass_side.tga: alpha=1 grass rim tinted, alpha=0 dirt untinted
-static const uint TQUAD_EXTRA_SNOW_ICE   = 1u << 1; // Genuine snow/ice subsurface (only blocks allowed to sparkle)
+// TerrainQuad::packedSemantic[24..31] extra flags (matches GpuDrivenTerrain.h kTerrainQuadExtra*)
+static const uint TQUAD_EXTRA_ALPHA_TINT   = 1u << 0; // Retail grass_side.tga: alpha=1 grass rim tinted, alpha=0 dirt untinted
+static const uint TQUAD_EXTRA_SPARKLE      = 1u << 1; // Data-driven crystal sparkle (assigned via material_properties.json)
+static const uint TQUAD_EXTRA_LANTERN_BODY = 1u << 2; // Exact Minecraft lantern.png body UV (x=0..6, y=2..9 side / 9..15 top-bot)
+static const uint TQUAD_EXTRA_LANTERN_CAP  = 1u << 3; // Exact Minecraft lantern.png top cap UV (x=1..5, y=0..2)
+static const uint TQUAD_EXTRA_TORCH_FLAME  = 1u << 4; // Exact Minecraft torch_on.png flame emissive gate (v <= 8/16)
+static const uint TQUAD_EXTRA_GLASS_CLEAR  = 1u << 5; // Clear colorless glass (no tint, crisp specular reflection)
 
 // 40-byte exact sub-block/diagonal quad (matches GpuDrivenTerrain.h 1:1)
 struct TerrainQuad {
@@ -201,8 +205,9 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     float nLenSq = dot(faceN, faceN);
     faceN = (nLenSq > 1e-6f) ? (faceN * rsqrt(nLenSq)) : float3(0.0f, 1.0f, 0.0f);
     uint tquadFlags8 = (q.packedNormFlags >> 24u) & 0xFFu;
+    uint extraFlags8 = (q.packedSemantic >> 24u) & 0xFFu;
 
-    // Exact block-local UV projection (works 1:1 on full cubes, stairs, slabs, fences, walls, paths, doors, water, and cross-quad flora!)
+    // Exact block-local & model-packed UV projection
     float3 qCenter  = 0.25f * (p0 + p1 + p2 + p3);
     float3 blkOrig  = floor(qCenter);
     float2 uv;
@@ -216,6 +221,31 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
         float  maxY = max(max(p0.y, p1.y), max(p2.y, p3.y));
         float  vCoord = 1.0f - saturate((localPos.y - minY) / max(maxY - minY, 1e-4f));
         uv = float2(uCoord, vCoord);
+    } else if ((extraFlags8 & (TQUAD_EXTRA_LANTERN_BODY | TQUAD_EXTRA_LANTERN_CAP)) != 0u) {
+        // Exact Minecraft Bedrock lantern.png UV layout (verified 1:1 on retail 16x16 frame 0):
+        //   Body side: x=[0..6]/16, y=[2..9]/16 | Body top/bot: x=[0..6]/16, y=[9..15]/16
+        //   Top cap:   x=[1..5]/16, y=[0..2]/16
+        float3 qMin = min(min(p0, p1), min(p2, p3));
+        float3 qMax = max(max(p0, p1), max(p2, p3));
+        float3 qExt = max(qMax - qMin, float3(1e-4f, 1e-4f, 1e-4f));
+        float  ax   = abs(faceN.x);
+        float  ay   = abs(faceN.y);
+        float  az   = abs(faceN.z);
+        float2 normUv;
+        if (ay >= ax && ay >= az) {
+            normUv = saturate(float2((localPos.x - qMin.x) / qExt.x, (localPos.z - qMin.z) / qExt.z));
+        } else if (ax >= az) {
+            normUv = saturate(float2((localPos.z - qMin.z) / qExt.z, 1.0f - (localPos.y - qMin.y) / qExt.y));
+        } else {
+            normUv = saturate(float2((localPos.x - qMin.x) / qExt.x, 1.0f - (localPos.y - qMin.y) / qExt.y));
+        }
+        if ((extraFlags8 & TQUAD_EXTRA_LANTERN_CAP) != 0u) {
+            uv = float2(1.0f / 16.0f, 0.0f) + normUv * float2(4.0f / 16.0f, 2.0f / 16.0f);
+        } else if (ay >= ax && ay >= az) {
+            uv = float2(0.0f, 9.0f / 16.0f) + normUv * float2(6.0f / 16.0f, 6.0f / 16.0f);
+        } else {
+            uv = float2(0.0f, 2.0f / 16.0f) + normUv * float2(6.0f / 16.0f, 7.0f / 16.0f);
+        }
     } else {
         float3 loc = localPos - blkOrig;
         float  ax  = abs(faceN.x);
@@ -244,7 +274,6 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     uint sss4        = (q.packedTintSss >> 24u) & 0xFu;
     uint sky4        = (q.packedTintSss >> 28u) & 0xFu;
     uint blockId8    = q.packedSemantic & 0xFFu;
-    uint extraFlags8 = (q.packedSemantic >> 24u) & 0xFFu;
 
     VSTerrainOut o;
     o.svPos         = mul(float4(currRel, 1.0f), g_JitteredViewProj);
@@ -281,11 +310,12 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
 
     // 1. Unpolluted linear albedo from uncapped 64-col active-pack 16x16 2D atlas (zero baked vertex AO!)
     float3 linearAlbedo = inp.tintLinear;
+    float  texAlpha     = 1.0f;
     if (hasTile) {
         float4 texSample = g_BlockAlbedoAtlas.Sample(g_PointClamp, atlasUv);
-        if ((tquadFlags & (TQUAD_FLAG_CUTOUT | TQUAD_FLAG_GLASS)) != 0u) {
-            float cutRef = ((tquadFlags & TQUAD_FLAG_GLASS) != 0u) ? 0.12f : max(g_CutoutAlphaRef, 0.45f);
-            clip(texSample.a - cutRef);
+        texAlpha = texSample.a;
+        if ((tquadFlags & TQUAD_FLAG_CUTOUT) != 0u) {
+            clip(texSample.a - max(g_CutoutAlphaRef, 0.45f));
         }
         float3 texLinear = SrgbToLinear(texSample.rgb);
         if ((extraFlags & TQUAD_EXTRA_ALPHA_TINT) != 0u) {
@@ -312,13 +342,33 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
         subsurface = max(mers.a, baseSss);
     }
 
+    // Exact model-UV emissive gating for lanterns & torches (verified 1:1 on retail 16x16 texel layouts!)
+    if ((extraFlags & TQUAD_EXTRA_LANTERN_BODY) != 0u) {
+        // Side glass window lives at u=[1..5]/16, v=[3..8]/16; surrounding pixels are dark iron frame
+        bool inGlassCore = (abs(inp.worldNormal.y) < 0.5f) &&
+                           (safeUv.x >= (1.0f / 16.0f)) && (safeUv.x <= (5.0f / 16.0f)) &&
+                           (safeUv.y >= (3.0f / 16.0f)) && (safeUv.y <= (8.0f / 16.0f));
+        if (inGlassCore) {
+            emissive  = max(emissive, 0.95f);
+            roughness = max(roughness, 0.35f);
+        } else {
+            emissive  = 0.0f;
+            metalness = max(metalness, 0.78f);
+            roughness = clamp(roughness, 0.25f, 0.50f);
+        }
+    } else if ((extraFlags & TQUAD_EXTRA_TORCH_FLAME) != 0u) {
+        // Torch flame head is top 2 rows (v <= 8/16 on sides, or top +Y face); wooden stick below stays non-emissive
+        bool inFlame = (inp.worldNormal.y > 0.5f) || (safeUv.y <= (8.2f / 16.0f));
+        emissive = inFlame ? max(emissive, 0.95f) : 0.0f;
+    }
+
     // 3. Exact geometric world normal
     float3 worldN = normalize(inp.worldNormal);
 
     // 4. ContractABI material bitflags + exact composite.hlsl colortex3.a semantics:
-    //    - Water: MAT_FLAG_WATER_TRANSMISSIVE + c3.a == 0.0  -> composite.hlsl isWater = true
-    //    - Glass: MAT_FLAG_WATER_TRANSMISSIVE + c3.a == 0.25 -> composite.hlsl isGlass = true
-    //    - Snow/Ice only: c3.a += 0.02                       -> crystal sparkle strictly on snow/ice (never grass!)
+    //    - Water:   MAT_FLAG_WATER_TRANSMISSIVE + c3.a == 0.0          -> composite.hlsl isWater = true
+    //    - Glass:   MAT_FLAG_WATER_TRANSMISSIVE + c3.a in (0.04..0.45] -> composite.hlsl isGlass = true (alpha-driven opacity!)
+    //    - Sparkle: c3.a += 0.02 strictly when MaterialPropertyTable sets TQUAD_EXTRA_SPARKLE
     bool isWater = (tquadFlags & TQUAD_FLAG_WATER) != 0u;
     bool isGlass = (tquadFlags & TQUAD_FLAG_GLASS) != 0u;
 
@@ -340,12 +390,19 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
     if (isWater) {
         c3Alpha = 0.0f;
     } else if (isGlass) {
-        c3Alpha = 0.25f;
+        if ((extraFlags & TQUAD_EXTRA_GLASS_CLEAR) != 0u) {
+            // Clear glass: transparent center (0.06, pure refraction+reflection) vs crisp white streak/border frame (0.36)
+            c3Alpha = (texAlpha > 0.35f) ? 0.36f : 0.06f;
+            if (texAlpha <= 0.35f) linearAlbedo = float3(0.95f, 0.97f, 1.0f);
+        } else {
+            // Stained glass: smooth tint opacity from texture alpha (0.18 translucent body -> 0.40 border frame)
+            c3Alpha = lerp(0.16f, 0.40f, saturate(texAlpha));
+        }
     } else {
         if (skyLight >= 0.94f) {
             c3Alpha += 0.08f;
         }
-        if ((extraFlags & TQUAD_EXTRA_SNOW_ICE) != 0u) {
+        if ((extraFlags & TQUAD_EXTRA_SPARKLE) != 0u) {
             c3Alpha += 0.02f;
         }
     }

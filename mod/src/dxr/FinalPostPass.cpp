@@ -586,7 +586,8 @@ void FinalPostPass::Dispatch(
     ID3D12Resource*                     nativeDepthInput,
     const BedrockLodOutputsV1*          lodOutputs,
     ID3D12Resource*                     currVolumetricInput,
-    ID3D12Resource*                     fwdDepthStencilInput
+    ID3D12Resource*                     fwdDepthStencilInput,
+    bool                                nativeAlbedoIsLinear
 ) {
     if (!mInitialized || cmdList == nullptr || !nativeRes.IsComplete()) {
         return;
@@ -700,7 +701,8 @@ void FinalPostPass::Dispatch(
         ((hasLod && settings.enableAlpenglow) ? abi::kFinalPostFlagAlpenglow : 0u) |
         ((hasLod && settings.enableLodGodrays && hasLodClip) ? abi::kFinalPostFlagLodGodrays : 0u) |
         (hasVolumetric ? abi::kFinalPostFlagHasVolumetric : 0u) |
-        (hasFwdStencil ? (1u << 30) : 0u);
+        (hasFwdStencil ? (1u << 30) : 0u) |
+        ((hasNativeGbuf && nativeAlbedoIsLinear) ? (1u << 31) : 0u);
     cb.bloomQuality       = static_cast<uint32_t>(std::clamp(settings.bloomQuality, 0, 2));
     cb.debugView          = static_cast<uint32_t>(std::clamp(settings.debugView, 0, 7));
     cb.eyeMedium          = static_cast<uint32_t>(std::clamp(eyeMedium, 0, 2));

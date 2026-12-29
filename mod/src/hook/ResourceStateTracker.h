@@ -63,6 +63,10 @@ public:
         ID3D12GraphicsCommandList* cmdList,
         ID3D12Resource*            tlasResource
     );
+    void TransitionSimplePreDownsample(
+        ID3D12GraphicsCommandList* cmdList,
+        ID3D12Resource*            tlasResource
+    );
     void TransitionRenderDragonPreDLSSRR(ID3D12GraphicsCommandList* cmdList);
     void AdvanceRenderDragonPingPong() noexcept {
         mCurrReservoirIdx = 1u - mCurrReservoirIdx;

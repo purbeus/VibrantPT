@@ -1622,9 +1622,14 @@ bool D3D12Runtime::RecordSimplePtSplice(
         scaledH = outH;
     }
 
+    const bool isLowVramSimple = postSettings.simulate4GbVram || (interop::InteropHost::Instance().VramTier() != 0u);
+    const bool useNative4kGbuf = !isLowVramSimple && (scaledW < outW) && (scaledH < outH) && sf.HasDownsamplePipeline();
+    const uint32_t gbufW       = useNative4kGbuf ? outW : scaledW;
+    const uint32_t gbufH       = useNative4kGbuf ? outH : scaledH;
+
     if (!mStateTracker->EnsureAuxiliaryResources(mDevice, scaledW, scaledH) ||
         !mStateTracker->EnsureScaledResources(mDevice, scaledW, scaledH) ||
-        !sf.EnsureRenderTargets(scaledW, scaledH)) {
+        !sf.EnsureRenderTargets(gbufW, gbufH)) {
         return false;
     }
     ID3D12Resource* hdrTarget = g_FinalPostPass.PrepareHdrTarget(mDevice, outW, outH);
@@ -1644,7 +1649,7 @@ bool D3D12Runtime::RecordSimplePtSplice(
     );
     mSimplePtCam.CopyEnvironmentFrom(camSnap);
 
-    const camera::JitterSample jitter = (!srOff && mStreamline->IsActiveUpscalerSupported())
+    camera::JitterSample jitter = (!srOff && mStreamline->IsActiveUpscalerSupported())
         ? camera::ComputeHaltonJitter(frameIdx, scaledW, scaledH, outW)
         : camera::JitterSample{};
 
@@ -1657,6 +1662,36 @@ bool D3D12Runtime::RecordSimplePtSplice(
         mFrameRes.renderHeight = scaledH;
         mFrameRes.outputWidth  = outW;
         mFrameRes.outputHeight = outH;
+    }
+
+    // Exact 3x3 / 2x2 sub-pixel sampling of native-4K unjittered G-buffer (1:1 parity with Vibrant Visuals mode:
+    // zero fractional jitter shimmer on 16x16 textures, zero entity silhouette jitter, native-4K albedo/bevel/texel-snap!)
+    uint32_t subOx = 0u, subOy = 0u;
+    bool useExactSubPx = false;
+    if (useNative4kGbuf) {
+        if (!srOff && mStreamline->IsActiveUpscalerSupported() && !resetHist) {
+            if (outW == scaledW * 3u && outH == scaledH * 3u) {
+                static constexpr uint32_t kSub3[9][2] = {
+                    {1u,1u}, {0u,0u}, {2u,2u}, {0u,2u}, {2u,0u}, {1u,0u}, {2u,1u}, {0u,1u}, {1u,2u}
+                };
+                const uint32_t sIdx = frameIdx % 9u;
+                subOx = kSub3[sIdx][0]; subOy = kSub3[sIdx][1];
+                jitter.xPx = 0.5f - (static_cast<float>(subOx) + 0.5f) / 3.0f;
+                jitter.yPx = 0.5f - (static_cast<float>(subOy) + 0.5f) / 3.0f;
+                useExactSubPx = true;
+            } else if (outW == scaledW * 2u && outH == scaledH * 2u) {
+                static constexpr uint32_t kSub2[4][2] = { {0u,0u}, {1u,1u}, {1u,0u}, {0u,1u} };
+                const uint32_t sIdx = frameIdx % 4u;
+                subOx = kSub2[sIdx][0]; subOy = kSub2[sIdx][1];
+                jitter.xPx = 0.5f - (static_cast<float>(subOx) + 0.5f) / 2.0f;
+                jitter.yPx = 0.5f - (static_cast<float>(subOy) + 0.5f) / 2.0f;
+                useExactSubPx = true;
+            } else {
+                jitter = camera::JitterSample{};
+            }
+        } else {
+            jitter = camera::JitterSample{};
+        }
     }
 
     LARGE_INTEGER cpuStart{};
@@ -1683,28 +1718,44 @@ bool D3D12Runtime::RecordSimplePtSplice(
     }
     if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostTlas);
 
-    // 4. Stage 1: GPU-Driven 1-Draw Terrain + Actor G-Buffer + Hi-Z into clean 5 semantic MRTs (scaledW x scaledH)
+    // 4. Stage 1: GPU-Driven 1-Draw Terrain + Actor G-Buffer + Hi-Z into clean 5 semantic MRTs
+    //    (Native 4K unjittered on Desktop8GB+; internal scaled res on 4GB low-VRAM tier)
+    const camera::JitterSample gbufRenderJitter = useNative4kGbuf ? camera::JitterSample{} : jitter;
     if (!sf.ExecuteFrame(
-            cmdList, mSimplePtCam, jitter, frameIdx, slotIdx,
+            cmdList, mSimplePtCam, gbufRenderJitter, frameIdx, slotIdx,
             completedFence, nextFenceVal,
             nullptr, D3D12_RESOURCE_STATE_DEPTH_WRITE, 0u, 0u, false)) {
         return false;
     }
-    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A1End);
 
-    // Transition SimpleGBufferFrontend's MRTs + Reverse-Z D32F -> SRV, and StateTracker aux buffers -> UAV
+    // Transition SimpleGBufferFrontend's MRTs + Reverse-Z D32F -> SRV
     sf.TransitionGbuffersForRayQuery(cmdList, true);
-    mStateTracker->TransitionSimplePreRayQuery(cmdList, tlas);
+    if (useNative4kGbuf) {
+        mStateTracker->TransitionSimplePreDownsample(cmdList, tlas);
+        sf.DispatchDownsampleToScaled(
+            cmdList,
+            mStateTracker->ScaledColor1(),
+            mStateTracker->ScaledColor2(),
+            mStateTracker->ScaledColor3(),
+            mStateTracker->ScaledColor4(),
+            mStateTracker->ScaledDepth(),
+            scaledW, scaledH, mSimplePtCam, subOx, subOy, useExactSubPx, slotIdx
+        );
+        mStateTracker->TransitionPostDownsample(cmdList);
+    } else {
+        mStateTracker->TransitionSimplePreRayQuery(cmdList, tlas);
+    }
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A1End);
 
     // 5. Stage 2: Full DXR 1.1 Path Tracer (B0 Light Tree + B1..B3 2-Bounce SHaRC + B4v/B4a/B4b)
     abi::VibrantPtFrameResources execRes{};
     execRes.colortex0    = mStateTracker->ScaledColor0();
-    execRes.colortex1    = sf.Colortex1Resource();
-    execRes.colortex2    = sf.Colortex2Resource();
-    execRes.colortex3    = sf.Colortex3Resource();
-    execRes.colortex4    = sf.Colortex4Resource();
+    execRes.colortex1    = useNative4kGbuf ? mStateTracker->ScaledColor1() : sf.Colortex1Resource();
+    execRes.colortex2    = useNative4kGbuf ? mStateTracker->ScaledColor2() : sf.Colortex2Resource();
+    execRes.colortex3    = useNative4kGbuf ? mStateTracker->ScaledColor3() : sf.Colortex3Resource();
+    execRes.colortex4    = useNative4kGbuf ? mStateTracker->ScaledColor4() : sf.Colortex4Resource();
     execRes.colortex5    = hdrTarget;
-    execRes.depthtex0    = sf.DepthD32fResource();
+    execRes.depthtex0    = useNative4kGbuf ? mStateTracker->ScaledDepth()  : sf.DepthD32fResource();
     execRes.renderWidth  = scaledW;
     execRes.renderHeight = scaledH;
     execRes.outputWidth  = outW;
@@ -1873,10 +1924,11 @@ bool D3D12Runtime::RecordSimplePtSplice(
         cmdList, postRes, execRes.colortex0, true, mSimplePtCam, postSettings,
         core::SettingsStore::Instance().EyeMedium(), frameTimeSec,
         ba[26], ba[27], mStateTracker->SpecAlbedoResource(), nullptr, nullptr, jitter,
-        execRes.colortex1, execRes.depthtex0,
+        sf.Colortex1Resource(), sf.DepthD32fResource(),
         lodOut.hasValidOutput ? &lodOut : nullptr,
         mStateTracker->CurrVolumetricResource(),
-        nullptr
+        nullptr,
+        true /*nativeAlbedoIsLinear*/
     );
     if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostFinalPost);
 

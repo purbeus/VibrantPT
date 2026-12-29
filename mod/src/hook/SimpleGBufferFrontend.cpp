@@ -14,6 +14,7 @@
 #include "dxr/TerrainSimpleCompPSDXIL.h"
 #include "dxr/TerrainSimplePtCompPSDXIL.h"
 #include "dxr/TerrainSimplePtCompMsaaPSDXIL.h"
+#include "dxr/SimpleGbufDownsampleDXIL.h"
 #define VPT_HAS_ACTOR_GBUF_VS_DXIL 1
 #define VPT_HAS_ACTOR_GBUF_PS_DXIL 1
 
@@ -192,6 +193,9 @@ bool SimpleGBufferFrontend::Initialize(ID3D12Device* device, uint32_t initialWid
     if (!CreateSimpleCompPipeline(device)) {
         core::AsyncLogger::Instance().LogCalibration("[SimpleFrontend] WARN: Simple terrain composite PSO unavailable");
     }
+    if (!CreateDownsamplePipeline(device)) {
+        core::AsyncLogger::Instance().LogCalibration("[SimpleFrontend] WARN: Native-4K G-buffer downsample PSO unavailable");
+    }
 
     if (initialWidth > 0u && initialHeight > 0u) {
         EnsureRenderTargets(initialWidth, initialHeight);
@@ -225,9 +229,14 @@ void SimpleGBufferFrontend::Shutdown() noexcept {
     for (uint32_t i = 0u; i < kFrameSlots; ++i) {
         if (mActorVbUpload[i] != nullptr) { mActorVbUpload[i]->Unmap(0u, nullptr); mActorVbUpload[i].Reset(); }
         if (mActorCbUpload[i] != nullptr) { mActorCbUpload[i]->Unmap(0u, nullptr); mActorCbUpload[i].Reset(); }
+        if (mDownsampleCbUpload[i] != nullptr) { mDownsampleCbUpload[i]->Unmap(0u, nullptr); mDownsampleCbUpload[i].Reset(); }
         mActorVbMapped[i] = nullptr;
         mActorCbMapped[i] = nullptr;
+        mDownsampleCbMapped[i] = nullptr;
     }
+    mDownsamplePso.Reset();
+    mDownsampleRootSig.Reset();
+    mDownsampleHeap.Reset();
     mSimpleCompPsos.clear();
     mSimpleCompRootSig.Reset();
     mActorPso.Reset();
@@ -364,6 +373,170 @@ bool SimpleGBufferFrontend::CreateSimpleCompPipeline(ID3D12Device* device) noexc
     }
     // Pre-warm the standard 1x RGBA8 + D24S8 PSO to validate DXIL immediately at init
     return (GetOrCreateSimpleCompPso(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT, 1u, false) != nullptr);
+}
+
+bool SimpleGBufferFrontend::CreateDownsamplePipeline(ID3D12Device* device) noexcept {
+    if (device == nullptr) return false;
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors                    = 5u; // t0..t4
+    srvRange.BaseShaderRegister                = 0u;
+    srvRange.RegisterSpace                     = 0u;
+    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_DESCRIPTOR_RANGE uavRange{};
+    uavRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uavRange.NumDescriptors                    = 5u; // u0..u4
+    uavRange.BaseShaderRegister                = 0u;
+    uavRange.RegisterSpace                     = 0u;
+    uavRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_ROOT_PARAMETER params[3]{};
+    params[0].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor.ShaderRegister = 0u;
+    params[0].Descriptor.RegisterSpace  = 0u;
+    params[0].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1u;
+    params[1].DescriptorTable.pDescriptorRanges   = &srvRange;
+    params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[2].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable.NumDescriptorRanges = 1u;
+    params[2].DescriptorTable.pDescriptorRanges   = &uavRange;
+    params[2].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.NumParameters = 3u;
+    rsDesc.pParameters   = params;
+    Microsoft::WRL::ComPtr<ID3DBlob> sigBlob, errBlob;
+    if (FAILED(::D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob))) return false;
+    if (FAILED(device->CreateRootSignature(0u, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                                           IID_PPV_ARGS(mDownsampleRootSig.ReleaseAndGetAddressOf())))) return false;
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = mDownsampleRootSig.Get();
+    pso.CS             = D3D12_SHADER_BYTECODE{ kSimpleGbufDownsampleDXIL, sizeof(kSimpleGbufDownsampleDXIL) };
+    if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(mDownsamplePso.ReleaseAndGetAddressOf())))) {
+        mDownsampleRootSig.Reset();
+        return false;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = kFrameSlots * 10u;
+    hd.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(mDownsampleHeap.ReleaseAndGetAddressOf())))) {
+        mDownsamplePso.Reset();
+        mDownsampleRootSig.Reset();
+        return false;
+    }
+
+    for (uint32_t i = 0u; i < kFrameSlots; ++i) {
+        if (!CreateUploadBuf(device, 256ull, mDownsampleCbUpload[i], &mDownsampleCbMapped[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SimpleGBufferFrontend::DispatchDownsampleToScaled(
+    ID3D12GraphicsCommandList*          cmdList,
+    ID3D12Resource*                     dstC1,
+    ID3D12Resource*                     dstC2,
+    ID3D12Resource*                     dstC3,
+    ID3D12Resource*                     dstC4,
+    ID3D12Resource*                     dstDepth,
+    uint32_t                            dstW,
+    uint32_t                            dstH,
+    const camera::CameraHistoryTracker& ptCam,
+    uint32_t                            subOx,
+    uint32_t                            subOy,
+    bool                                useExactSubPx,
+    uint32_t                            frameSlot
+) noexcept {
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (cmdList == nullptr || !mDownsamplePso || !mDownsampleRootSig || !mDownsampleHeap ||
+        !mColortex1 || !mColortex2 || !mColortex3 || !mColortex4 || !mDepthD32f ||
+        dstC1 == nullptr || dstC2 == nullptr || dstC3 == nullptr || dstC4 == nullptr || dstDepth == nullptr ||
+        mWidth == 0u || mHeight == 0u || dstW == 0u || dstH == 0u) {
+        return false;
+    }
+
+    const uint32_t slot = frameSlot % kFrameSlots;
+    abi::FrameConstants fc{};
+    ptCam.FillFrameConstants(fc, camera::JitterSample{}, 0u, dstW, dstH, mWidth, mHeight, 0u);
+
+    struct alignas(16) SimpleDownsampleCB {
+        float    invViewProj[16];
+        float    prevViewProj[16];
+        uint32_t srcSize[2];
+        uint32_t dstSize[2];
+        uint32_t subOx;
+        uint32_t subOy;
+        uint32_t useExactSubPx;
+        uint32_t pad0;
+    } cb{};
+    std::memcpy(cb.invViewProj,  fc.invViewProj,  sizeof(cb.invViewProj));
+    std::memcpy(cb.prevViewProj, fc.prevViewProj, sizeof(cb.prevViewProj));
+    cb.srcSize[0]    = mWidth;
+    cb.srcSize[1]    = mHeight;
+    cb.dstSize[0]    = dstW;
+    cb.dstSize[1]    = dstH;
+    cb.subOx         = subOx;
+    cb.subOy         = subOy;
+    cb.useExactSubPx = useExactSubPx ? 1u : 0u;
+    std::memcpy(mDownsampleCbMapped[slot], &cb, sizeof(cb));
+
+    const uint32_t base = slot * 10u;
+    auto cpuAt = [&](uint32_t off) noexcept {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = mDownsampleHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(base + off) * mCbvSrvInc;
+        return h;
+    };
+    auto gpuAt = [&](uint32_t off) noexcept {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = mDownsampleHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<UINT64>(base + off) * mCbvSrvInc;
+        return h;
+    };
+
+    auto mkSrv2D = [&](ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t off) noexcept {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format                  = fmt;
+        d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Texture2D.MipLevels     = 1u;
+        mDevice->CreateShaderResourceView(res, &d, cpuAt(off));
+    };
+    auto mkUav2D = [&](ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t off) noexcept {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format        = fmt;
+        u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        mDevice->CreateUnorderedAccessView(res, nullptr, &u, cpuAt(off));
+    };
+
+    mkSrv2D(mColortex1.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,     0u);
+    mkSrv2D(mColortex2.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,     1u);
+    mkSrv2D(mColortex3.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 2u);
+    mkSrv2D(mColortex4.Get(), DXGI_FORMAT_R16G16_FLOAT,       3u);
+    mkSrv2D(mDepthD32f.Get(), DXGI_FORMAT_R32_FLOAT,          4u);
+
+    mkUav2D(dstC1,    DXGI_FORMAT_R8G8B8A8_UNORM,     5u);
+    mkUav2D(dstC2,    DXGI_FORMAT_R8G8B8A8_UNORM,     6u);
+    mkUav2D(dstC3,    DXGI_FORMAT_R16G16B16A16_FLOAT, 7u);
+    mkUav2D(dstC4,    DXGI_FORMAT_R16G16_FLOAT,       8u);
+    mkUav2D(dstDepth, DXGI_FORMAT_R32_FLOAT,          9u);
+
+    ID3D12DescriptorHeap* heaps[1] = { mDownsampleHeap.Get() };
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    cmdList->SetComputeRootSignature(mDownsampleRootSig.Get());
+    cmdList->SetPipelineState(mDownsamplePso.Get());
+    cmdList->SetComputeRootConstantBufferView(0u, mDownsampleCbUpload[slot]->GetGPUVirtualAddress());
+    cmdList->SetComputeRootDescriptorTable(1u, gpuAt(0u));
+    cmdList->SetComputeRootDescriptorTable(2u, gpuAt(5u));
+    cmdList->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
+    return true;
 }
 
 ID3D12PipelineState* SimpleGBufferFrontend::GetOrCreateSimpleCompPso(

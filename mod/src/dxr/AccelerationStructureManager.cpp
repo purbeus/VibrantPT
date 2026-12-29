@@ -433,7 +433,9 @@ void AccelerationStructureManager::BuildTLASOnDirectList(
         if ((curDirectFrame & 7ull) == 0ull) {
             const auto stSnap = core::SettingsStore::Instance().Snapshot();
             const bool lowTier = stSnap.simulate4GbVram || (interop::InteropHost::Instance().VramTier() != 0u);
-            const int effChunks = (stSnap.rtChunkDistance > 0) ? std::clamp(stSnap.rtChunkDistance, 8, 32) : (lowTier ? 10 : 12);
+            const int effChunks = (stSnap.rtChunkDistance > 0)
+                ? std::clamp(stSnap.rtChunkDistance, 8, 32)
+                : (stSnap.enableSimpleFrontend ? (lowTier ? 10 : 18) : (lowTier ? 10 : 12));
             const float evictBlocks = std::clamp(static_cast<float>(effChunks + 4) * 16.0f, 176.0f, 576.0f);
             const float kEvictDistSq = evictBlocks * evictBlocks;
             mEvictKeysScratch.clear();

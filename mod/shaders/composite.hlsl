@@ -264,13 +264,63 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
     float3 radiance = 0.0;
 
     if (isWater) {
-        bool fromBelow = (dot(N, V) < 0.0);
-        float3 wN = fromBelow ? -N : N;
-        float ndotv = max(dot(wN, V), 0.001);
-        float3 F  = F_Schlick(ndotv, float3(0.02, 0.02, 0.02)) * saturate(g_MaterialParams.y);
-        float3 R  = reflect(-V, wN), reflCol = 0.0;
+        bool   fromBelow   = (dot(N, V) < 0.0);
+        float3 rawWaterN   = fromBelow ? -N : N;
+        float3 wN          = rawWaterN;
+        bool   useWaterTexelSnap = IsDitherTracerTexelSnap();
+        bool   isCalmWater = (rawWaterN.y > 0.92);
+        bool   isFlowWater = (rawWaterN.y > 0.20 && rawWaterN.y <= 0.92);
+        bool   isVertWater = (rawWaterN.y <= 0.25);
+        bool   isTopWater  = (rawWaterN.y > 0.45);
+
+        float2 camIntW    = floor(g_CameraPos.xz);
+        float2 camFracW   = g_CameraPos.xz - camIntW;
+        int2   texId      = int2(floor((camFracW + relPos.xz) * 16.0));
+        float2 snapRelXZ  = (float2(texId) + 0.5) * (1.0 / 16.0) - camFracW;
+        float2 snapWXZ    = camIntW + (float2(texId) + 0.5) * (1.0 / 16.0);
+        float3 snapRelPos = (useWaterTexelSnap && isCalmWater) ? float3(snapRelXZ.x, relPos.y, snapRelXZ.y) : relPos;
+        float3 snapWorld  = (useWaterTexelSnap && isCalmWater) ? float3(snapWXZ.x, worldPos.y, snapWXZ.y) : worldPos;
+        float  snapDist   = length(snapRelPos);
+        float3 V_w        = (useWaterTexelSnap && isCalmWater) ? (-snapRelPos * rcp(max(snapDist, 1e-5))) : V;
+
+        // Animated dual-octave physical wave normal perturbation (1:1 parity with translucent_composite.hlsl!)
+        if (isTopWater) {
+            float2 wCoord  = (useWaterTexelSnap && isCalmWater) ? snapWXZ : worldPos.xz;
+            float  tW      = float(g_FrameIndex & 0xFFFFu) * (0.045 * max(g_WaterTuningA.y, 0.0));
+            float2 flowOff = isFlowWater ? (-normalize(rawWaterN.xz + float2(1e-5, 0.0)) * (tW * 0.95)) : float2(0.0, 0.0);
+            float2 wt      = (wCoord + flowOff) - floor((wCoord + flowOff) * (1.0 / 64.0)) * 64.0;
+            float  h1      = sin(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.55 + cos(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.45;
+            float  h2      = sin(wt.x * 5.20 - wt.y * 3.80 - tW * 1.45) * 0.35 + cos(wt.x * 3.90 + wt.y * 5.60 + tW * 1.25) * 0.35;
+            float2 fJit    = float2(0.0, 0.0);
+            if (useWaterTexelSnap && isCalmWater) {
+                uint fh = (uint(texId.x) * 374761393u) ^ (uint(texId.y) * 668265263u);
+                fh = (fh ^ (fh >> 13u)) * 1274126177u;
+                fJit = float2(float((fh >> 8u) & 255u), float((fh >> 16u) & 255u)) * (1.0 / 255.0) - 0.5;
+            }
+            float  dx  = (cos(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.55 - sin(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.22) + (h2 * 0.35) + (fJit.x * 0.24);
+            float  dz  = (sin(wt.x * 1.20 - wt.y * 2.75 + tW * 0.85) * 0.45 + cos(wt.x * 2.45 + wt.y * 1.15 + tW * 1.10) * 0.25) - (h1 * 0.28) + (fJit.y * 0.24);
+            float  amp = (isFlowWater ? 0.028 : 0.042) * clamp(g_WaterTuningA.z, 0.0, 2.5) * (1.0 - smoothstep(28.0, 96.0, distToCam) * 0.65);
+            wN         = normalize(rawWaterN + float3(dx * amp, 0.0, dz * amp));
+        } else if (isVertWater) {
+            float  tWv   = float(g_FrameIndex & 0xFFFFu) * (0.085 * max(g_WaterTuningA.y, 0.20));
+            float  hAxis = (abs(rawWaterN.x) > abs(rawWaterN.z)) ? worldPos.z : worldPos.x;
+            float  vy    = worldPos.y + tWv * 1.45;
+            float  r1    = sin(hAxis * 4.5 + vy * 3.2) * 0.55 + cos(hAxis * 7.2 - vy * 5.1) * 0.45;
+            float  r2    = cos(hAxis * 3.1 + vy * 6.8) * 0.50;
+            float3 tangH = (abs(rawWaterN.x) > abs(rawWaterN.z)) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+            float  vAmp  = 0.036 * clamp(g_WaterTuningA.z, 0.0, 2.5);
+            wN           = normalize(rawWaterN + tangH * (r1 * vAmp) + float3(0.0, r2 * vAmp, 0.0));
+        }
+
+        float  ndotv = max(dot(wN, V_w), 0.001);
+        float3 F     = F_Schlick(ndotv, float3(0.02, 0.02, 0.02)) * saturate(g_MaterialParams.y);
+        float3 R     = reflect(-V_w, wN);
+        if (isTopWater && !fromBelow && R.y < 0.025) {
+            R = normalize(float3(R.x, 0.025, R.z));
+        }
+        float3 reflCol = 0.0;
         HitInfo rHit; float rDist = 96.0, tDist = 64.0;
-        if (TraceClosestHit(relPos + wN * 0.03, R, 0.01, 96.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, rHit)) {
+        if (TraceClosestHit(snapRelPos + wN * 0.03, R, 0.01, 96.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, rHit)) {
             float3 rw = g_CameraPos.xyz + rHit.worldPos; float rSky;
             float3 rAlb = hasAtlas ? rHit.albedo : (rHit.albedo * EvalProceduralTexelDetail(rw, rHit.worldNormal));
             reflCol = rAlb * LookupCacheAtWorldHit(rw, rHit.worldNormal, length(rHit.worldPos), rSky, IsFoliageMaterial(rHit.instanceFlags)) + DecodeHitEmissive(rHit.instanceFlags);
@@ -279,18 +329,25 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
             reflCol = EvaluateSkyEx(R, true, skySteps, sunsetW, cloudSss); skyVis = 0.90;
         }
         if ((g_SunRadiance.r + g_SunRadiance.g + g_SunRadiance.b) > 1e-4) {
-            float glint = pow(saturate(dot(wN, normalize(V + normalize(g_SunDir.xyz)))), 180.0) * ((g_SunRadiance.w < 0.0) ? g_BlocklightGroupScale1.w : g_BlocklightGroupScale1.z);
-            reflCol += g_SunRadiance.rgb * (glint * 1.8);
+            float3 sDirW = normalize(g_SunDir.xyz);
+            float  glint = pow(saturate(dot(wN, normalize(V_w + sDirW))), 160.0) * ((g_SunRadiance.w < 0.0) ? g_BlocklightGroupScale1.w : g_BlocklightGroupScale1.z);
+            if (glint > 0.005) {
+                float gVis = TraceOpaqueShadowVisibility(snapRelPos + wN * 0.04, sDirW, 0.02, 64.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY);
+                reflCol += g_SunRadiance.rgb * (glint * gVis * 1.8);
+            }
         }
+        float  daySun    = saturate(g_SunRadiance.w * 3.5 + 0.15);
+        float3 waterTint = max(g_BiomeWaterMistParams.rgb, float3(0.15, 0.15, 0.15));
+        float3 bodyLight = (g_SkyHorizon.rgb * 0.35 + g_SkyZenith.rgb * 0.45 + g_SunRadiance.rgb * (0.28 * daySun));
+        float  vertDepth = 8.0;
         float3 T = refract(-V, wN, fromBelow ? 1.333 : (1.0 / 1.333)), transCol = reflCol;
         if (dot(T, T) > 1e-4) {
             T = normalize(T); HitInfo tHit;
             float clarity = clamp(g_MaterialParams.x * g_BiomeWaterMistParams.w, 0.25, 2.5);
-            float daySun = saturate(g_SunRadiance.w * 3.5 + 0.15);
-            float3 waterTint = max(g_BiomeWaterMistParams.rgb, float3(0.15, 0.15, 0.15));
             float3 sigmaT = (float3(0.95, 0.44, 0.30) / waterTint) * rcp(clarity);
-            if (TraceClosestHit(relPos - wN * 0.04, T, 0.01, 64.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, tHit)) {
+            if (TraceClosestHit(relPos - rawWaterN * 0.04, T, 0.01, 64.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, tHit)) {
                 float3 tw = g_CameraPos.xyz + tHit.worldPos; float tSky;
+                vertDepth = max(worldPos.y - tw.y, 0.0);
                 float3 tAlb = hasAtlas ? tHit.albedo : (tHit.albedo * EvalProceduralTexelDetail(tw, tHit.worldNormal));
                 float3 tIrr = LookupCacheAtWorldHit(tw, tHit.worldNormal, length(tHit.worldPos), tSky);
                 float pSky; float3 surfIrr = SampleWorldCacheProbe(worldPos, wN, pSky);
@@ -298,7 +355,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                 float outdoorCtx = saturate(max(pSky, tSky));
                 float3 absorb = exp(-tHit.t * sigmaT * lerp(0.70, 1.15, outdoorCtx));
                 float3 deepTint = lerp(float3(0.012, 0.032, 0.046), float3(0.022, 0.072, 0.095), daySun) * waterTint;
-                float3 bodyLight = (g_SkyHorizon.rgb * 0.35 + g_SkyZenith.rgb * 0.45 + g_SunRadiance.rgb * (0.28 * daySun)) * outdoorCtx + surfIrr * 0.22;
+                bodyLight = (g_SkyHorizon.rgb * 0.35 + g_SkyZenith.rgb * 0.45 + g_SunRadiance.rgb * (0.28 * daySun)) * outdoorCtx + surfIrr * 0.22;
                 float3 inScatter = deepTint * max(bodyLight, float3(0.015, 0.020, 0.025)) * g_WaterTuningB.x;
                 float3 sDirW     = normalize(g_SunDir.xyz);
                 float  sunVisW   = saturate(g_SunRadiance.w * 4.0);
@@ -317,20 +374,81 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
         }
         float omv = 1.0 - ndotv; float omv2 = omv * omv;
         float reflW = saturate(F.r + (omv2 * omv2) * 0.22 * saturate(g_MaterialParams.y));
+        float3 waterOut = lerp(transCol, reflCol, reflW);
+
+        // Animated shoreline foam (exact raytraced bank & shallow-water proximity — zero screen-space artifacts!)
+        if (!fromBelow && isCalmWater && g_WaterOpticsA.x > 0.01 && distToCam < 44.0) {
+            float tFoam = float(g_FrameIndex & 0xFFFFu) * (0.045 * max(g_WaterTuningA.y, 0.15));
+            float foamDistFade = 1.0 - smoothstep(24.0, 42.0, distToCam);
+            float bankDist = 1.0;
+            // Fast 4-direction cardinal short ray (0.28m) detects exact solid shoreline banks cleanly
+            static const float3 kBankDirs[4] = {
+                float3( 1.0, 0.0,  0.0), float3(-1.0, 0.0,  0.0),
+                float3( 0.0, 0.0,  1.0), float3( 0.0, 0.0, -1.0)
+            };
+            float3 bankOrig = snapRelPos + float3(0.0, -0.02, 0.0);
+            [unroll] for (uint bi = 0u; bi < 4u; ++bi) {
+                HitInfo bHit;
+                if (TraceClosestHit(bankOrig, kBankDirs[bi], 0.01, 0.28, RAY_MASK_OPAQUE, false, bHit, true)) {
+                    bankDist = min(bankDist, bHit.t);
+                }
+            }
+            float shoreTexels = min((vertDepth >= 0.015 && vertDepth <= 0.24) ? floor(vertDepth * 16.0) : 8.0,
+                                    (bankDist < 0.275) ? floor(bankDist * 16.0) : 8.0);
+            if (useWaterTexelSnap) {
+                int2  fTex  = texId;
+                float wave  = 0.5 + 0.5 * sin(tFoam * 1.25 + float(fTex.x) * 0.14 + float(fTex.y) * 0.11)
+                                        * cos(tFoam * 0.85 - float(fTex.x) * 0.09 + float(fTex.y) * 0.15);
+                float fN1   = CloudValueNoise(float2(fTex) * 0.28 + float2(tFoam * 0.45, -tFoam * 0.30));
+                float fN2   = CloudValueNoise(float2(fTex) * 0.58 - float2(tFoam * 0.70, tFoam * 0.50) + float2(13.7, -9.2));
+                float cellN = fN1 * 0.60 + fN2 * 0.40;
+                float lapSurge = (g_ArtStyleD.z > 0.005) ? ((0.5 + 0.5 * sin(tFoam * 1.65 + float(fTex.x) * 0.11 + float(fTex.y) * 0.08)) * saturate(g_ArtStyleD.z)) : 0.0;
+                float maxFoamTexels = clamp(floor(1.5 + saturate(wave * 0.65 + cellN * 0.45) * 1.50 + lapSurge * 1.00), 1.0, 3.0);
+                if (shoreTexels < maxFoamTexels && foamDistFade > 0.01) {
+                    float breakMask = smoothstep(0.28, 0.72, cellN * 0.58 + wave * 0.42 + lapSurge * 0.25);
+                    float crestW    = step(shoreTexels, 0.5) * breakMask * 0.78;
+                    float midW      = step(0.5, shoreTexels) * step(shoreTexels, 1.5) * step(0.48, cellN * 0.55 + wave * 0.45 + lapSurge * 0.30);
+                    float tipW      = step(1.5, shoreTexels) * step(shoreTexels, 2.5) * step(0.60, cellN * 0.55 + wave * 0.35 + lapSurge * 0.35);
+                    float foamAmt   = saturate((crestW + midW * 0.56 + tipW * 0.34) * min(g_WaterOpticsA.x, 1.8) * 0.65 * foamDistFade);
+                    float3 foamCol  = min(max(bodyLight * 0.72, float3(0.05, 0.07, 0.09)), float3(0.85, 0.92, 0.98)) * float3(0.92, 0.97, 1.00);
+                    waterOut        = lerp(waterOut, foamCol, foamAmt);
+                }
+            } else {
+                float shoreDepth = min(bankDist, (vertDepth >= 0.015) ? vertDepth * 1.25 : 8.0);
+                float baseWidth  = clamp(g_WaterOpticsA.y, 0.05, 0.24);
+                float lapWave    = 0.72 + 0.38 * sin(tFoam * 1.35 + snapWorld.x * 0.95 + snapWorld.z * 0.75)
+                                        + 0.22 * sin(tFoam * 2.15 - snapWorld.x * 1.55 + snapWorld.z * 1.25);
+                float dynWidth   = baseWidth * max(lapWave, 0.28);
+                if (shoreDepth < dynWidth * 1.25 && foamDistFade > 0.01) {
+                    float2 fPos    = worldPos.xz * 4.48;
+                    float  fN1     = CloudValueNoise(fPos + float2(tFoam * 0.55, -tFoam * 0.35));
+                    float  fN2     = CloudValueNoise(fPos * 2.15 - float2(tFoam * 0.85, tFoam * 0.60) + float2(13.7, -9.2));
+                    float  cellN   = fN1 * 0.60 + fN2 * 0.40;
+                    float  fProx   = smoothstep(dynWidth * 1.20, 0.015, shoreDepth);
+                    float  crestW  = step(0.54, cellN + fProx * 0.34) * smoothstep(dynWidth * 0.48, 0.01, shoreDepth);
+                    float  laceW   = step(0.62, cellN + fProx * 0.22) * fProx * (1.0 - smoothstep(0.76, 0.90, cellN));
+                    float  foamAmt = saturate((crestW * 0.72 + laceW * 0.38) * min(g_WaterOpticsA.x, 1.8) * 0.68 * foamDistFade);
+                    float3 foamCol = min(max(bodyLight * 0.72, float3(0.05, 0.07, 0.09)), float3(0.85, 0.92, 0.98)) * float3(0.92, 0.97, 1.00);
+                    waterOut       = lerp(waterOut, foamCol, foamAmt);
+                }
+            }
+        }
+
         outHitDist = lerp(tDist, rDist, saturate(reflW * 2.5));
-        radiance = ApplyOutdoorFog(lerp(transCol, reflCol, reflW), worldPos, distToCam, skyVis);
+        radiance = ApplyOutdoorFog(waterOut, worldPos, distToCam, skyVis);
         outRough = 0.04;
         float3 volCol = SampleVolumetricBilateral(px, distToCam);
         float  volL   = dot(volCol, float3(0.2126, 0.7152, 0.0722));
         radiance = radiance * rcp(1.0 + volL * 0.40) + volCol;
         g_OutColor0[px] = float4((any(or(isnan(radiance), isinf(radiance)))) ? float3(0.0, 0.0, 0.0) : clamp(radiance, 0.0, 64.0), 1.0);
         g_OutRoughness[px] = outRough; g_OutSpecHitDist[px] = outHitDist;
-        g_OutSpecAlbedo[px] = float4(EnvBRDFApproxDLSS(float3(0.02, 0.02, 0.02), outRough, saturate(dot(wN, V))), 1.0);
+        g_OutSpecAlbedo[px] = float4(EnvBRDFApproxDLSS(float3(0.02, 0.02, 0.02), outRough, saturate(dot(wN, V_w))), 1.0);
         g_CurrReservoirs[pxIdx] = outRes;
         return;
     } else if (isGlass) {
         float3 gN = (dot(N, V) < 0.0) ? -N : N;
-        float glassAlpha = saturate((c3.a / 0.45) * g_MaterialParams.z);
+        bool isClearCenter = (c3.a <= 0.12);
+        float glassAlpha = isClearCenter ? 0.08 : saturate((c3.a / 0.45) * g_MaterialParams.z);
         float3 reflOriginRel, R; float ndotv;
         ComputeGlassReflFrameDT(worldPos, relPos, gN, V, 0.03, reflOriginRel, R, ndotv);
         float3 F = F_Schlick(ndotv, float3(0.04, 0.04, 0.04)), reflCol = 0.0, transCol = 0.0;
@@ -346,8 +464,8 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
             transCol = tAlb * LookupCacheAtWorldHit(tw, tHit.worldNormal, length(tHit.worldPos), tSky, IsFoliageMaterial(tHit.instanceFlags)) + DecodeHitEmissive(tHit.instanceFlags); skyVis = tSky; tDist = tHit.t;
         } else { transCol = EvaluateSkyEx(-V, true, skySteps, sunsetW, cloudSss); skyVis = 1.0; }
         float pSky; float3 pIrr = max(SampleWorldCacheProbe(worldPos, gN, pSky), float3(0.06, 0.055, 0.05)); skyVis = max(skyVis, pSky);
-        float frameW = saturate((glassAlpha - 0.52) * 1.65);
-        float3 tint = lerp(float3(1,1,1), saturate(albedo * 1.75 + 0.12), saturate(glassAlpha * 0.78));
+        float frameW = isClearCenter ? 0.0 : saturate((glassAlpha - 0.56) * 1.65);
+        float3 tint = isClearCenter ? float3(1.0, 1.0, 1.0) : lerp(float3(1,1,1), saturate(albedo * 1.65 + 0.14), saturate(glassAlpha * 0.72));
         radiance = ApplyOutdoorFog(lerp(transCol * tint, albedo * pIrr, frameW * 0.62) * (1.0 - F) + reflCol * F, worldPos, distToCam, skyVis);
         outHitDist = lerp(tDist, rDist, saturate(F.r * 3.0));
         outRough = 0.06;
@@ -1366,10 +1484,10 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                 }
             }
             // (1.2 Wave 2c: Grazing Rim Highlights removed)
-            // Crystal Micro-Sparkle strictly gated on native MERS subsurface snow/ice (never white wool/concrete/terracotta!)
-            bool isNightTwk = (g_ArtStyleD.w > 0.005 && g_SunRadiance.w < -0.04);
-            bool isNativeSssSnow = (c3.a > 0.015 && c3.a < 0.035) || (c3.a > 0.095 && c3.a < 0.115);
-            if (g_WeatherOpticsA.w > 0.01 && skyExposed && !isFoliage && !isDynEntity && isNativeSssSnow && roughness > 0.45 && distToCam < 28.0 && (g_SunRadiance.w > 0.04 || isNightTwk)) {
+            // Data-driven Crystal Micro-Sparkle (assigned via material_properties.json in Simple mode, native MERS SSS in VV mode)
+            bool isNightTwk    = (g_ArtStyleD.w > 0.005 && g_SunRadiance.w < -0.04);
+            bool hasSparkleTag = (c3.a > 0.015 && c3.a < 0.035) || (c3.a > 0.095 && c3.a < 0.115);
+            if (g_WeatherOpticsA.w > 0.01 && skyExposed && !isFoliage && !isDynEntity && hasSparkleTag && roughness > 0.45 && distToCam < 28.0 && (g_SunRadiance.w > 0.04 || isNightTwk)) {
                 float spVisOk = (IsWorldTexelRTMode() && !isDynEntity && !isFoliage) ? TraceOpaqueShadowVisibility(directOrigin, normalize(g_SunDir.xyz), 0.01, 200.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY) : max(sunVis.r, max(sunVis.g, sunVis.b));
                 if (spVisOk > 0.12) {
                     int3   tx3 = int3(floor(directWorld * 16.0));

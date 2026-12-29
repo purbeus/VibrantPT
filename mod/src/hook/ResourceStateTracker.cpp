@@ -479,6 +479,42 @@ void ResourceStateTracker::TransitionSimplePreRayQuery(
     if (barrierCount > 0u) cmdList->ResourceBarrier(barrierCount, barriers);
 }
 
+void ResourceStateTracker::TransitionSimplePreDownsample(
+    ID3D12GraphicsCommandList* cmdList,
+    ID3D12Resource*            tlasResource
+) {
+    if (cmdList == nullptr) return;
+    constexpr uint32_t     kMaxBarriers = 16u;
+    D3D12_RESOURCE_BARRIER barriers[kMaxBarriers]{};
+    uint32_t               barrierCount = 0u;
+
+    PushTransition(barriers, barrierCount, kMaxBarriers, mScaledC0.Get(),    mScaledC0State,   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, mScaledC1.Get(),    mScaledGbufState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, mScaledC2.Get(),    mScaledGbufState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, mScaledC3.Get(),    mScaledGbufState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, mScaledC4.Get(),    mScaledGbufState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, mScaledDepth.Get(), mScaledGbufState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    mScaledC0State   = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    mScaledGbufState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+    PushTransition(barriers, barrierCount, kMaxBarriers, mRoughnessTex.Get(),   mRoughnessState,   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, mSpecHitDistTex.Get(), mSpecHitDistState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, mSpecAlbedoTex.Get(),  mSpecAlbedoState,  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    mRoughnessState   = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    mSpecHitDistState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    mSpecAlbedoState  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+    const uint32_t curr = mCurrReservoirIdx;
+    const uint32_t prev = 1u - curr;
+    PushTransition(barriers, barrierCount, kMaxBarriers, mReservoirs[curr].Get(), mReservoirState[curr], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    PushTransition(barriers, barrierCount, kMaxBarriers, mReservoirs[prev].Get(), mReservoirState[prev], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    mReservoirState[curr] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    mReservoirState[prev] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    PushUAV(barriers, barrierCount, kMaxBarriers, tlasResource);
+    if (barrierCount > 0u) cmdList->ResourceBarrier(barrierCount, barriers);
+}
+
 void ResourceStateTracker::TransitionRenderDragonPreDLSSRR(ID3D12GraphicsCommandList* cmdList) {
     if (cmdList == nullptr) return;
     constexpr uint32_t     kMaxBarriers = 8u;

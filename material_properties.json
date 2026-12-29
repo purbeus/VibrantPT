@@ -1,0 +1,10 @@
+{
+  "_comment": "VibrantPT Material Art-Pass Manifest. Assign per-block surface effects here without editing shaders. Supported per-block fields: sparkle (bool), roughness (0.04..1.0), metalness (0.0..1.0), emissive (0.0..1.0).",
+  "blocks": {
+    "snow": { "sparkle": true },
+    "snow_layer": { "sparkle": true },
+    "powder_snow": { "sparkle": true },
+    "packed_ice": { "sparkle": true },
+    "blue_ice": { "sparkle": true }
+  }
+}
