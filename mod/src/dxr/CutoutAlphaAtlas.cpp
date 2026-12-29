@@ -202,6 +202,7 @@ void CutoutAlphaAtlas::InitializeFromHostExe(LogFn logFn) noexcept {
     std::lock_guard<std::mutex> lk(mMutex);
     if (mCpuInitialized) return;
     mCpuInitialized = true;
+    mLogFn          = logFn;
 
     // Mask 0 = all-ones dummy mask (solid fallback)
     mPackedMasks.assign(kWordsPerMask, 0xFFFFFFFFu);
@@ -220,12 +221,15 @@ void CutoutAlphaAtlas::InitializeFromHostExe(LogFn logFn) noexcept {
                     mPackedMasks.assign(words, words + wordCount);
                     mMaskCount = maskCount;
                     mHostApiV2 = apiV2;
+                    const uint32_t initEp = (apiV2->GetBlockVisualEpoch != nullptr) ? apiV2->GetBlockVisualEpoch() : 1u;
+                    mAdoptedHostEpoch.store(initEp, std::memory_order_release);
                     if (logFn != nullptr) {
                         char buf[256]{};
                         std::snprintf(buf, sizeof(buf),
-                                      "[CUTOUT_ATLAS] Adopted %u shared active-pack cutout masks (%u KB) from BedrockInjector.dll (zero duplicate decode)",
+                                      "[CUTOUT_ATLAS] Adopted %u shared active-pack cutout masks (%u KB, epoch=%u) from BedrockInjector.dll (zero duplicate decode)",
                                       mMaskCount - 1u,
-                                      static_cast<uint32_t>((mPackedMasks.size() * sizeof(uint32_t) + 1023u) / 1024u));
+                                      static_cast<uint32_t>((mPackedMasks.size() * sizeof(uint32_t) + 1023u) / 1024u),
+                                      initEp);
                         logFn(buf);
                     }
                     return;
@@ -491,9 +495,41 @@ uint32_t CutoutAlphaAtlas::LookupMaskId(std::string_view shortName) const noexce
 }
 
 void CutoutAlphaAtlas::EnsureGpuBuffer(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList) noexcept {
-    if (mGpuUploaded.load(std::memory_order_acquire) || device == nullptr || cmdList == nullptr) return;
+    if (device == nullptr || cmdList == nullptr) return;
+    const uint32_t liveHostEp = (mHostApiV2 != nullptr && mHostApiV2->GetBlockVisualEpoch != nullptr)
+        ? mHostApiV2->GetBlockVisualEpoch()
+        : mAdoptedHostEpoch.load(std::memory_order_acquire);
+    if (mGpuUploaded.load(std::memory_order_acquire) &&
+        liveHostEp == mAdoptedHostEpoch.load(std::memory_order_acquire)) {
+        return;
+    }
+
     std::lock_guard<std::mutex> lk(mMutex);
-    if (mGpuUploaded.load(std::memory_order_relaxed) && mUploadedWordCount == static_cast<uint32_t>(mPackedMasks.size())) return;
+    const uint32_t curEp = (mHostApiV2 != nullptr && mHostApiV2->GetBlockVisualEpoch != nullptr)
+        ? mHostApiV2->GetBlockVisualEpoch()
+        : mAdoptedHostEpoch.load(std::memory_order_relaxed);
+    const bool hostEpochChanged = (mHostApiV2 != nullptr && curEp != mAdoptedHostEpoch.load(std::memory_order_relaxed));
+    if (hostEpochChanged && mHostApiV2->GetCutoutMaskBuffer != nullptr) {
+        const uint32_t* words = nullptr;
+        uint32_t wordCount = 0u, maskCount = 0u;
+        if (mHostApiV2->GetCutoutMaskBuffer(&words, &wordCount, &maskCount) != 0 &&
+            words != nullptr && wordCount >= kWordsPerMask && maskCount > 1u) {
+            mPackedMasks.assign(words, words + wordCount);
+            mMaskCount = maskCount;
+            if (mLogFn != nullptr) {
+                char buf[256]{};
+                std::snprintf(buf, sizeof(buf),
+                              "[CUTOUT_ATLAS] Refreshed GPU cutout masks for pack epoch %u (%u masks, %u KB)",
+                              curEp, mMaskCount - 1u,
+                              static_cast<uint32_t>((mPackedMasks.size() * sizeof(uint32_t) + 1023u) / 1024u));
+                mLogFn(buf);
+            }
+        }
+    }
+    if (mGpuUploaded.load(std::memory_order_relaxed) && !hostEpochChanged &&
+        mUploadedWordCount == static_cast<uint32_t>(mPackedMasks.size())) {
+        return;
+    }
     if (mPackedMasks.empty()) {
         mPackedMasks.assign(kWordsPerMask, 0xFFFFFFFFu);
         mMaskCount = 1u;
@@ -533,6 +569,9 @@ void CutoutAlphaAtlas::EnsureGpuBuffer(ID3D12Device* device, ID3D12GraphicsComma
     std::memcpy(mapped, mPackedMasks.data(), static_cast<size_t>(byteSize));
     newUpload->Unmap(0u, nullptr);
 
+    // Keep previous GPU/upload buffers alive until Shutdown() so in-flight GPU work never faults on refresh
+    if (mGpuBuffer)    mRetiredResources.push_back(std::move(mGpuBuffer));
+    if (mUploadBuffer) mRetiredResources.push_back(std::move(mUploadBuffer));
     mGpuBuffer    = std::move(newGpu);
     mUploadBuffer = std::move(newUpload);
 
@@ -546,6 +585,7 @@ void CutoutAlphaAtlas::EnsureGpuBuffer(ID3D12Device* device, ID3D12GraphicsComma
     cmdList->ResourceBarrier(1u, &b);
 
     mUploadedWordCount = static_cast<uint32_t>(mPackedMasks.size());
+    mAdoptedHostEpoch.store(curEp, std::memory_order_release);
     mGpuUploaded.store(true, std::memory_order_release);
 }
 
@@ -553,7 +593,9 @@ void CutoutAlphaAtlas::Shutdown() noexcept {
     std::lock_guard<std::mutex> lk(mMutex);
     mGpuBuffer.Reset();
     mUploadBuffer.Reset();
+    mRetiredResources.clear();
     mUploadedWordCount = 0u;
+    mAdoptedHostEpoch.store(0u, std::memory_order_release);
     mGpuUploaded.store(false, std::memory_order_release);
 }
 

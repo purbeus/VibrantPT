@@ -44,6 +44,16 @@ struct RenderDragonFrameTargets {
     bool            deferredHdrSeenThisFrame = false;
     bool            preHudSeenThisFrame      = false;
 
+    // Simple & Fancy forward-rendering scene target tracking (used when Vibrant Visuals 3-MRT G-Buffer is absent)
+    ID3D12Resource*            simpleColor            = nullptr;
+    ID3D12Resource*            simpleDepth            = nullptr;
+    DXGI_FORMAT                simpleColorFmt         = DXGI_FORMAT_UNKNOWN;
+    uint32_t                   simpleWidth            = 0u;
+    uint32_t                   simpleHeight           = 0u;
+    uint32_t                   simpleSampleCount      = 1u;
+    ID3D12GraphicsCommandList* simpleLastSceneCmdList = nullptr;
+    bool                       simpleSeenThisFrame    = false;
+
     // Same-frame liveness invariant: NEVER call ->GetDesc() on a cached ID3D12Resource* from a
     // previous frame (Mojang frees MRTs on world switch / menu exit, causing DEP faults).
     // Dimensions are already validated live during the current frame's OMSetRenderTargets.
@@ -95,6 +105,7 @@ public:
     [[nodiscard]] bool IsShadowOnlyCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsDeadVvOnlyCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     void SetLastFrameSpliced(bool spliced, bool skipShadows, bool skipVv, bool forwardSplice = false) noexcept;
+    [[nodiscard]] bool LastFrameWasSpliced() const noexcept { return mLastFrameSpliced.load(std::memory_order_relaxed); }
     void SetCurrentFrameHasForwardSplice(bool active) noexcept { mCurrentFrameHasForwardSplice.store(active, std::memory_order_relaxed); }
     [[nodiscard]] bool CurrentFrameHasForwardSplice() const noexcept { return mCurrentFrameHasForwardSplice.load(std::memory_order_relaxed); }
     [[nodiscard]] bool ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) const noexcept;

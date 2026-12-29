@@ -521,7 +521,8 @@ bool SettingsStore::Save() const {
         out << "  \"enableCloudShadows\": " << bStr(s.enableCloudShadows) << ",\n";
         out << "  \"enableLodGodrays\": " << bStr(s.enableLodGodrays) << ",\n";
         out << "  \"enableLodWaterReflections\": " << bStr(s.enableLodWaterReflections) << ",\n";
-        out << "  \"enableDistantTerrainShadowsOnNative\": " << bStr(s.enableDistantTerrainShadowsOnNative) << "\n";
+        out << "  \"enableDistantTerrainShadowsOnNative\": " << bStr(s.enableDistantTerrainShadowsOnNative) << ",\n";
+        out << "  \"enableSimpleFrontend\": " << bStr(s.enableSimpleFrontend) << "\n";
         out << "}\n";
         out.flush();
         if (!out.good()) {
@@ -769,6 +770,7 @@ bool SettingsStore::LoadFromJsonFile(const std::filesystem::path& path, VibrantP
     getBool("enableLodGodrays", out.enableLodGodrays);
     getBool("enableLodWaterReflections", out.enableLodWaterReflections);
     getBool("enableDistantTerrainShadowsOnNative", out.enableDistantTerrainShadowsOnNative);
+    getBool("enableSimpleFrontend", out.enableSimpleFrontend);
     return true;
 }
 

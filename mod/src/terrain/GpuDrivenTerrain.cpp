@@ -6,47 +6,18 @@
 #include <cstdio>
 #include <cstring>
 
-#if __has_include("dxr/TerrainCullDXIL.h")
 #include "dxr/TerrainCullDXIL.h"
-#define VPT_HAS_TERRAIN_CULL_DXIL 1
-#else
-#define VPT_HAS_TERRAIN_CULL_DXIL 0
-#endif
-
-#if __has_include("dxr/TerrainHiZDXIL.h")
 #include "dxr/TerrainHiZDXIL.h"
-#define VPT_HAS_TERRAIN_HIZ_DXIL 1
-#else
-#define VPT_HAS_TERRAIN_HIZ_DXIL 0
-#endif
-
-#if __has_include("dxr/TerrainRenderVSDXIL.h")
 #include "dxr/TerrainRenderVSDXIL.h"
-#define VPT_HAS_TERRAIN_RENDER_VS_DXIL 1
-#else
-#define VPT_HAS_TERRAIN_RENDER_VS_DXIL 0
-#endif
-
-#if __has_include("dxr/TerrainRenderPSDXIL.h")
 #include "dxr/TerrainRenderPSDXIL.h"
-#define VPT_HAS_TERRAIN_RENDER_PS_DXIL 1
-#else
-#define VPT_HAS_TERRAIN_RENDER_PS_DXIL 0
-#endif
-
-#if __has_include("dxr/TerrainDepthBlitVSDXIL.h")
 #include "dxr/TerrainDepthBlitVSDXIL.h"
-#define VPT_HAS_TERRAIN_DEPTH_BLIT_VS_DXIL 1
-#else
-#define VPT_HAS_TERRAIN_DEPTH_BLIT_VS_DXIL 0
-#endif
-
-#if __has_include("dxr/TerrainDepthBlitPSDXIL.h")
 #include "dxr/TerrainDepthBlitPSDXIL.h"
+#define VPT_HAS_TERRAIN_CULL_DXIL 1
+#define VPT_HAS_TERRAIN_HIZ_DXIL 1
+#define VPT_HAS_TERRAIN_RENDER_VS_DXIL 1
+#define VPT_HAS_TERRAIN_RENDER_PS_DXIL 1
+#define VPT_HAS_TERRAIN_DEPTH_BLIT_VS_DXIL 1
 #define VPT_HAS_TERRAIN_DEPTH_BLIT_PS_DXIL 1
-#else
-#define VPT_HAS_TERRAIN_DEPTH_BLIT_PS_DXIL 0
-#endif
 
 namespace vibrantpt::terrain {
 

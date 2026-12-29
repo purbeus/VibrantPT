@@ -1161,6 +1161,56 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
             }
         }
     }
+
+    // 3. Simple & Fancy forward-rendering SceneColor + SceneDepth tracking (only when VV 3-MRT G-Buffer is absent)
+    if (!mTargets.gbufSeenThisFrame && numRTVs == 1u && rtvs[0] != nullptr && dsv != nullptr && !firstRtvIsBackbuffer) {
+        const D3D12_RESOURCE_DESC rd = rtvs[0]->GetDesc();
+        const D3D12_RESOURCE_DESC dd = dsv->GetDesc();
+        const bool isColorFmt =
+            rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM || rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+            rd.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+            rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM || rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+            rd.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+            rd.Format == DXGI_FORMAT_R10G10B10A2_UNORM || rd.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
+            rd.Format == DXGI_FORMAT_R11G11B10_FLOAT || rd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const bool isDepthFmt =
+            dd.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || dd.Format == DXGI_FORMAT_R24G8_TYPELESS ||
+            dd.Format == DXGI_FORMAT_D32_FLOAT || dd.Format == DXGI_FORMAT_R32_TYPELESS ||
+            dd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS;
+        if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            dd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            rd.Width >= 640u && rd.Height >= 360u &&
+            rd.Width == dd.Width && rd.Height == dd.Height &&
+            rd.SampleDesc.Count == dd.SampleDesc.Count &&
+            isColorFmt && isDepthFmt) {
+            const uint32_t sw = static_cast<uint32_t>(rd.Width);
+            const uint32_t sh = rd.Height;
+            bool aspectOk = true;
+            if (swapW > 0u && swapH > 0u && (sw != swapW || sh != swapH)) {
+                if (sw * 2u < swapW || sh * 2u < swapH) {
+                    aspectOk = false;
+                } else {
+                    const float rAsp = static_cast<float>(sw) / static_cast<float>(sh);
+                    const float sAsp = static_cast<float>(swapW) / static_cast<float>(swapH);
+                    if (std::fabs(rAsp - sAsp) > 0.12f) aspectOk = false;
+                }
+            }
+            if (aspectOk) {
+                if (!mTargets.simpleSeenThisFrame ||
+                    (rtvs[0] == mTargets.simpleColor && dsv == mTargets.simpleDepth) ||
+                    (swapW > 0u && sw == swapW && sh == swapH && (mTargets.simpleWidth != swapW || mTargets.simpleHeight != swapH))) {
+                    mTargets.simpleColor            = rtvs[0];
+                    mTargets.simpleDepth            = dsv;
+                    mTargets.simpleColorFmt         = rd.Format;
+                    mTargets.simpleWidth            = sw;
+                    mTargets.simpleHeight           = sh;
+                    mTargets.simpleSampleCount      = std::max<uint32_t>(1u, rd.SampleDesc.Count);
+                    mTargets.simpleLastSceneCmdList = cmdList;
+                    mTargets.simpleSeenThisFrame    = true;
+                }
+            }
+        }
+    }
     if (mLocked && numRTVs >= 1u && rtvs[0] != nullptr && rtvs[0] == mTargets.deferredHdr &&
         dsv != nullptr && dsv != mTargets.opaqueDepth && dsv != mTargets.translucentDepth) {
         const D3D12_RESOURCE_DESC dd = dsv->GetDesc();
@@ -1614,6 +1664,8 @@ void RenderDragonFrontend::OnPresent(uint32_t frameIndex) noexcept {
         mTargets.translucentSeenThisFrame   = false;
         mTargets.deferredHdrSeenThisFrame   = false;
         mTargets.preHudSeenThisFrame        = false;
+        mTargets.simpleSeenThisFrame        = false;
+        mTargets.simpleLastSceneCmdList     = nullptr;
         mTargets.firstActorPrepassCmdList   = nullptr;
         mTargets.selectionOutlineCmdList    = nullptr;
         mTargets.selectionOutlineEndAfterState = 0u;

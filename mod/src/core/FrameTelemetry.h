@@ -80,6 +80,7 @@ public:
     void ResolveSlice(ID3D12GraphicsCommandList* cmdList, uint32_t slot, uint32_t startQuery, uint32_t count) noexcept;
 
     void RecordCpuTimings(double preDxrMs, double dxrMs, double presentMs) noexcept;
+    void ResetPerFrameCpuTimers() noexcept;
     void RecordCpuReflexMs(double ms) noexcept { mLastCpuReflexMs = ms; }
     void AddCpuHookQpcTicks(int64_t ticks) noexcept { mCpuHookQpcTicks.fetch_add(ticks, std::memory_order_relaxed); }
     void RecordStreamerMs(double ms) noexcept;
@@ -97,7 +98,8 @@ public:
         int           renderType,
         int           eyeMedium,
         uint32_t      entityMvCount,
-        bool          isMenuOrPaused
+        bool          isMenuOrPaused,
+        bool          activeSpliced = true
     ) noexcept;
 
     void StartBenchmark(uint32_t targetFrames, const std::string& csvPath) noexcept;

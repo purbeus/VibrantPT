@@ -7,6 +7,8 @@
 #include "core/CloudShapeStore.h"
 #include "core/SettingsStore.h"
 #include "hook/RenderDragonFrontend.h"
+#include "hook/SimpleGBufferFrontend.h"
+#include "terrain/TerrainAtlasCapture.h"
 #include "hook/RenderDragonDumper.h"
 #include "imgui.h"
 #include "imgui_impl_dx12.h"
@@ -622,6 +624,26 @@ void ImGuiOverlay::DrawSettingsWindow() {
                 changed |= ImGui::Checkbox("Bypass to Native Vibrant Visuals (A/B Bench)", &s.bypassToVibrantVisuals);
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Passes Mojang's native Vibrant Visuals through untouched for same-camera 600-frame CSV A/B benchmarks.");
+                }
+                ImGui::SeparatorText("v2.0 Phase 5 — Simple-Mode GPU Terrain Frontend (Beta)");
+                changed |= ImGui::Checkbox("Enable Simple-Mode GPU Terrain Frontend (Phase 5)", &s.enableSimpleFrontend);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("When running Minecraft in Simple/Fancy graphics mode, replaces vanilla chunk rasterization\nwith VibrantPT's 1-draw ExecuteIndirect Reverse-Z D32F + Hi-Z terrain frontend + live atlas capture.\n(Tip: Set Anti-Aliasing to 1x in Video Settings for full depth/color replacement.)");
+                }
+                {
+                    auto& sf = hook::SimpleGBufferFrontend::Instance();
+                    const auto sfStats = sf.GpuTerrain().Stats();
+                    const uint64_t atlRev = terrain::TerrainAtlasCapture::Instance().Snapshot().revision;
+                    ImGui::TextDisabled(
+                        "Status: %s | Pipelines: %s | AtlasRev: %llu | Subchunks: %u | Quads: %u/%u | HiZ: %s",
+                        sf.IsEnabled() ? "ACTIVE" : (s.enableSimpleFrontend ? "ARMED (Switch to Simple Mode)" : "OFF"),
+                        sf.GpuTerrain().ArePipelinesReady() ? "READY" : "MISSING",
+                        static_cast<unsigned long long>(atlRev),
+                        sfStats.activeSubchunks,
+                        sfStats.usedQuads,
+                        sfStats.capacityQuads,
+                        sfStats.hizReady ? "ON" : "OFF"
+                    );
                 }
 
                 ImGui::Spacing();

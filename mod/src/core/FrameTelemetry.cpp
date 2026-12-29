@@ -296,6 +296,11 @@ void FrameTelemetry::FlushPeriodicPerfLog(const char* tag) noexcept {
         }
     }
 
+    const bool isLowPowerWin = (p50 >= 80.0) || (avgPres >= 80.0 && avgCpuRfx < 0.05 && avgVptGpu < 8.0);
+    const char* effTag = (tag != nullptr) ? tag : "VPT_PERF";
+    if (isLowPowerWin && std::strcmp(effTag, "VPT_PERF") == 0) {
+        effTag = "VPT_PERF_IDLE";
+    }
     char line[1024]{};
     std::snprintf(
         line, sizeof(line),
@@ -304,7 +309,7 @@ void FrameTelemetry::FlushPeriodicPerfLog(const char* tag) noexcept {
         "moj=%.2f(pre=%.2f mid=%.2f fwd=%.2f pst=%.2f) wait=%.2f | "
         "cpu(pre=%.2f dxr=%.2f prs=%.2f str=%.2f rfx=%.2f hk=%.2f gm=%.2f) | "
         "vram=%u/%uMB res=%ux%u->%ux%u scene(tlas=%u emit=%u actD=%u actT=%u)",
-        tag ? tag : "VPT_PERF",
+        effTag,
         mPerfWin.frames, avgFps, onePctLow, avgPres, p50, p95, p99, mPerfWin.maxPresentMs,
         mPerfWin.hitches33, mPerfWin.hitches50, bottleneck,
         avgGpuAll, avgVptGpu,
@@ -352,6 +357,15 @@ void FrameTelemetry::RecordCpuTimings(double preDxrMs, double dxrMs, double pres
     mLastCpuPreDxrMs  = preDxrMs;
     mLastCpuDxrMs     = dxrMs;
     mLastCpuPresentMs = presentMs;
+}
+
+void FrameTelemetry::ResetPerFrameCpuTimers() noexcept {
+    mLastCpuPreDxrMs  = 0.0;
+    mLastCpuDxrMs     = 0.0;
+    mLastCpuPresentMs = 0.0;
+    mLastCpuReflexMs  = 0.0;
+    mLastStreamerMs.store(0.0, std::memory_order_relaxed);
+    mCpuHookQpcTicks.store(0, std::memory_order_relaxed);
 }
 
 void FrameTelemetry::RecordStreamerMs(double ms) noexcept {
@@ -446,7 +460,8 @@ void FrameTelemetry::OnPresent(
     int           renderType,
     int           eyeMedium,
     uint32_t      entityMvCount,
-    bool          isMenuOrPaused
+    bool          isMenuOrPaused,
+    bool          activeSpliced
 ) noexcept {
     if (mQpcFreq.QuadPart == 0) {
         ::QueryPerformanceFrequency(&mQpcFreq);
@@ -464,10 +479,14 @@ void FrameTelemetry::OnPresent(
     TelemetrySnapshot snap = SettingsStore::Instance().Telemetry();
     snap.presentMs     = presentMs;
     snap.fps           = (presentMs > 0.05) ? (1000.0 / presentMs) : 0.0;
+    // P0.1: Consume and reset per-frame CPU timers on every Present so menu_exit / disarm never holds stale values
     snap.cpuPreDxrMs    = mLastCpuPreDxrMs;
     snap.cpuDxrMs       = mLastCpuDxrMs;
     snap.cpuPresentMs   = mLastCpuPresentMs;
-    snap.streamerMs     = mLastStreamerMs.load(std::memory_order_relaxed);
+    mLastCpuPreDxrMs    = 0.0;
+    mLastCpuDxrMs       = 0.0;
+    mLastCpuPresentMs   = 0.0;
+    snap.streamerMs     = mLastStreamerMs.exchange(0.0, std::memory_order_relaxed);
     snap.cpuReflexMs    = mLastCpuReflexMs;
     const int64_t hTicks = mCpuHookQpcTicks.exchange(0, std::memory_order_relaxed);
     snap.cpuHooksMs     = (mQpcFreq.QuadPart > 0 && hTicks > 0) ? (static_cast<double>(hTicks) * 1000.0 / static_cast<double>(mQpcFreq.QuadPart)) : 0.0;
@@ -641,7 +660,9 @@ void FrameTelemetry::OnPresent(
             FlushPeriodicPerfLog("VPT_PERF");
         }
     }
-    if (!isMenuOrPaused && presentMs > 33.3 && frameIdx > 30u && (nowMs - mLastHitchLogMs) >= 250ull) {
+    const bool isLowPowerFrame = (snap.p50Ms >= 80.0) ||
+                                 (snap.presentMs >= 80.0 && snap.cpuReflexMs < 0.05 && snap.totalVptGpuMs < 8.0);
+    if (!isMenuOrPaused && activeSpliced && !isLowPowerFrame && presentMs > 33.3 && frameIdx > 30u && (nowMs - mLastHitchLogMs) >= 250ull) {
         mLastHitchLogMs = nowMs;
         char buf[640]{};
         std::snprintf(

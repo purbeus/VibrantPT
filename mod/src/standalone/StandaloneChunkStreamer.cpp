@@ -3801,6 +3801,9 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
         return;
     }
 
+    LARGE_INTEGER t0{};
+    QueryPerformanceCounter(&t0);
+
     const float clampedX = std::clamp(camPos[0], -30000000.0f, 30000000.0f);
     const float clampedY = std::clamp(camPos[1], -512.0f, 4096.0f);
     const float clampedZ = std::clamp(camPos[2], -30000000.0f, 30000000.0f);
@@ -3812,6 +3815,52 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
     g_CamSubZ.store(camCz, std::memory_order_relaxed);
     g_CamBlkX.store(static_cast<int32_t>(std::floor(clampedX)), std::memory_order_relaxed);
     g_CamBlkZ.store(static_cast<int32_t>(std::floor(clampedZ)), std::memory_order_relaxed);
+
+    // Fix 1 (cutout pack epoch sync): If BedrockInjector finishes loading user resource packs AFTER initial
+    // subchunks were meshed (epoch 1 -> 2), re-enqueue nearby built subchunks once so untouched cutout blocks
+    // (copper trapdoors, doors, grates, foliage) adopt the refreshed pack's cutout mask IDs in lockstep with t17.
+    if (const BedrockHostApiV2* hostV2 = QueryHostApiV2Streamer();
+        hostV2 != nullptr && hostV2->GetBlockVisualEpoch != nullptr) {
+        const uint32_t curPackEp = hostV2->GetBlockVisualEpoch();
+        if (curPackEp != 0u && curPackEp != mLastPackVisualEpoch) {
+            const uint32_t prevPackEp = mLastPackVisualEpoch;
+            mLastPackVisualEpoch = curPackEp;
+            if (prevPackEp != 0u && mStreamedCount.load(std::memory_order_relaxed) > 0u) {
+                g_BlockCacheEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+                size_t requeued = 0u;
+                {
+                    std::lock_guard<std::mutex> lk(g_QueueMutex);
+                    std::vector<SubchunkKey> toRefresh;
+                    toRefresh.reserve(256u);
+                    for (const auto& sk : g_BuiltSet) {
+                        if (std::abs(sk.cx - camCx) <= 6 && std::abs(sk.cz - camCz) <= 6) {
+                            toRefresh.push_back(sk);
+                        }
+                    }
+                    for (const auto& sk : toRefresh) {
+                        g_BuiltSet.erase(sk);
+                        g_EmptyBuildCounts.erase(sk);
+                        g_EmptyRetryFrame.erase(sk);
+                        g_SettledEmptySet.erase(sk);
+                        if (g_QueuedSet.find(sk) == g_QueuedSet.end() && g_DirtyQueue.size() < 8192u) {
+                            g_QueuedSet.insert(sk);
+                            g_DirtyQueue.push_front(sk);
+                            ++requeued;
+                        }
+                    }
+                }
+                if (mLogFn != nullptr && requeued > 0u) {
+                    char pbuf[192]{};
+                    std::snprintf(
+                        pbuf, sizeof(pbuf),
+                        "[STANDALONE_CHUNKS] Pack visual epoch %u -> %u: re-queued %zu nearby subchunks for cutout refresh",
+                        prevPackEp, curPackEp, requeued
+                    );
+                    mLogFn(pbuf);
+                }
+            }
+        }
+    }
 
     // w39/w73: Reset stale subchunks from prior world/dimension immediately on menu exit, chunkSource change, or long teleport.
     const uint64_t hookResetEpoch = mBridge->WorldResetEpoch();
@@ -3883,8 +3932,22 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
     }
 
     ++g_TicksSinceWorldReset;
-    // Live R_native tracking: probe 4 cardinal ChunkSource rays every ~0.5s + combine with build peak window
-    if (chunkSrc != nullptr && (++g_NatDistProbeTicks >= 30u || g_TicksSinceWorldReset == 5u)) {
+    const auto rtCfg = core::SettingsStore::Instance().Snapshot();
+    const bool isLowPower = (core::SettingsStore::Instance().Telemetry().presentMs >= 80.0);
+    const bool isLowVramTier = rtCfg.simulate4GbVram || (interop::InteropHost::Instance().VramTier() != 0u);
+    const int kRad = (rtCfg.rtChunkDistance > 0) ? std::clamp(rtCfg.rtChunkDistance, 8, 32) : (isLowVramTier ? 9 : 11);
+    const int kEvictRad = kRad + 2;
+    const int kSwapRad  = std::min(kRad, 10);
+    static int sPrevRtRad = -1;
+    const bool radChanged = (sPrevRtRad != kRad);
+    if (radChanged) sPrevRtRad = kRad;
+    static uint32_t sReseedTickCounter = 0u;
+    const bool movedChunk = (radChanged || !g_HasSeededOnce || camCx != mLastSeedCx || camCy != g_LastSeedCy || camCz != mLastSeedCz);
+    const bool stationary = (!movedChunk && g_HasSeededOnce);
+
+    // Live R_native tracking: probe 4 cardinal ChunkSource rays every ~0.5s while moving, or ~3.0s while stationary (P1.3)
+    const uint32_t natProbeInterval = isLowPower ? 300u : (stationary ? 180u : 30u);
+    if (chunkSrc != nullptr && (++g_NatDistProbeTicks >= natProbeInterval || g_TicksSinceWorldReset == 5u)) {
         g_NatDistProbeTicks = 0u;
         auto probeRay = [&](int ddx, int ddz) noexcept -> int {
             int furthest = 0;
@@ -3973,18 +4036,9 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
         }
     }
 
-    const auto rtCfg = core::SettingsStore::Instance().Snapshot();
-    const bool isLowVramTier = rtCfg.simulate4GbVram || (interop::InteropHost::Instance().VramTier() != 0u);
-    const int kRad = (rtCfg.rtChunkDistance > 0) ? std::clamp(rtCfg.rtChunkDistance, 8, 32) : (isLowVramTier ? 9 : 11);
-    const int kEvictRad = kRad + 2;
-    const int kSwapRad  = std::min(kRad, 10);
-    static int sPrevRtRad = -1;
-    const bool radChanged = (sPrevRtRad != kRad);
-    if (radChanged) sPrevRtRad = kRad;
-    static uint32_t sReseedTickCounter = 0u;
-    const bool movedChunk = (radChanged || !g_HasSeededOnce || camCx != mLastSeedCx || camCy != g_LastSeedCy || camCz != mLastSeedCz);
     bool periodicRetry = false;
-    if (!movedChunk && (++sReseedTickCounter >= 90u)) {
+    const uint32_t retryInterval = isLowPower ? 600u : 300u;
+    if (!movedChunk && (++sReseedTickCounter >= retryInterval)) {
         sReseedTickCounter = 0u;
         std::lock_guard<std::mutex> lk(g_QueueMutex);
         periodicRetry = (g_DirtyQueue.size() < 64u);
@@ -4148,52 +4202,54 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                 }
             }
         }
-        const int32_t minSy = std::max(-4, std::min(camCy - 6, 2));
-        const int32_t maxSy = std::min(19, camCy + 4);
-        std::lock_guard<std::mutex> lk(g_QueueMutex);
-        ++g_EmptyRetryTick;
-        auto canQueue = [&](const SubchunkKey& sk) noexcept -> bool {
-            if (g_BuiltSet.find(sk) != g_BuiltSet.end() || g_QueuedSet.find(sk) != g_QueuedSet.end() ||
-                g_SettledEmptySet.find(sk) != g_SettledEmptySet.end()) return false;
-            auto eit = g_EmptyBuildCounts.find(sk);
-            if (eit != g_EmptyBuildCounts.end() && eit->second >= 4u) return false;
-            auto rit = g_EmptyRetryFrame.find(sk);
-            if (rit != g_EmptyRetryFrame.end() && g_EmptyRetryTick < rit->second) return false;
-            return g_DirtyQueue.size() < 8192u;
-        };
-        for (int r = 2; r >= 0; --r) {
-            for (int dx = -r; dx <= r; ++dx) {
-                for (int dz = -r; dz <= r; ++dz) {
-                    if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
-                    for (int dy = -5; dy <= 2; ++dy) {
-                        const int32_t sy = camCy + dy;
-                        if (sy < -8 || sy > 24) continue;
-                        const SubchunkKey k{ camCx + dx, sy, camCz + dz };
-                        if (canQueue(k)) {
-                            g_QueuedSet.insert(k);
-                            g_DirtyQueue.push_front(k);
+        if (movedChunk || (periodicRetry && g_TicksSinceWorldReset < 600u)) {
+            const int32_t minSy = std::max(-4, std::min(camCy - 6, 2));
+            const int32_t maxSy = std::min(19, camCy + 4);
+            std::lock_guard<std::mutex> lk(g_QueueMutex);
+            ++g_EmptyRetryTick;
+            auto canQueue = [&](const SubchunkKey& sk) noexcept -> bool {
+                if (g_BuiltSet.find(sk) != g_BuiltSet.end() || g_QueuedSet.find(sk) != g_QueuedSet.end() ||
+                    g_SettledEmptySet.find(sk) != g_SettledEmptySet.end()) return false;
+                auto eit = g_EmptyBuildCounts.find(sk);
+                if (eit != g_EmptyBuildCounts.end() && eit->second >= 4u) return false;
+                auto rit = g_EmptyRetryFrame.find(sk);
+                if (rit != g_EmptyRetryFrame.end() && g_EmptyRetryTick < rit->second) return false;
+                return g_DirtyQueue.size() < 8192u;
+            };
+            for (int r = 2; r >= 0; --r) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    for (int dz = -r; dz <= r; ++dz) {
+                        if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
+                        for (int dy = -5; dy <= 2; ++dy) {
+                            const int32_t sy = camCy + dy;
+                            if (sy < -8 || sy > 24) continue;
+                            const SubchunkKey k{ camCx + dx, sy, camCz + dz };
+                            if (canQueue(k)) {
+                                g_QueuedSet.insert(k);
+                                g_DirtyQueue.push_front(k);
+                            }
                         }
-                    }
-                    // w85: Ensure bedrock-floor subchunks (Y=-64..-1, e.g. beacons buried at Y=-58) stream right below player
-                    for (int32_t sy = -4; sy <= -1; ++sy) {
-                        const SubchunkKey k{ camCx + dx, sy, camCz + dz };
-                        if (canQueue(k)) {
-                            g_QueuedSet.insert(k);
-                            g_DirtyQueue.push_back(k);
+                        // w85: Ensure bedrock-floor subchunks (Y=-64..-1, e.g. beacons buried at Y=-58) stream right below player
+                        for (int32_t sy = -4; sy <= -1; ++sy) {
+                            const SubchunkKey k{ camCx + dx, sy, camCz + dz };
+                            if (canQueue(k)) {
+                                g_QueuedSet.insert(k);
+                                g_DirtyQueue.push_back(k);
+                            }
                         }
                     }
                 }
             }
-        }
-        for (int r = 0; r <= kRad; ++r) {
-            for (int dx = -r; dx <= r; ++dx) {
-                for (int dz = -r; dz <= r; ++dz) {
-                    if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
-                    for (int32_t sy = minSy; sy <= maxSy; ++sy) {
-                        const SubchunkKey k{ camCx + dx, sy, camCz + dz };
-                        if (canQueue(k)) {
-                            g_QueuedSet.insert(k);
-                            g_DirtyQueue.push_back(k);
+            for (int r = 0; r <= kRad; ++r) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    for (int dz = -r; dz <= r; ++dz) {
+                        if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
+                        for (int32_t sy = minSy; sy <= maxSy; ++sy) {
+                            const SubchunkKey k{ camCx + dx, sy, camCz + dz };
+                            if (canQueue(k)) {
+                                g_QueuedSet.insert(k);
+                                g_DirtyQueue.push_back(k);
+                            }
                         }
                     }
                 }
@@ -4201,8 +4257,8 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
         }
     }
 
-    LARGE_INTEGER t0{};
-    QueryPerformanceCounter(&t0);
+    LARGE_INTEGER tDisp0{};
+    QueryPerformanceCounter(&tDisp0);
 
     // v2 Phase 1A: Render-thread Tick() ONLY acquires ref-counted LevelChunk handles and dispatches
     // PendingMeshJobs to the BELOW_NORMAL background worker thread, keeping render-thread Tick() <= 0.25 ms!
@@ -4255,7 +4311,7 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
 
         LARGE_INTEGER tNow{};
         QueryPerformanceCounter(&tNow);
-        if (static_cast<double>(tNow.QuadPart - t0.QuadPart) * mQpcToMs >= 0.16) break;
+        if (static_cast<double>(tNow.QuadPart - tDisp0.QuadPart) * mQpcToMs >= 0.16) break;
     }
     if (dispatched > 0u) {
         g_MeshJobCv.notify_one();
@@ -4265,7 +4321,8 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
     // Reusable thread_local buffer prevents stack overflow and eliminates per-chunk heap allocations.
     if (chunkSrc != nullptr && interop::InteropHost::Instance().WantsLiveChunkSnapshots()) {
         // Live Biome-Relative Encrypted-Pack Shift publisher (0 pop, 0 spawn re-queue, grades all DL0..DL5 on GPU!)
-        if ((++mPackShiftTick % 15u) == 1u) {
+        const uint32_t packShiftMod = isLowPower ? 120u : (stationary ? 60u : 15u);
+        if ((++mPackShiftTick % packShiftMod) == 1u) {
             uint32_t liveG = 0u, liveF = 0u;
             if (dxr::RenderDragonUnpackPass::TryGetLivePackColors(liveG, liveF) && (liveG != 0u || liveF != 0u)) {
                 if (auto camLc = SafeGetExistingChunk(chunkSrc, camCx, camCz, mStructs.csGetExistingChunkVidx)) {
@@ -4311,7 +4368,8 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
         const int32_t dimId = static_cast<int32_t>(core::SettingsStore::Instance().Telemetry().activeDimensionId);
         static thread_local std::unique_ptr<BedrockLodLiveChunkV1> tlSnap;
         if (!tlSnap) tlSnap = std::make_unique<BedrockLodLiveChunkV1>();
-        for (uint32_t lodDone = 0u; lodDone < 12u; ++lodDone) {
+        const uint32_t maxLodCaptures = isLowPower ? 1u : (stationary ? 1u : 4u);
+        for (uint32_t lodDone = 0u; lodDone < maxLodCaptures; ++lodDone) {
             Chunk2DKey ck{};
             bool isUrgentEdit = false;
             {

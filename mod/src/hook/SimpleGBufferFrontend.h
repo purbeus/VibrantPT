@@ -49,7 +49,7 @@ public:
     bool EnsureRenderTargets(uint32_t width, uint32_t height) noexcept;
 
     /// Enables/disables Simple-mode GPU-driven terrain frontend and syncs HOST_SKIP_NATIVE_TERRAIN via HostApiV3.
-    void SetEnabled(bool enabled) noexcept;
+    void SetEnabled(bool enabled, bool allowSkipNativeTerrain = true) noexcept;
     [[nodiscard]] bool IsEnabled() const noexcept { return mEnabled.load(std::memory_order_acquire); }
     [[nodiscard]] static bool IsEnvOptInEnabled() noexcept;
 
@@ -85,7 +85,12 @@ public:
         D3D12_RESOURCE_STATES               mojangDepthState   = D3D12_RESOURCE_STATE_DEPTH_WRITE,
         uint32_t                            mojangDepthW       = 0u,
         uint32_t                            mojangDepthH       = 0u,
-        bool                                mojangIsReverseZ   = false
+        bool                                mojangIsReverseZ   = false,
+        ID3D12Resource*                     mojangColorTarget  = nullptr,
+        DXGI_FORMAT                         mojangColorFmt     = DXGI_FORMAT_UNKNOWN,
+        D3D12_RESOURCE_STATES               mojangColorState   = D3D12_RESOURCE_STATE_RENDER_TARGET,
+        const float*                        sunDir3            = nullptr,
+        const float*                        skyAmbient3        = nullptr
     ) noexcept;
 
     [[nodiscard]] terrain::GpuDrivenTerrain& GpuTerrain() noexcept { return mGpuTerrain; }
@@ -109,13 +114,16 @@ private:
     static constexpr uint32_t kMaxActorVertices = 131072u; // ~6 MB upload buffer per slot
 
     bool CreateActorPipeline(ID3D12Device* device) noexcept;
+    bool CreateSimpleCompPipeline(ID3D12Device* device) noexcept;
     void DestroyRenderTargets() noexcept;
     void SyncHostTerrainSkipFlag(bool skipNativeTerrain) noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12Device>         mDevice;
-    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mRtvHeap;   // 6 RTVs: colortex1..4, semanticMat, nativeHdr16f
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mRtvHeap;   // 7 RTVs: colortex1..4, semanticMat, nativeHdr16f, scratch simpleColor
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mDsvHeap;   // 1 DSV:  Reverse-Z D32_FLOAT
-    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mActorSrvHeap; // 4 SRVs (1 per frame slot)
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mActorSrvHeap; // 4 SRVs (1 per frame slot) + 4*3 SRVs for simpleColor composite
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>  mSimpleCompRootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  mSimpleCompPso;
 
     // 5 Clean Semantic G-Buffer MRTs + Reverse-Z Depth + Native RGBA16F HDR
     Microsoft::WRL::ComPtr<ID3D12Resource> mColortex1;        // R8G8B8A8_UNORM (unpolluted albedo + matFlags)

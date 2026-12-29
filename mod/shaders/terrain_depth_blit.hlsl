@@ -79,3 +79,39 @@ float PSMain(VSOut inp) : SV_Depth {
 
     return saturate(outZ + g_DepthBias);
 }
+
+// ============================================================================
+// Phase 5C — Simple-Mode Lit Terrain Color Composite onto Mojang SceneColor
+// ============================================================================
+Texture2D<float4> g_TerrainAlbedo : register(t1);
+Texture2D<float4> g_TerrainNormal : register(t2);
+
+cbuffer SimpleTerrainCompCB : register(b0, space1) {
+    float4 g_SunDirAndBright; // xyz=sunDir, w=sunBrightness
+    float4 g_SkyAmbAndWidth;  // rgb=skyAmbient, w=srcWidth
+    uint4  g_CompSizeAndFlags;// x=srcW, y=srcH, z=0, w=0
+};
+
+float4 PSSimpleTerrainComposite(VSOut inp) : SV_Target0 {
+    int2 srcPx = clamp(
+        int2(floor(inp.uv * float2(g_CompSizeAndFlags.x, g_CompSizeAndFlags.y))),
+        int2(0, 0),
+        int2((int)g_CompSizeAndFlags.x - 1, (int)g_CompSizeAndFlags.y - 1)
+    );
+    float revZ = g_ReverseZDepth.Load(int3(srcPx, 0));
+    if (revZ <= 1e-7f) {
+        discard;
+    }
+    float3 alb = g_TerrainAlbedo.Load(int3(srcPx, 0)).rgb;
+    float3 nrm = g_TerrainNormal.Load(int3(srcPx, 0)).xyz;
+    float  nLen = length(nrm);
+    nrm = (nLen > 1e-3f) ? (nrm / nLen) : float3(0.0f, 1.0f, 0.0f);
+
+    float3 sunDir = normalize(g_SunDirAndBright.xyz);
+    float  ndotl  = saturate(dot(nrm, sunDir));
+    float  hemi   = nrm.y * 0.5f + 0.5f;
+    float3 lit    = alb * (g_SkyAmbAndWidth.rgb * lerp(0.45f, 0.85f, hemi) + float3(1.0f, 0.96f, 0.88f) * (ndotl * 0.78f * max(g_SunDirAndBright.w, 0.25f)));
+    // Convert linear lit albedo to sRGB for Mojang's R8G8B8A8_UNORM Simple-mode SceneColor
+    float3 srgb   = pow(saturate(lit), 1.0f / 2.2f);
+    return float4(srgb, 1.0f);
+}

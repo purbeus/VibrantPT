@@ -1,24 +1,18 @@
 #include "hook/SimpleGBufferFrontend.h"
 #include "core/AsyncLogger.h"
+#include "core/SettingsStore.h"
 
 #include <Windows.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 
-#if __has_include("dxr/ActorGbufVSDXIL.h")
 #include "dxr/ActorGbufVSDXIL.h"
-#define VPT_HAS_ACTOR_GBUF_VS_DXIL 1
-#else
-#define VPT_HAS_ACTOR_GBUF_VS_DXIL 0
-#endif
-
-#if __has_include("dxr/ActorGbufPSDXIL.h")
 #include "dxr/ActorGbufPSDXIL.h"
+#include "dxr/TerrainDepthBlitVSDXIL.h"
+#include "dxr/TerrainSimpleCompPSDXIL.h"
+#define VPT_HAS_ACTOR_GBUF_VS_DXIL 1
 #define VPT_HAS_ACTOR_GBUF_PS_DXIL 1
-#else
-#define VPT_HAS_ACTOR_GBUF_PS_DXIL 0
-#endif
 
 namespace vibrantpt::hook {
 namespace {
@@ -159,7 +153,7 @@ bool SimpleGBufferFrontend::Initialize(ID3D12Device* device, uint32_t initialWid
 
     D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{};
     rtvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    rtvDesc.NumDescriptors = 6u;
+    rtvDesc.NumDescriptors = 7u;
     if (FAILED(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(mRtvHeap.ReleaseAndGetAddressOf())))) {
         return false;
     }
@@ -173,7 +167,7 @@ bool SimpleGBufferFrontend::Initialize(ID3D12Device* device, uint32_t initialWid
 
     D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
     srvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srvDesc.NumDescriptors = kFrameSlots;
+    srvDesc.NumDescriptors = kFrameSlots * 4u;
     srvDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(mActorSrvHeap.ReleaseAndGetAddressOf())))) {
         return false;
@@ -190,6 +184,9 @@ bool SimpleGBufferFrontend::Initialize(ID3D12Device* device, uint32_t initialWid
 
     if (!CreateActorPipeline(device)) {
         core::AsyncLogger::Instance().LogCalibration("[SimpleFrontend] WARN: Actor G-buffer PSO unavailable; terrain-only mode");
+    }
+    if (!CreateSimpleCompPipeline(device)) {
+        core::AsyncLogger::Instance().LogCalibration("[SimpleFrontend] WARN: Simple terrain composite PSO unavailable");
     }
 
     if (initialWidth > 0u && initialHeight > 0u) {
@@ -227,6 +224,8 @@ void SimpleGBufferFrontend::Shutdown() noexcept {
         mActorVbMapped[i] = nullptr;
         mActorCbMapped[i] = nullptr;
     }
+    mSimpleCompPso.Reset();
+    mSimpleCompRootSig.Reset();
     mActorPso.Reset();
     mActorRootSig.Reset();
     mActorSrvHeap.Reset();
@@ -325,6 +324,61 @@ bool SimpleGBufferFrontend::CreateActorPipeline(ID3D12Device* device) noexcept {
     (void)device;
     return false;
 #endif
+}
+
+bool SimpleGBufferFrontend::CreateSimpleCompPipeline(ID3D12Device* device) noexcept {
+    if (device == nullptr) return false;
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors                    = 3u; // t0=depth, t1=albedo, t2=normal
+    srvRange.BaseShaderRegister                = 0u;
+    srvRange.RegisterSpace                     = 0u;
+    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0u;
+    params[0].Constants.RegisterSpace  = 1u;
+    params[0].Constants.Num32BitValues = 12u;
+    params[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1u;
+    params[1].DescriptorTable.pDescriptorRanges   = &srvRange;
+    params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.NumParameters = 2u;
+    rsDesc.pParameters   = params;
+    Microsoft::WRL::ComPtr<ID3DBlob> sigBlob, errBlob;
+    if (FAILED(::D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob))) {
+        return false;
+    }
+    if (FAILED(device->CreateRootSignature(0u, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                                           IID_PPV_ARGS(mSimpleCompRootSig.ReleaseAndGetAddressOf())))) {
+        return false;
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature                                   = mSimpleCompRootSig.Get();
+    pso.VS                                               = D3D12_SHADER_BYTECODE{ kTerrainDepthBlitVSDXIL, sizeof(kTerrainDepthBlitVSDXIL) };
+    pso.PS                                               = D3D12_SHADER_BYTECODE{ kTerrainSimpleCompPSDXIL, sizeof(kTerrainSimpleCompPSDXIL) };
+    pso.SampleMask                                       = UINT_MAX;
+    pso.PrimitiveTopologyType                            = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.SampleDesc.Count                                 = 1u;
+    pso.RasterizerState.FillMode                         = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode                         = D3D12_CULL_MODE_NONE;
+    pso.RasterizerState.DepthClipEnable                  = FALSE;
+    pso.DepthStencilState.DepthEnable                    = FALSE;
+    pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso.NumRenderTargets                                 = 1u;
+    pso.RTVFormats[0]                                    = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    if (FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(mSimpleCompPso.ReleaseAndGetAddressOf())))) {
+        mSimpleCompRootSig.Reset();
+        return false;
+    }
+    return true;
 }
 
 bool SimpleGBufferFrontend::EnsureRenderTargets(uint32_t width, uint32_t height) noexcept {
@@ -426,11 +480,13 @@ void SimpleGBufferFrontend::SyncHostTerrainSkipFlag(bool skipNativeTerrain) noex
     }
 }
 
-void SimpleGBufferFrontend::SetEnabled(bool enabled) noexcept {
-    const bool prev = mEnabled.exchange(enabled, std::memory_order_acq_rel);
-    if (prev != enabled) {
-        SyncHostTerrainSkipFlag(enabled);
-    }
+void SimpleGBufferFrontend::SetEnabled(bool enabled, bool allowSkipNativeTerrain) noexcept {
+    mEnabled.store(enabled, std::memory_order_release);
+    const bool readyToSkip = enabled && allowSkipNativeTerrain &&
+                             mGpuTerrain.ArePipelinesReady() &&
+                             (mSimpleCompPso != nullptr) &&
+                             (mGpuTerrain.Stats().activeSubchunks > 0u);
+    SyncHostTerrainSkipFlag(readyToSkip);
 }
 
 bool SimpleGBufferFrontend::QueueSubchunkFromMesh(
@@ -438,7 +494,11 @@ bool SimpleGBufferFrontend::QueueSubchunkFromMesh(
     const dxr::SubchunkMeshData& mesh,
     uint64_t                     currentFenceValue
 ) noexcept {
-    if (!mInitialized.load(std::memory_order_acquire) || !mEnabled.load(std::memory_order_acquire)) {
+    if (!mInitialized.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!mEnabled.load(std::memory_order_acquire) &&
+        !core::SettingsStore::Instance().Snapshot().enableSimpleFrontend) {
         return false;
     }
     return mGpuTerrain.QueueSubchunkFromMesh(key, mesh, currentFenceValue);
@@ -477,7 +537,12 @@ bool SimpleGBufferFrontend::ExecuteFrame(
     D3D12_RESOURCE_STATES               mojangDepthState,
     uint32_t                            mojangDepthW,
     uint32_t                            mojangDepthH,
-    bool                                mojangIsReverseZ
+    bool                                mojangIsReverseZ,
+    ID3D12Resource*                     mojangColorTarget,
+    DXGI_FORMAT                         mojangColorFmt,
+    D3D12_RESOURCE_STATES               mojangColorState,
+    const float*                        sunDir3,
+    const float*                        skyAmbient3
 ) noexcept {
     std::lock_guard<std::mutex> lk(mMutex);
     if (cmdList == nullptr || !mInitialized.load(std::memory_order_acquire) || !mEnabled.load(std::memory_order_acquire)) {
@@ -584,6 +649,95 @@ bool SimpleGBufferFrontend::ExecuteFrame(
             mojangIsReverseZ,
             frameSlot
         );
+    }
+
+    // 5. Composite lit GPU-driven terrain color onto Mojang's Simple-mode SceneColor (single-sample RGBA8)
+    if (terrainOk && mojangColorTarget != nullptr && mSimpleCompPso != nullptr && mSimpleCompRootSig != nullptr) {
+        const D3D12_RESOURCE_DESC cd = mojangColorTarget->GetDesc();
+        const DXGI_FORMAT concreteFmt = (mojangColorFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS || mojangColorFmt == DXGI_FORMAT_UNKNOWN)
+            ? DXGI_FORMAT_R8G8B8A8_UNORM
+            : mojangColorFmt;
+        if (cd.SampleDesc.Count == 1u && concreteFmt == DXGI_FORMAT_R8G8B8A8_UNORM &&
+            cd.Width > 0u && cd.Height > 0u) {
+            const uint32_t srvBase = kFrameSlots + slot * 3u;
+            D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = mActorSrvHeap->GetCPUDescriptorHandleForHeapStart();
+            srvCpu.ptr += static_cast<SIZE_T>(srvBase) * mCbvSrvInc;
+            D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = mActorSrvHeap->GetGPUDescriptorHandleForHeapStart();
+            srvGpu.ptr += static_cast<UINT64>(srvBase) * mCbvSrvInc;
+
+            auto mkSrv = [&](ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t off) noexcept {
+                D3D12_CPU_DESCRIPTOR_HANDLE h = srvCpu;
+                h.ptr += static_cast<SIZE_T>(off) * mCbvSrvInc;
+                D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                sd.Format                  = fmt;
+                sd.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sd.Texture2D.MipLevels     = 1u;
+                mDevice->CreateShaderResourceView(res, &sd, h);
+            };
+            mkSrv(mDepthD32f.Get(), DXGI_FORMAT_R32_FLOAT, 0u);
+            mkSrv(mColortex1.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, 1u);
+            mkSrv(mColortex3.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 2u);
+
+            D3D12_CPU_DESCRIPTOR_HANDLE outRtv = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
+            outRtv.ptr += static_cast<SIZE_T>(6u) * mRtvInc;
+            D3D12_RENDER_TARGET_VIEW_DESC rtvD{};
+            rtvD.Format        = DXGI_FORMAT_R8G8B8A8_UNORM;
+            rtvD.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            mDevice->CreateRenderTargetView(mojangColorTarget, &rtvD, outRtv);
+
+            D3D12_RESOURCE_BARRIER pre[4]{};
+            uint32_t pn = 0u;
+            auto pushB = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept {
+                if (before == after) return;
+                pre[pn].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                pre[pn].Transition.pResource   = r;
+                pre[pn].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                pre[pn].Transition.StateBefore = before;
+                pre[pn].Transition.StateAfter  = after;
+                ++pn;
+            };
+            pushB(mDepthD32f.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            pushB(mColortex1.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            pushB(mColortex3.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            pushB(mojangColorTarget, mojangColorState,                  D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (pn > 0u) cmdList->ResourceBarrier(pn, pre);
+
+            struct SimpleCompConsts {
+                float    sunDirAndBright[4];
+                float    skyAmbAndWidth[4];
+                uint32_t sizeAndFlags[4];
+            } sc{};
+            sc.sunDirAndBright[0] = (sunDir3 != nullptr) ? sunDir3[0] : 0.35f;
+            sc.sunDirAndBright[1] = (sunDir3 != nullptr) ? sunDir3[1] : 0.85f;
+            sc.sunDirAndBright[2] = (sunDir3 != nullptr) ? sunDir3[2] : 0.38f;
+            sc.sunDirAndBright[3] = 1.0f;
+            sc.skyAmbAndWidth[0]  = (skyAmbient3 != nullptr) ? skyAmbient3[0] : 0.45f;
+            sc.skyAmbAndWidth[1]  = (skyAmbient3 != nullptr) ? skyAmbient3[1] : 0.52f;
+            sc.skyAmbAndWidth[2]  = (skyAmbient3 != nullptr) ? skyAmbient3[2] : 0.65f;
+            sc.skyAmbAndWidth[3]  = static_cast<float>(mWidth);
+            sc.sizeAndFlags[0]    = mWidth;
+            sc.sizeAndFlags[1]    = mHeight;
+
+            D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(cd.Width), static_cast<float>(cd.Height), 0.0f, 1.0f };
+            D3D12_RECT rect{ 0, 0, static_cast<LONG>(cd.Width), static_cast<LONG>(cd.Height) };
+            ID3D12DescriptorHeap* heaps[1] = { mActorSrvHeap.Get() };
+            cmdList->SetDescriptorHeaps(1u, heaps);
+            cmdList->RSSetViewports(1u, &vp);
+            cmdList->RSSetScissorRects(1u, &rect);
+            cmdList->OMSetRenderTargets(1u, &outRtv, FALSE, nullptr);
+            cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmdList->SetGraphicsRootSignature(mSimpleCompRootSig.Get());
+            cmdList->SetPipelineState(mSimpleCompPso.Get());
+            cmdList->SetGraphicsRoot32BitConstants(0u, 12u, &sc, 0u);
+            cmdList->SetGraphicsRootDescriptorTable(1u, srvGpu);
+            cmdList->DrawInstanced(3u, 1u, 0u, 0u);
+
+            for (uint32_t bi = 0u; bi < pn; ++bi) {
+                std::swap(pre[bi].Transition.StateBefore, pre[bi].Transition.StateAfter);
+            }
+            if (pn > 0u) cmdList->ResourceBarrier(pn, pre);
+        }
     }
 
     return terrainOk;

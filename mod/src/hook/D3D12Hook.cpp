@@ -80,6 +80,7 @@ void ReleaseCachedVramAdapter() noexcept {
 }
 
 std::atomic<bool> g_MinHookInitialized{ false };
+std::unordered_map<ID3D12Resource*, DXGI_FORMAT> g_PromotedDepthOrigFmt;
 
 const char* GetTempCaptureTriggerPath() {
     static std::string sPath = []() {
@@ -1258,11 +1259,38 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateCommittedResource(
     D3D12_RESOURCE_DESC        modifiedDesc{};
     const D3D12_RESOURCE_DESC* effectiveDesc = pDesc;
     bool                       triedAddUav   = false;
+    bool                       promotedDepth = false;
+    DXGI_FORMAT                origDepthFmt  = DXGI_FORMAT_UNKNOWN;
 
     RenderDragonDumper::Instance().InitializeOnce();
     RenderDragonFrontend::Instance().InitializeOnce();
     const bool isRdPrimary = RenderDragonFrontend::Instance().IsRenderDragonPrimary();
-    if (!isRdPrimary && !RenderDragonDumper::Instance().IsLegacyHookBypassed() &&
+    // Promote scene-sized typed depth textures (D24S8 / D32F / D32S8, 1x or MSAA) to SRV-able typeless formats
+    // so Simple/Fancy mode BedrockLOD and Phase 5 depth blit can sample Mojang's depth cleanly without DENY_SHADER_RESOURCE.
+    if (pHeapProperties != nullptr && pHeapProperties->Type == D3D12_HEAP_TYPE_DEFAULT &&
+        pDesc != nullptr &&
+        pDesc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        pDesc->Width >= 640ull && pDesc->Height >= 360u &&
+        (pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+        DXGI_FORMAT typeless = pDesc->Format;
+        if (pDesc->Format == DXGI_FORMAT_D24_UNORM_S8_UINT)          typeless = DXGI_FORMAT_R24G8_TYPELESS;
+        else if (pDesc->Format == DXGI_FORMAT_D32_FLOAT)             typeless = DXGI_FORMAT_R32_TYPELESS;
+        else if (pDesc->Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)  typeless = DXGI_FORMAT_R32G8X24_TYPELESS;
+        const bool isSceneDepth =
+            typeless == DXGI_FORMAT_R24G8_TYPELESS ||
+            typeless == DXGI_FORMAT_R32_TYPELESS ||
+            typeless == DXGI_FORMAT_R32G8X24_TYPELESS;
+        const bool denySrv = ((pDesc->Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0);
+        if (isSceneDepth && (denySrv || typeless != pDesc->Format)) {
+            modifiedDesc        = *pDesc;
+            modifiedDesc.Format = typeless;
+            modifiedDesc.Flags &= ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+            effectiveDesc       = &modifiedDesc;
+            promotedDepth       = true;
+            origDepthFmt        = pDesc->Format;
+        }
+    }
+    if (!promotedDepth && !isRdPrimary && !RenderDragonDumper::Instance().IsLegacyHookBypassed() &&
         pHeapProperties != nullptr && pHeapProperties->Type == D3D12_HEAP_TYPE_DEFAULT &&
         pDesc != nullptr &&
         pDesc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
@@ -1332,8 +1360,9 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateCommittedResource(
         InitialResourceState, pOptimizedClearValue, riidResource, ppvResource
     );
 
-    if (FAILED(hr) && triedAddUav) {
+    if (FAILED(hr) && (triedAddUav || promotedDepth)) {
         effectiveDesc = pDesc;
+        promotedDepth = false;
         hr = hook.mOrigCreateCommittedResource(
             self, pHeapProperties, HeapFlags, pDesc,
             InitialResourceState, pOptimizedClearValue, riidResource, ppvResource
@@ -1347,6 +1376,10 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateCommittedResource(
         }
 
         if (createdRes != nullptr) {
+            if (promotedDepth && origDepthFmt != effectiveDesc->Format) {
+                std::lock_guard<std::mutex> lock(hook.mMutex);
+                g_PromotedDepthOrigFmt[createdRes] = origDepthFmt;
+            }
             const bool isTex2D = (effectiveDesc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D);
             const bool isRtOrDs = ((effectiveDesc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                                                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0);
@@ -1460,10 +1493,22 @@ void STDMETHODCALLTYPE D3D12Runtime::HookCreateDepthStencilView(
     D3D12_CPU_DESCRIPTOR_HANDLE           DestDescriptor
 ) {
     auto& hook = Instance();
-    hook.mOrigCreateDepthStencilView(self, pResource, pDesc, DestDescriptor);
+    D3D12_DEPTH_STENCIL_VIEW_DESC fallbackDesc{};
+    const D3D12_DEPTH_STENCIL_VIEW_DESC* useDesc = pDesc;
+    if (g_InternalCallDepth == 0 && pResource != nullptr && pDesc == nullptr) {
+        std::lock_guard<std::mutex> lock(hook.mMutex);
+        if (auto it = g_PromotedDepthOrigFmt.find(pResource); it != g_PromotedDepthOrigFmt.end()) {
+            fallbackDesc.Format        = it->second;
+            fallbackDesc.ViewDimension = (pResource->GetDesc().SampleDesc.Count > 1u)
+                ? D3D12_DSV_DIMENSION_TEXTURE2DMS
+                : D3D12_DSV_DIMENSION_TEXTURE2D;
+            useDesc = &fallbackDesc;
+        }
+    }
+    hook.mOrigCreateDepthStencilView(self, pResource, useDesc, DestDescriptor);
 
     if (g_InternalCallDepth == 0 && pResource != nullptr) {
-        RenderDragonDumper::Instance().TrackDSV(DestDescriptor, pResource, pDesc ? pDesc->Format : DXGI_FORMAT_UNKNOWN);
+        RenderDragonDumper::Instance().TrackDSV(DestDescriptor, pResource, useDesc ? useDesc->Format : DXGI_FORMAT_UNKNOWN);
         std::lock_guard<std::mutex> lock(hook.mMutex);
         hook.RegisterDSV(DestDescriptor, pResource);
     }
@@ -1695,6 +1740,7 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
             if (camReady && hasGbuf && hasPreHud &&
                 targets.opaqueGbufDoneCmdList != nullptr &&
                 targets.preHudDoneCmdList != nullptr) {
+                SimpleGBufferFrontend::Instance().SetEnabled(false, false);
                 auto& rdFeIdx = RenderDragonFrontend::Instance();
                 for (UINT i = 0u; i < NumCommandLists; ++i) {
                     auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[i]);
@@ -2027,6 +2073,226 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                 WriteCalibrationLine(rsk);
             }
 
+            // Co-Loaded Simple/Fancy Mode Path (Phase 2 BedrockLOD + Phase 5 SimpleGBufferFrontend):
+            // When Vibrant Visuals 3-MRT G-buffers are absent, drive BedrockLOD (and optional Phase 5 GPU terrain)
+            // directly onto Mojang's Simple/Fancy SceneColor + SceneDepth right after the last world draw list.
+            if (camReady && !hasGbuf && targets.simpleSeenThisFrame &&
+                targets.simpleColor != nullptr && targets.simpleDepth != nullptr &&
+                targets.simpleLastSceneCmdList != nullptr) {
+                const auto curSfCfg = core::SettingsStore::Instance().Snapshot();
+                const bool wantSimpleFe = curSfCfg.enableSimpleFrontend || SimpleGBufferFrontend::IsEnvOptInEnabled();
+                SimpleGBufferFrontend::Instance().SetEnabled(wantSimpleFe, targets.simpleSampleCount == 1u);
+                const bool runSimpleFe = SimpleGBufferFrontend::Instance().IsEnabled();
+                const bool runLod      = interop::InteropHost::Instance().HasProvider();
+
+                int simpleIdx = -1;
+                if (runSimpleFe || runLod) {
+                    for (UINT i = 0u; i < NumCommandLists; ++i) {
+                        if (ppCommandLists[i] == targets.simpleLastSceneCmdList) {
+                            simpleIdx = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                }
+                if (simpleIdx >= 0 && hook.mDevice != nullptr && hook.mDevice->GetDeviceRemovedReason() == S_OK) {
+                    ScopedInternalGuard guard;
+                    hook.ProcessPendingWorldResetOnRenderThread();
+                    const DXGI_FORMAT opqDepthFmt = targets.simpleDepth->GetDesc().Format;
+                    if (hook.EnsureRdSpliceResources(targets.simpleWidth, targets.simpleHeight, opqDepthFmt)) {
+                        const uint32_t slotIdx = hook.mRdSpliceCursor % kRdSpliceSlots;
+                        auto& slot = hook.mRdSpliceRing[slotIdx];
+                        bool fenceOk = true;
+                        const uint64_t completedFence = hook.mRdSpliceFence->GetCompletedValue();
+                        if (slot.fenceValue > completedFence) {
+                            if (SUCCEEDED(hook.mRdSpliceFence->SetEventOnCompletion(slot.fenceValue, hook.mRdSpliceFenceEvent))) {
+                                fenceOk = (WaitForSingleObject(hook.mRdSpliceFenceEvent, 2000u) == WAIT_OBJECT_0);
+                            } else {
+                                fenceOk = false;
+                            }
+                        }
+                        if (fenceOk && slot.allocA && slot.listA &&
+                            SUCCEEDED(slot.allocA->Reset()) && SUCCEEDED(slot.listA->Reset(slot.allocA.Get(), nullptr))) {
+                            camera::CameraHistoryTracker camSnap{};
+                            uint32_t sfFrameIdx = 0u;
+                            {
+                                std::lock_guard<std::mutex> lock(hook.mMutex);
+                                camSnap    = hook.mCamera;
+                                sfFrameIdx = hook.mFrameIndex;
+                            }
+                            const uint64_t nextFenceVal = hook.mRdSpliceFenceVal + 1ull;
+                            bool recordedAny = false;
+
+                            // 1. Optional Phase 5 Simple-Mode GPU-Driven Terrain Frontend
+                            if (runSimpleFe &&
+                                SimpleGBufferFrontend::Instance().EnsureRenderTargets(targets.simpleWidth, targets.simpleHeight)) {
+                                abi::FrameConstants sfFc{};
+                                camSnap.FillFrameConstants(sfFc, camera::JitterSample{}, sfFrameIdx,
+                                                           targets.simpleWidth, targets.simpleHeight,
+                                                           targets.simpleWidth, targets.simpleHeight, 0u);
+                                const bool singleSample = (targets.simpleSampleCount == 1u);
+                                if (SimpleGBufferFrontend::Instance().ExecuteFrame(
+                                        slot.listA.Get(),
+                                        camSnap,
+                                        camera::JitterSample{},
+                                        sfFrameIdx,
+                                        slotIdx,
+                                        completedFence,
+                                        nextFenceVal,
+                                        singleSample ? targets.simpleDepth : nullptr,
+                                        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                        targets.simpleWidth,
+                                        targets.simpleHeight,
+                                        camSnap.IsDepthInverted(),
+                                        singleSample ? targets.simpleColor : nullptr,
+                                        targets.simpleColorFmt,
+                                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                        sfFc.sunDir,
+                                        sfFc.skyHorizon)) {
+                                    recordedAny = true;
+                                }
+                            }
+
+                            // 2. Co-Loaded BedrockLOD Distant Horizon in Simple/Fancy mode (1x..16x MSAA)
+                            const auto depDesc = targets.simpleDepth->GetDesc();
+                            const bool depthSrvOk = ((depDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0u);
+                            if (runLod && depthSrvOk) {
+                                abi::FrameConstants lodFc{};
+                                camSnap.FillFrameConstants(lodFc, camera::JitterSample{}, sfFrameIdx,
+                                                           targets.simpleWidth, targets.simpleHeight,
+                                                           targets.simpleWidth, targets.simpleHeight, 0u);
+                                BedrockLodFrameInputV1 lodIn{};
+                                lodIn.structSize = sizeof(BedrockLodFrameInputV1);
+                                lodIn.abiVersion = BEDROCK_MOD_INTEROP_ABI_V2;
+                                std::memcpy(lodIn.viewMatrix, camSnap.View(), sizeof(lodIn.viewMatrix));
+                                std::memcpy(lodIn.projMatrixUnjittered, camSnap.Proj(), sizeof(lodIn.projMatrixUnjittered));
+                                std::memcpy(lodIn.cameraPos, camSnap.CameraPos(), sizeof(lodIn.cameraPos));
+                                lodIn.nearPlane       = camSnap.NearPlane();
+                                lodIn.farPlane        = camSnap.FarPlane();
+                                lodIn.fovRadians      = camSnap.FovRadians();
+                                lodIn.aspectRatio     = (targets.simpleHeight > 0u)
+                                    ? (static_cast<float>(targets.simpleWidth) / static_cast<float>(targets.simpleHeight))
+                                    : camSnap.AspectRatio();
+                                lodIn.depthInverted   = camSnap.IsDepthInverted() ? 1u : 0u;
+                                const auto curTel     = core::SettingsStore::Instance().Telemetry();
+                                lodIn.dimensionId     = curTel.activeDimensionId;
+                                lodIn.sunDir[0]       = lodFc.sunDir[0];
+                                lodIn.sunDir[1]       = lodFc.sunDir[1];
+                                lodIn.sunDir[2]       = lodFc.sunDir[2];
+                                lodIn.sunRadiance[0]  = lodFc.sunRadiance[0];
+                                lodIn.sunRadiance[1]  = lodFc.sunRadiance[1];
+                                lodIn.sunRadiance[2]  = lodFc.sunRadiance[2];
+                                lodIn.sunElevationSin = lodFc.sunRadiance[3];
+                                lodIn.skyZenith[0]    = lodFc.skyZenith[0];
+                                lodIn.skyZenith[1]    = lodFc.skyZenith[1];
+                                lodIn.skyZenith[2]    = lodFc.skyZenith[2];
+                                lodIn.rainLevel       = lodFc.skyZenith[3];
+                                lodIn.skyHorizon[0]   = lodFc.skyHorizon[0];
+                                lodIn.skyHorizon[1]   = lodFc.skyHorizon[1];
+                                lodIn.skyHorizon[2]   = lodFc.skyHorizon[2];
+                                lodIn.fogColor[0]     = lodFc.skyHorizon[0];
+                                lodIn.fogColor[1]     = lodFc.skyHorizon[1];
+                                lodIn.fogColor[2]     = lodFc.skyHorizon[2];
+                                lodIn.timeOfDayNorm   = lodFc.skyHorizon[3];
+                                lodIn.thunderLevel    = curTel.activeThunderLevel;
+                                lodIn.detectedNativeRenderDistBlocks = std::clamp(interop::InteropHost::Instance().DetectedNativeDistBlocks(), 96.0f, 1024.0f);
+                                lodIn.vramTier        = (curSfCfg.simulate4GbVram || interop::InteropHost::Instance().VramTier() != 0u) ? 1u : 0u;
+                                lodIn.preExposure     = 1.0f;
+                                lodIn.frameIndex      = sfFrameIdx;
+                                lodIn.frameTimeSec    = static_cast<float>(sfFrameIdx) * (1.0f / 60.0f);
+                                lodIn.bypassToNativeVv = 1u;
+                                lodIn.lodRadianceScale = 1.0f;
+                                lodIn.nightRadianceScale = 1.0f;
+                                lodIn.waterReflExposure  = 1.0f;
+                                lodIn.cloudAltitudeBlocks = 192.0f;
+                                interop::InteropHost::Instance().NotifyCameraAndEnv(lodIn);
+
+                                constexpr D3D12_RESOURCE_STATES kDepSrvState =
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                                D3D12_RESOURCE_BARRIER dToSrv{};
+                                dToSrv.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                                dToSrv.Transition.pResource   = targets.simpleDepth;
+                                dToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                                dToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                                dToSrv.Transition.StateAfter  = kDepSrvState;
+                                slot.listA->ResourceBarrier(1u, &dToSrv);
+
+                                BedrockLodRenderContextV1 lodCtx{};
+                                lodCtx.structSize             = sizeof(BedrockLodRenderContextV1);
+                                lodCtx.abiVersion             = BEDROCK_MOD_INTEROP_ABI_V1;
+                                lodCtx.outputWidth            = targets.simpleWidth;
+                                lodCtx.outputHeight           = targets.simpleHeight;
+                                lodCtx.frameIndex             = sfFrameIdx;
+                                lodCtx.d3d12YDown             = 1u;
+                                lodCtx.inNativeVvBypass       = 1u;
+                                lodCtx.nativeOpaqueDepth      = targets.simpleDepth;
+                                lodCtx.nativeTranslucentDepth = targets.simpleDepth;
+                                BedrockLodOutputsV1 lodOut{};
+                                if (interop::InteropHost::Instance().RecordLodPasses(hook.mDevice, slot.listA.Get(), lodCtx, lodOut) &&
+                                    lodOut.hasValidOutput != 0u) {
+                                    using FnCompSf = int(*)(ID3D12Device*, ID3D12GraphicsCommandList*, uint32_t,
+                                                            ID3D12Resource*, uint32_t, uint32_t,
+                                                            ID3D12Resource*, uint32_t,
+                                                            const BedrockLodOutputsV1*, uint32_t, uint32_t, uint32_t);
+                                    static FnCompSf sCompSfFn = []() noexcept -> FnCompSf {
+                                        if (HMODULE hLod = ::GetModuleHandleW(L"BedrockLOD.dll")) {
+                                            return reinterpret_cast<FnCompSf>(::GetProcAddress(hLod, "BedrockLOD_CompositeSimpleFancy"));
+                                        }
+                                        return nullptr;
+                                    }();
+                                    if (sCompSfFn != nullptr) {
+                                        if (sCompSfFn(
+                                                hook.mDevice, slot.listA.Get(), slotIdx,
+                                                targets.simpleColor, static_cast<uint32_t>(targets.simpleColorFmt),
+                                                static_cast<uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET),
+                                                targets.simpleDepth, static_cast<uint32_t>(kDepSrvState),
+                                                &lodOut, targets.simpleWidth, targets.simpleHeight,
+                                                camSnap.IsDepthInverted() ? 1u : 0u) != 0) {
+                                            recordedAny = true;
+                                        }
+                                    }
+                                }
+
+                                std::swap(dToSrv.Transition.StateBefore, dToSrv.Transition.StateAfter);
+                                slot.listA->ResourceBarrier(1u, &dToSrv);
+                            }
+
+                            if (recordedAny && SUCCEEDED(slot.listA->Close())) {
+                                static bool sLoggedSfSplice = false;
+                                if (!sLoggedSfSplice) {
+                                    sLoggedSfSplice = true;
+                                    char sfb[224]{};
+                                    std::snprintf(
+                                        sfb, sizeof(sfb),
+                                        "[RD_SIMPLE_SPLICE] Active! %ux%u fmt=%u msaa=%u pos=%d/%u lod=%d simpleFe=%d",
+                                        targets.simpleWidth, targets.simpleHeight,
+                                        static_cast<unsigned>(targets.simpleColorFmt), targets.simpleSampleCount,
+                                        simpleIdx + 1, NumCommandLists, runLod ? 1 : 0, runSimpleFe ? 1 : 0
+                                    );
+                                    WriteCalibrationLine(sfb);
+                                    LogInfoLine(sfb);
+                                }
+                                std::vector<ID3D12CommandList*> merged;
+                                merged.reserve(NumCommandLists + 1u);
+                                for (UINT i = 0u; i <= static_cast<UINT>(simpleIdx); ++i) merged.push_back(ppCommandLists[i]);
+                                merged.push_back(slot.listA.Get());
+                                for (UINT i = static_cast<UINT>(simpleIdx) + 1u; i < NumCommandLists; ++i) merged.push_back(ppCommandLists[i]);
+                                hook.mOrigExecuteCommandLists(self, static_cast<UINT>(merged.size()), merged.data());
+                                if (SUCCEEDED(self->Signal(hook.mRdSpliceFence.Get(), nextFenceVal))) {
+                                    hook.mRdSpliceFenceVal = nextFenceVal;
+                                    slot.fenceValue        = nextFenceVal;
+                                }
+                                hook.mRdSpliceCursor = (slotIdx + 1u) % kRdSpliceSlots;
+                                return;
+                            } else {
+                                slot.listA->Close();
+                            }
+                        }
+                    }
+                }
+            } else if (!camReady || bypassVv) {
+                SimpleGBufferFrontend::Instance().SetEnabled(false, false);
+            }
+
             static std::atomic<uint32_t> sNoGbufWorldFrames{ 0u };
             static std::atomic<bool>     sLoggedSimpleFancy{ false };
             static uint64_t              sLastResetEpochSf = 0ull;
@@ -2055,10 +2321,22 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                 // w49: Any unspliced world-scale batch must disarm skipping so preHudLdr can re-lock after resize
                 RenderDragonFrontend::Instance().SetLastFrameSpliced(false, false, false);
             }
-            static uint32_t sLastDiagFrame = 0u;
-            const uint32_t f = hook.mFrameIndex;
-            if (f >= 60u && (sLastDiagFrame == 0u || (f - sLastDiagFrame) >= 300u)) {
-                sLastDiagFrame = f;
+            // P0.2: Log [RD_SPLICE_DIAG] strictly ONCE per state/disarm transition (eliminates 300-frame menu spam)
+            static uint32_t sLastDiagState = 0xFFFFFFFFu;
+            static uint64_t sLastDiagEpoch = 0ull;
+            const uint64_t  curDiagEpoch   = D3D12Runtime::WorldResetEpoch();
+            if (curDiagEpoch != sLastDiagEpoch) {
+                sLastDiagEpoch = curDiagEpoch;
+                sLastDiagState = 0xFFFFFFFFu;
+            }
+            const uint32_t diagState =
+                (hasGbuf ? 1u : 0u) |
+                (hasPreHud ? 2u : 0u) |
+                (camReady ? 4u : 0u) |
+                ((opaqueIdx >= 0) ? 8u : 0u) |
+                ((preHudIdx >= 0) ? 16u : 0u);
+            if (hook.mFrameIndex >= 60u && diagState != sLastDiagState) {
+                sLastDiagState = diagState;
                 char diagBuf[256]{};
                 std::snprintf(
                     diagBuf, sizeof(diagBuf),
@@ -3251,7 +3529,8 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
             curSettings.renderType,
             core::SettingsStore::Instance().EyeMedium(),
             0u,
-            !camUpd
+            !camUpd,
+            RenderDragonFrontend::Instance().LastFrameWasSpliced()
         );
     }
 
@@ -3362,27 +3641,46 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
         }
     }
 
-    // Embedded Hitch Profiler: automatically log any frame > 16.67 ms with per-GPU-function breakdown
-    if (presentMs > 16.67) {
-        double cPre = 0.0, cDxr = 0.0, cPres = 0.0;
-        uint32_t hTlas = 0u, hEmit = 0u;
-        ID3D12Device* hDev = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(hook.mMutex);
-            cPre  = hook.mLastCpuPreDxrMs;
-            cDxr  = hook.mLastCpuDxrMs;
-            cPres = hook.mLastCpuPresentMs;
-            hTlas = hook.mActiveTlasInstances;
-            hEmit = hook.mActiveEmissiveCount;
-            hDev  = hook.mDevice;
+    // Embedded Hitch Profiler (P0.1): gate strictly on active spliced gameplay and suppress Low Power State
+    // (window unfocused / backgrounded throttle where presentMs >= 80 ms and Reflex sleep ~0 ms).
+    bool hitchCamReady = false;
+    double cPreSnap = 0.0, cDxrSnap = 0.0, cPresSnap = 0.0;
+    uint32_t hTlasSnap = 0u, hEmitSnap = 0u;
+    ID3D12Device* hDevSnap = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(hook.mMutex);
+        hitchCamReady = hook.mCameraUpdated;
+        cPreSnap      = hook.mLastCpuPreDxrMs;
+        cDxrSnap      = hook.mLastCpuDxrMs;
+        cPresSnap     = hook.mLastCpuPresentMs;
+        hTlasSnap     = hook.mActiveTlasInstances;
+        hEmitSnap     = hook.mActiveEmissiveCount;
+        hDevSnap      = hook.mDevice;
+        if (!hook.mBenchActive) {
+            hook.mLastCpuPreDxrMs  = 0.0;
+            hook.mLastCpuDxrMs     = 0.0;
+            hook.mLastCpuPresentMs = 0.0;
         }
+    }
+    const bool hitchSplicedNow = RenderDragonFrontend::Instance().LastFrameWasSpliced();
+    const double hitchRfxMs = (hook.mStreamline != nullptr) ? hook.mStreamline->LastReflexSleepMs() : 0.0;
+    const double hitchP50Ms = core::SettingsStore::Instance().Telemetry().p50Ms;
+    const double gpuTotalMsHitch = tlasMs + dsMs + rayqueryMs + dlssRrMs + c2TransMs + postMs + finalMs;
+    const bool hitchLowPower = (hitchP50Ms >= 80.0) || (presentMs >= 80.0 && hitchRfxMs < 0.05 && gpuTotalMsHitch < 8.0);
+    if (presentMs > 16.67 && hitchCamReady && hitchSplicedNow && !hitchLowPower) {
+        const double cPre  = cPreSnap;
+        const double cDxr  = cDxrSnap;
+        const double cPres = cPresSnap;
+        const uint32_t hTlas = hTlasSnap;
+        const uint32_t hEmit = hEmitSnap;
+        ID3D12Device* hDev   = hDevSnap;
         static uint32_t sCachedVramUsedMb = 0u, sCachedVramBudgetMb = 0u, sVramPollTick = 0u;
         if ((sVramPollTick++ & 31u) == 0u) {
             QueryLocalVramMb(hDev, sCachedVramUsedMb, sCachedVramBudgetMb);
         }
         const uint32_t hVramUsedMb = sCachedVramUsedMb, hVramBudgetMb = sCachedVramBudgetMb;
         const double cStream = g_LastCpuStreamerMs.exchange(0.0, std::memory_order_relaxed);
-        const double gpuTotalMs = tlasMs + dsMs + rayqueryMs + dlssRrMs + c2TransMs + postMs + finalMs;
+        const double gpuTotalMs = gpuTotalMsHitch;
         const char* culprit = "HOST_SYNC/DWM";
         if (presentMs > 25.0 && (gpuTotalMs + cDxr + cStream) < presentMs * 0.55) {
             culprit = "HOST_GAMELOGIC";
@@ -3978,12 +4276,17 @@ void D3D12Runtime::TriggerWorldReset(const char* reason) noexcept {
         mFrameRes.colortex6       = nullptr;
         mFrameRes.colortex7       = nullptr;
         mFrameRes.depthtex0       = nullptr;
+        mLastCpuPreDxrMs          = 0.0;
+        mLastCpuDxrMs             = 0.0;
+        mLastCpuPresentMs         = 0.0;
         cb                        = mWorldResetCb;
         logFn                     = mServices.logInfo;
     }
+    core::FrameTelemetry::Instance().ResetPerFrameCpuTimers();
     g_WorldResetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
     dxr::ActorGeometryCapture::Instance().ResetAllCaptures();
     RenderDragonFrontend::Instance().ResetTargets();
+    SimpleGBufferFrontend::Instance().OnWorldReset(mRdSpliceFenceVal);
     core::SettingsStore::Instance().SetSimpleFancyModeDetected(false);
     if (cb) {
         cb();

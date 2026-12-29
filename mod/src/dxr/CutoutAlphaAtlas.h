@@ -48,6 +48,7 @@ private:
 
     mutable std::mutex                      mMutex;
     bool                                    mCpuInitialized    = false;
+    LogFn                                   mLogFn             = nullptr;
     const BedrockHostApiV2*                 mHostApiV2         = nullptr;
     uint32_t                                mMaskCount         = 0u;
     std::unordered_map<std::string, uint32_t> mNameToMaskId;
@@ -55,7 +56,9 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D12Resource>  mGpuBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource>  mUploadBuffer;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mRetiredResources;
     uint32_t                                mUploadedWordCount = 0u;
+    std::atomic<uint32_t>                   mAdoptedHostEpoch{ 0u };
     std::atomic<bool>                       mGpuUploaded{ false };
 };
 

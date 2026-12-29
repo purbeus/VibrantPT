@@ -1,4 +1,5 @@
 #include "RuntimeBridge.h"
+#include "hook/SimpleGBufferFrontend.h"
 
 #include "dlss/StreamlineManager.h"
 #include "dxr/AccelerationStructureManager.h"
@@ -238,6 +239,9 @@ void RuntimeBridge::SubmitSubchunkMesh(BridgeSubchunkMesh&& mesh) {
         );
     }
 
+    if (hook::SimpleGBufferFrontend::Instance().IsInstalled()) {
+        hook::SimpleGBufferFrontend::Instance().QueueSubchunkFromMesh(key, dst, 0ull);
+    }
     mImpl->asManager.SubmitSubchunkMesh(key, std::move(dst), mesh.urgent, mesh.fromBlockEdit);
 }
 
@@ -245,7 +249,11 @@ void RuntimeBridge::RemoveSubchunk(int32_t cx, int32_t cy, int32_t cz, bool from
     if (!mImpl) {
         return;
     }
-    mImpl->asManager.RemoveSubchunk(dxr::SubchunkKey{ cx, cy, cz }, fromBlockEdit);
+    const dxr::SubchunkKey key{ cx, cy, cz };
+    if (hook::SimpleGBufferFrontend::Instance().IsInstalled()) {
+        hook::SimpleGBufferFrontend::Instance().RemoveSubchunk(key, 0ull);
+    }
+    mImpl->asManager.RemoveSubchunk(key, fromBlockEdit);
 }
 
 namespace {

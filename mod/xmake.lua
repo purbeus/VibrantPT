@@ -108,8 +108,9 @@ rule("vibrantpt.dxil")
             { "terrain_render.hlsl",             "PSTerrain",         "ps_6_5", "TerrainRenderPSDXIL.h",             "kTerrainRenderPSDXIL" },
             { "terrain_render.hlsl",             "VSActorGBuffer",    "vs_6_5", "ActorGbufVSDXIL.h",                 "kActorGbufVSDXIL" },
             { "terrain_render.hlsl",             "PSActorGBuffer",    "ps_6_5", "ActorGbufPSDXIL.h",                 "kActorGbufPSDXIL" },
-            { "terrain_depth_blit.hlsl",         "VSMain",            "vs_6_0", "TerrainDepthBlitVSDXIL.h",          "kTerrainDepthBlitVSDXIL" },
-            { "terrain_depth_blit.hlsl",         "PSMain",            "ps_6_0", "TerrainDepthBlitPSDXIL.h",          "kTerrainDepthBlitPSDXIL" },
+            { "terrain_depth_blit.hlsl",         "VSMain",                   "vs_6_0", "TerrainDepthBlitVSDXIL.h",          "kTerrainDepthBlitVSDXIL" },
+            { "terrain_depth_blit.hlsl",         "PSMain",                   "ps_6_0", "TerrainDepthBlitPSDXIL.h",          "kTerrainDepthBlitPSDXIL" },
+            { "terrain_depth_blit.hlsl",         "PSSimpleTerrainComposite", "ps_6_0", "TerrainSimpleCompPSDXIL.h",         "kTerrainSimpleCompPSDXIL" },
         }
 
         local compiled = 0

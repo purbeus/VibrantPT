@@ -213,6 +213,7 @@ struct VibrantPtSettings {
     bool  enableLodGodrays                   = true;
     bool  enableLodWaterReflections          = true;
     bool  enableDistantTerrainShadowsOnNative = true;
+    bool  enableSimpleFrontend                = false; // Phase 5: Simple-mode GPU-driven terrain G-buffer frontend (beta)
 
     // --- Transient Session Overrides (never persisted to JSON) ---
     int   biomePreviewOverride    = -1; // -1=Auto (World), 0..N-1=Biome Archetype Preview
