@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <d3d12.h>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <wrl/client.h>
 
@@ -115,15 +116,16 @@ private:
 
     bool CreateActorPipeline(ID3D12Device* device) noexcept;
     bool CreateSimpleCompPipeline(ID3D12Device* device) noexcept;
+    ID3D12PipelineState* GetOrCreateSimpleCompPso(DXGI_FORMAT rtvFmt, DXGI_FORMAT dsvFmt, uint32_t sampleCount, bool mojangIsReverseZ) noexcept;
     void DestroyRenderTargets() noexcept;
     void SyncHostTerrainSkipFlag(bool skipNativeTerrain) noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12Device>         mDevice;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mRtvHeap;   // 7 RTVs: colortex1..4, semanticMat, nativeHdr16f, scratch simpleColor
-    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mDsvHeap;   // 1 DSV:  Reverse-Z D32_FLOAT
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mDsvHeap;   // 2 DSVs: [0]=Reverse-Z D32_FLOAT, [1]=scratch Mojang D24S8/D32F
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mActorSrvHeap; // 4 SRVs (1 per frame slot) + 4*3 SRVs for simpleColor composite
     Microsoft::WRL::ComPtr<ID3D12RootSignature>  mSimpleCompRootSig;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState>  mSimpleCompPso;
+    std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mSimpleCompPsos;
 
     // 5 Clean Semantic G-Buffer MRTs + Reverse-Z Depth + Native RGBA16F HDR
     Microsoft::WRL::ComPtr<ID3D12Resource> mColortex1;        // R8G8B8A8_UNORM (unpolluted albedo + matFlags)
@@ -150,6 +152,7 @@ private:
     uint32_t                        mWidth          = 0u;
     uint32_t                        mHeight         = 0u;
     uint32_t                        mRtvInc         = 0u;
+    uint32_t                        mDsvInc         = 0u;
     uint32_t                        mCbvSrvInc      = 0u;
     std::atomic<bool>               mInitialized{ false };
     std::atomic<bool>               mEnabled{ false };

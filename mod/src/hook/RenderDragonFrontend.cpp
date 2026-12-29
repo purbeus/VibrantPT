@@ -1196,9 +1196,17 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                 }
             }
             if (aspectOk) {
-                if (!mTargets.simpleSeenThisFrame ||
-                    (rtvs[0] == mTargets.simpleColor && dsv == mTargets.simpleDepth) ||
-                    (swapW > 0u && sw == swapW && sh == swapH && (mTargets.simpleWidth != swapW || mTargets.simpleHeight != swapH))) {
+                const bool switchingTarget =
+                    !mTargets.simpleSeenThisFrame ||
+                    (swapW > 0u && sw == swapW && sh == swapH && (mTargets.simpleWidth != swapW || mTargets.simpleHeight != swapH));
+                if (switchingTarget || (rtvs[0] == mTargets.simpleColor && dsv == mTargets.simpleDepth)) {
+                    if (switchingTarget && (mTargets.simpleColor != rtvs[0] || mTargets.simpleDepth != dsv)) {
+                        mSimpleSceneCmdLists.clear();
+                        mSimpleResolveCmdLists.clear();
+                        mSimpleHandClearCmdLists.clear();
+                        mSimpleColorStateAfter.clear();
+                        mSimpleDepthStateAfter.clear();
+                    }
                     mTargets.simpleColor            = rtvs[0];
                     mTargets.simpleDepth            = dsv;
                     mTargets.simpleColorFmt         = rd.Format;
@@ -1207,6 +1215,15 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                     mTargets.simpleSampleCount      = std::max<uint32_t>(1u, rd.SampleDesc.Count);
                     mTargets.simpleLastSceneCmdList = cmdList;
                     mTargets.simpleSeenThisFrame    = true;
+                    mAtomSimpleColor.store(rtvs[0], std::memory_order_relaxed);
+                    mAtomSimpleDepth.store(dsv, std::memory_order_relaxed);
+                    if (cmdList != nullptr) {
+                        mSimpleSceneCmdLists.insert(cmdList);
+                        mSimpleColorStateAfter[cmdList] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        if (mSimpleDepthStateAfter.find(cmdList) == mSimpleDepthStateAfter.end()) {
+                            mSimpleDepthStateAfter[cmdList] = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                        }
+                    }
                 }
             }
         }
@@ -1255,7 +1272,7 @@ void RenderDragonFrontend::OnResourceBarrier(
         return;
     }
     if (auto* e = FindOrInsertCmdEntry(cmdList)) e->hasBarrierOrDispatch.store(1u, std::memory_order_relaxed);
-    const bool isWatched = (res == mAtomGbuf0.load(std::memory_order_relaxed)) || (res == mAtomGbuf1.load(std::memory_order_relaxed)) || (res == mAtomPreHudLdr.load(std::memory_order_relaxed)) || (res == mAtomDeferredHdr.load(std::memory_order_relaxed)) || (res == mAtomOpaqueDepth.load(std::memory_order_relaxed)) || (res == mAtomTranslucentDepth.load(std::memory_order_relaxed));
+    const bool isWatched = (res == mAtomGbuf0.load(std::memory_order_relaxed)) || (res == mAtomGbuf1.load(std::memory_order_relaxed)) || (res == mAtomPreHudLdr.load(std::memory_order_relaxed)) || (res == mAtomDeferredHdr.load(std::memory_order_relaxed)) || (res == mAtomOpaqueDepth.load(std::memory_order_relaxed)) || (res == mAtomTranslucentDepth.load(std::memory_order_relaxed)) || (res == mAtomSimpleColor.load(std::memory_order_relaxed)) || (res == mAtomSimpleDepth.load(std::memory_order_relaxed));
     const bool mayLockD = !mAtomDepthRolesLocked.load(std::memory_order_relaxed) && ((((beforeState & D3D12_RESOURCE_STATE_DEPTH_WRITE) != 0) && ((afterState & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0)) || ((afterState & D3D12_RESOURCE_STATE_COPY_DEST) != 0));
     if (!isWatched && !mayLockD) return;
     std::lock_guard<std::mutex> lock(mMutex);
@@ -1322,6 +1339,67 @@ void RenderDragonFrontend::OnResourceBarrier(
             }
         }
     }
+
+    if (!mTargets.gbufSeenThisFrame && mTargets.simpleSeenThisFrame) {
+        if (mTargets.simpleColor != nullptr && res == mTargets.simpleColor) {
+            mSimpleColorStateAfter[cmdList] = afterState;
+            constexpr D3D12_RESOURCE_STATES kPostOrResolveMask =
+                D3D12_RESOURCE_STATE_RESOLVE_SOURCE |
+                D3D12_RESOURCE_STATE_COPY_SOURCE |
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if ((beforeState & D3D12_RESOURCE_STATE_RENDER_TARGET) != 0 &&
+                (afterState & kPostOrResolveMask) != 0) {
+                mSimpleResolveCmdLists.insert(cmdList);
+            }
+        } else if (mTargets.simpleDepth != nullptr && res == mTargets.simpleDepth) {
+            mSimpleDepthStateAfter[cmdList] = afterState;
+        }
+    }
+}
+
+void RenderDragonFrontend::OnClearDepthStencilView(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* dsv) noexcept {
+    if (!mEnabled || cmdList == nullptr || dsv == nullptr) return;
+    if (dsv != mAtomSimpleDepth.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lock(mMutex);
+    // A depth clear on simpleDepth AFTER at least one scene command list was already recorded
+    // marks the start of the first-person held-item pass in Simple/Fancy mode.
+    if (!mTargets.gbufSeenThisFrame && mTargets.simpleSeenThisFrame &&
+        dsv == mTargets.simpleDepth && !mSimpleSceneCmdLists.empty()) {
+        mSimpleHandClearCmdLists.insert(cmdList);
+    }
+}
+
+bool RenderDragonFrontend::IsSimpleSceneCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mSimpleSceneCmdLists.find(cmdList) != mSimpleSceneCmdLists.end();
+}
+
+bool RenderDragonFrontend::IsSimpleResolveCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mSimpleResolveCmdLists.find(cmdList) != mSimpleResolveCmdLists.end();
+}
+
+bool RenderDragonFrontend::IsSimpleHandClearCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mSimpleHandClearCmdLists.find(cmdList) != mSimpleHandClearCmdLists.end();
+}
+
+D3D12_RESOURCE_STATES RenderDragonFrontend::GetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return D3D12_RESOURCE_STATE_RENDER_TARGET;
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto it = mSimpleColorStateAfter.find(cmdList);
+    return (it != mSimpleColorStateAfter.end()) ? it->second : D3D12_RESOURCE_STATE_RENDER_TARGET;
+}
+
+D3D12_RESOURCE_STATES RenderDragonFrontend::GetSimpleDepthStateAfter(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto it = mSimpleDepthStateAfter.find(cmdList);
+    return (it != mSimpleDepthStateAfter.end()) ? it->second : D3D12_RESOURCE_STATE_DEPTH_WRITE;
 }
 
 void RenderDragonFrontend::OnDispatch(ID3D12GraphicsCommandList* cmdList) noexcept {
@@ -1692,6 +1770,11 @@ void RenderDragonFrontend::OnPresent(uint32_t frameIndex) noexcept {
         mDisqualifiedShadowCmdLists.clear();
         mDeadVvCandidateCmdLists.clear();
         mDisqualifiedDeadVvCmdLists.clear();
+        mSimpleSceneCmdLists.clear();
+        mSimpleResolveCmdLists.clear();
+        mSimpleHandClearCmdLists.clear();
+        mSimpleColorStateAfter.clear();
+        mSimpleDepthStateAfter.clear();
     }
     ClearCmdSkipTable();
     tl_LastCmd     = nullptr;
@@ -1742,7 +1825,7 @@ void RenderDragonFrontend::OnPresent(uint32_t frameIndex) noexcept {
 
 void RenderDragonFrontend::OnBeforeResize() noexcept {
     std::lock_guard<std::mutex> lock(mMutex);
-    mTargets = {}; g_HandForwardCmdList.store(nullptr, std::memory_order_relaxed); mAtomDepthRolesLocked.store(false, std::memory_order_relaxed); mAtomOpaqueDepth.store(nullptr, std::memory_order_relaxed); mAtomTranslucentDepth.store(nullptr, std::memory_order_relaxed); mAtomGbuf0.store(nullptr, std::memory_order_relaxed); mAtomGbuf1.store(nullptr, std::memory_order_relaxed); mAtomPreHudLdr.store(nullptr, std::memory_order_relaxed); mAtomDeferredHdr.store(nullptr, std::memory_order_relaxed);
+    mTargets = {}; g_HandForwardCmdList.store(nullptr, std::memory_order_relaxed); mAtomDepthRolesLocked.store(false, std::memory_order_relaxed); mAtomOpaqueDepth.store(nullptr, std::memory_order_relaxed); mAtomTranslucentDepth.store(nullptr, std::memory_order_relaxed); mAtomGbuf0.store(nullptr, std::memory_order_relaxed); mAtomGbuf1.store(nullptr, std::memory_order_relaxed); mAtomPreHudLdr.store(nullptr, std::memory_order_relaxed); mAtomDeferredHdr.store(nullptr, std::memory_order_relaxed); mAtomSimpleColor.store(nullptr, std::memory_order_relaxed); mAtomSimpleDepth.store(nullptr, std::memory_order_relaxed);
     mOpaqueDsvLockedThisFrame  = false;
     mDepthRolesLockedByBarrier = false;
     mPostRtLogCount            = 0u;
@@ -1759,6 +1842,11 @@ void RenderDragonFrontend::OnBeforeResize() noexcept {
     mDisqualifiedShadowCmdLists.clear();
     mDeadVvCandidateCmdLists.clear();
     mDisqualifiedDeadVvCmdLists.clear();
+    mSimpleSceneCmdLists.clear();
+    mSimpleResolveCmdLists.clear();
+    mSimpleHandClearCmdLists.clear();
+    mSimpleColorStateAfter.clear();
+    mSimpleDepthStateAfter.clear();
     mLastFrameSpliced.store(false, std::memory_order_relaxed);
     mSkipShadowsActive.store(false, std::memory_order_relaxed);
     mSkipVvActive.store(false, std::memory_order_relaxed);

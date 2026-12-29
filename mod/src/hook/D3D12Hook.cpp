@@ -403,6 +403,7 @@ void D3D12Runtime::LazyHookCommandList(ID3D12GraphicsCommandList* cmdList) {
     InstallSingleHook(vtbl[kIdxCmdListIASetIndexBuffer], reinterpret_cast<void*>(&HookIASetIndexBuffer), reinterpret_cast<void**>(&mOrigIASetIndexBuffer));
     InstallSingleHook(vtbl[kIdxCmdListIASetVertexBuffers], reinterpret_cast<void*>(&HookIASetVertexBuffers), reinterpret_cast<void**>(&mOrigIASetVertexBuffers));
     InstallSingleHook(vtbl[kIdxCmdListOMSetRenderTargets], reinterpret_cast<void*>(&HookOMSetRenderTargets), reinterpret_cast<void**>(&mOrigOMSetRenderTargets));
+    InstallSingleHook(vtbl[47], reinterpret_cast<void*>(&HookClearDepthStencilView), reinterpret_cast<void**>(&mOrigClearDepthStencilView));
 
     if (mServices.logInfo != nullptr) {
         mServices.logInfo("VibrantPT: ID3D12GraphicsCommandList hooks installed");
@@ -1605,6 +1606,34 @@ void STDMETHODCALLTYPE D3D12Runtime::HookOMSetStencilRef(
     }
 }
 
+void STDMETHODCALLTYPE D3D12Runtime::HookClearDepthStencilView(
+    ID3D12GraphicsCommandList*  self,
+    D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView,
+    D3D12_CLEAR_FLAGS           ClearFlags,
+    FLOAT                       Depth,
+    UINT8                       Stencil,
+    UINT                        NumRects,
+    const D3D12_RECT*           pRects
+) {
+    auto& hook = Instance();
+    if (hook.mOrigClearDepthStencilView != nullptr) {
+        hook.mOrigClearDepthStencilView(self, DepthStencilView, ClearFlags, Depth, Stencil, NumRects, pRects);
+    }
+    if (g_InternalCallDepth == 0 && (ClearFlags & D3D12_CLEAR_FLAG_DEPTH) != 0u) {
+        ID3D12Resource* dsvRes = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(hook.mMutex);
+            auto it = hook.mDsvToResource.find(DepthStencilView.ptr);
+            if (it != hook.mDsvToResource.end()) {
+                dsvRes = it->second;
+            }
+        }
+        if (dsvRes != nullptr) {
+            RenderDragonFrontend::Instance().OnClearDepthStencilView(self, dsvRes);
+        }
+    }
+}
+
 void STDMETHODCALLTYPE D3D12Runtime::HookSetPipelineState(
     ID3D12GraphicsCommandList* self,
     ID3D12PipelineState*       pPipelineState
@@ -1713,10 +1742,17 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                 return nullptr;
             }();
             if (sHostV3 != nullptr && sHostV3->SetPassSkipFlags != nullptr) {
+                const RenderDragonFrameTargets feSnap = RenderDragonFrontend::Instance().Targets();
+                const bool vvGbufActive = feSnap.HasOpaqueGBuffer();
+                const bool sfFeActive   = SimpleGBufferFrontend::Instance().IsEnabled();
                 uint32_t desiredSkip = 0u;
                 if (!sRdSpliceDisabled && !bypassVv && !sNoHostSkipEnv && camReady) {
-                    desiredSkip = HOST_SKIP_SHADOW_CASCADES | HOST_SKIP_DEAD_VV_STAGES;
-                    if (core::SettingsStore::Instance().StripVanillaVertexAO()) {
+                    if (vvGbufActive) {
+                        desiredSkip = HOST_SKIP_SHADOW_CASCADES | HOST_SKIP_DEAD_VV_STAGES;
+                        if (core::SettingsStore::Instance().StripVanillaVertexAO()) {
+                            desiredSkip |= HOST_DISABLE_BAKED_VERTEX_AO;
+                        }
+                    } else if (sfFeActive && core::SettingsStore::Instance().StripVanillaVertexAO()) {
                         desiredSkip |= HOST_DISABLE_BAKED_VERTEX_AO;
                     }
                 }
@@ -2075,26 +2111,47 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
 
             // Co-Loaded Simple/Fancy Mode Path (Phase 2 BedrockLOD + Phase 5 SimpleGBufferFrontend):
             // When Vibrant Visuals 3-MRT G-buffers are absent, drive BedrockLOD (and optional Phase 5 GPU terrain)
-            // directly onto Mojang's Simple/Fancy SceneColor + SceneDepth right after the last world draw list.
+            // directly onto Mojang's Simple/Fancy SceneColor + SceneDepth strictly AFTER ALL world scene lists
+            // in exact GPU submission order, and strictly BEFORE held-item depth clear / MSAA resolve / HUD.
             if (camReady && !hasGbuf && targets.simpleSeenThisFrame &&
-                targets.simpleColor != nullptr && targets.simpleDepth != nullptr &&
-                targets.simpleLastSceneCmdList != nullptr) {
+                targets.simpleColor != nullptr && targets.simpleDepth != nullptr) {
                 const auto curSfCfg = core::SettingsStore::Instance().Snapshot();
                 const bool wantSimpleFe = curSfCfg.enableSimpleFrontend || SimpleGBufferFrontend::IsEnvOptInEnabled();
-                SimpleGBufferFrontend::Instance().SetEnabled(wantSimpleFe, targets.simpleSampleCount == 1u);
+                SimpleGBufferFrontend::Instance().SetEnabled(wantSimpleFe, true);
                 const bool runSimpleFe = SimpleGBufferFrontend::Instance().IsEnabled();
                 const bool runLod      = interop::InteropHost::Instance().HasProvider();
 
-                int simpleIdx = -1;
+                // Scan ppCommandLists in TRUE GPU submission order (immune to parallel worker recording order!)
+                auto& rdFeSf = RenderDragonFrontend::Instance();
+                int firstStopIdx = -1;
+                int lastSceneIdx = -1;
                 if (runSimpleFe || runLod) {
                     for (UINT i = 0u; i < NumCommandLists; ++i) {
-                        if (ppCommandLists[i] == targets.simpleLastSceneCmdList) {
-                            simpleIdx = static_cast<int>(i);
-                            break;
+                        auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[i]);
+                        if (firstStopIdx < 0 && (rdFeSf.IsSimpleHandClearCmdList(gcl) || rdFeSf.IsSimpleResolveCmdList(gcl))) {
+                            firstStopIdx = static_cast<int>(i);
+                        }
+                    }
+                    const int scanLimit = (firstStopIdx >= 0) ? firstStopIdx : static_cast<int>(NumCommandLists);
+                    for (int i = 0; i < scanLimit; ++i) {
+                        auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[i]);
+                        if (rdFeSf.IsSimpleSceneCmdList(gcl)) {
+                            lastSceneIdx = i;
+                        }
+                    }
+                    // Fallback: if resolve happened inside the sole scene command list (firstStopIdx == 0),
+                    // check if there are scene lists at or before firstStopIdx
+                    if (lastSceneIdx < 0 && firstStopIdx >= 0) {
+                        auto* gclStop = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[firstStopIdx]);
+                        if (rdFeSf.IsSimpleSceneCmdList(gclStop) && !rdFeSf.IsSimpleResolveCmdList(gclStop)) {
+                            lastSceneIdx = firstStopIdx;
                         }
                     }
                 }
-                if (simpleIdx >= 0 && hook.mDevice != nullptr && hook.mDevice->GetDeviceRemovedReason() == S_OK) {
+                const UINT insertPos = (lastSceneIdx >= 0) ? static_cast<UINT>(lastSceneIdx + 1)
+                                     : ((firstStopIdx > 0) ? static_cast<UINT>(firstStopIdx) : UINT_MAX);
+                if (insertPos != UINT_MAX && insertPos <= NumCommandLists &&
+                    hook.mDevice != nullptr && hook.mDevice->GetDeviceRemovedReason() == S_OK) {
                     ScopedInternalGuard guard;
                     hook.ProcessPendingWorldResetOnRenderThread();
                     const DXGI_FORMAT opqDepthFmt = targets.simpleDepth->GetDesc().Format;
@@ -2112,24 +2169,39 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                         }
                         if (fenceOk && slot.allocA && slot.listA &&
                             SUCCEEDED(slot.allocA->Reset()) && SUCCEEDED(slot.listA->Reset(slot.allocA.Get(), nullptr))) {
+                            // CRITICAL: Pop latest live camera from g_PendingCamQueue (exact 0-frame lag; never freeze at frame 0!)
                             camera::CameraHistoryTracker camSnap{};
                             uint32_t sfFrameIdx = 0u;
                             {
                                 std::lock_guard<std::mutex> lock(hook.mMutex);
+                                if (!g_PendingCamQueue.empty()) {
+                                    const PendingCameraFrame f = g_PendingCamQueue.back();
+                                    g_PendingCamQueue.clear();
+                                    hook.mCamera.SetCurrentCamera(
+                                        f.view, f.proj, f.pos,
+                                        f.nearP, f.farP, f.fov, f.aspect, f.depthInverted
+                                    );
+                                    hook.mCameraUpdated = true;
+                                }
                                 camSnap    = hook.mCamera;
                                 sfFrameIdx = hook.mFrameIndex;
                             }
                             const uint64_t nextFenceVal = hook.mRdSpliceFenceVal + 1ull;
                             bool recordedAny = false;
 
-                            // 1. Optional Phase 5 Simple-Mode GPU-Driven Terrain Frontend
+                            auto* prevGcl = (insertPos > 0u)
+                                ? static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[insertPos - 1u])
+                                : nullptr;
+                            const D3D12_RESOURCE_STATES curColorState = rdFeSf.GetSimpleColorStateAfter(prevGcl);
+                            const D3D12_RESOURCE_STATES curDepthState = rdFeSf.GetSimpleDepthStateAfter(prevGcl);
+
+                            // 1. Optional Phase 5 Simple-Mode GPU-Driven Terrain Frontend (depth-tested Color+Depth, 1x..8x MSAA)
                             if (runSimpleFe &&
                                 SimpleGBufferFrontend::Instance().EnsureRenderTargets(targets.simpleWidth, targets.simpleHeight)) {
                                 abi::FrameConstants sfFc{};
                                 camSnap.FillFrameConstants(sfFc, camera::JitterSample{}, sfFrameIdx,
                                                            targets.simpleWidth, targets.simpleHeight,
                                                            targets.simpleWidth, targets.simpleHeight, 0u);
-                                const bool singleSample = (targets.simpleSampleCount == 1u);
                                 if (SimpleGBufferFrontend::Instance().ExecuteFrame(
                                         slot.listA.Get(),
                                         camSnap,
@@ -2138,14 +2210,14 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                                         slotIdx,
                                         completedFence,
                                         nextFenceVal,
-                                        singleSample ? targets.simpleDepth : nullptr,
-                                        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                        targets.simpleDepth,
+                                        curDepthState,
                                         targets.simpleWidth,
                                         targets.simpleHeight,
                                         camSnap.IsDepthInverted(),
-                                        singleSample ? targets.simpleColor : nullptr,
+                                        targets.simpleColor,
                                         targets.simpleColorFmt,
-                                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                        curColorState,
                                         sfFc.sunDir,
                                         sfFc.skyHorizon)) {
                                     recordedAny = true;
@@ -2212,9 +2284,11 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                                 dToSrv.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                                 dToSrv.Transition.pResource   = targets.simpleDepth;
                                 dToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                                dToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                                dToSrv.Transition.StateBefore = curDepthState;
                                 dToSrv.Transition.StateAfter  = kDepSrvState;
-                                slot.listA->ResourceBarrier(1u, &dToSrv);
+                                if (curDepthState != kDepSrvState) {
+                                    slot.listA->ResourceBarrier(1u, &dToSrv);
+                                }
 
                                 BedrockLodRenderContextV1 lodCtx{};
                                 lodCtx.structSize             = sizeof(BedrockLodRenderContextV1);
@@ -2243,7 +2317,7 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                                         if (sCompSfFn(
                                                 hook.mDevice, slot.listA.Get(), slotIdx,
                                                 targets.simpleColor, static_cast<uint32_t>(targets.simpleColorFmt),
-                                                static_cast<uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET),
+                                                static_cast<uint32_t>(curColorState),
                                                 targets.simpleDepth, static_cast<uint32_t>(kDepSrvState),
                                                 &lodOut, targets.simpleWidth, targets.simpleHeight,
                                                 camSnap.IsDepthInverted() ? 1u : 0u) != 0) {
@@ -2252,30 +2326,33 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                                     }
                                 }
 
-                                std::swap(dToSrv.Transition.StateBefore, dToSrv.Transition.StateAfter);
-                                slot.listA->ResourceBarrier(1u, &dToSrv);
+                                if (curDepthState != kDepSrvState) {
+                                    std::swap(dToSrv.Transition.StateBefore, dToSrv.Transition.StateAfter);
+                                    slot.listA->ResourceBarrier(1u, &dToSrv);
+                                }
                             }
 
                             if (recordedAny && SUCCEEDED(slot.listA->Close())) {
-                                static bool sLoggedSfSplice = false;
-                                if (!sLoggedSfSplice) {
-                                    sLoggedSfSplice = true;
-                                    char sfb[224]{};
+                                static int sLastLoggedSfFe = -1;
+                                const int feFlag = runSimpleFe ? 1 : 0;
+                                if (sLastLoggedSfFe != feFlag) {
+                                    sLastLoggedSfFe = feFlag;
+                                    char sfb[256]{};
                                     std::snprintf(
                                         sfb, sizeof(sfb),
-                                        "[RD_SIMPLE_SPLICE] Active! %ux%u fmt=%u msaa=%u pos=%d/%u lod=%d simpleFe=%d",
+                                        "[RD_SIMPLE_SPLICE] Active! %ux%u fmt=%u msaa=%u insertPos=%u/%u(lastScene=%d stop=%d) lod=%d simpleFe=%d",
                                         targets.simpleWidth, targets.simpleHeight,
                                         static_cast<unsigned>(targets.simpleColorFmt), targets.simpleSampleCount,
-                                        simpleIdx + 1, NumCommandLists, runLod ? 1 : 0, runSimpleFe ? 1 : 0
+                                        insertPos, NumCommandLists, lastSceneIdx, firstStopIdx, runLod ? 1 : 0, feFlag
                                     );
                                     WriteCalibrationLine(sfb);
                                     LogInfoLine(sfb);
                                 }
                                 std::vector<ID3D12CommandList*> merged;
                                 merged.reserve(NumCommandLists + 1u);
-                                for (UINT i = 0u; i <= static_cast<UINT>(simpleIdx); ++i) merged.push_back(ppCommandLists[i]);
+                                for (UINT i = 0u; i < insertPos; ++i) merged.push_back(ppCommandLists[i]);
                                 merged.push_back(slot.listA.Get());
-                                for (UINT i = static_cast<UINT>(simpleIdx) + 1u; i < NumCommandLists; ++i) merged.push_back(ppCommandLists[i]);
+                                for (UINT i = insertPos; i < NumCommandLists; ++i) merged.push_back(ppCommandLists[i]);
                                 hook.mOrigExecuteCommandLists(self, static_cast<UINT>(merged.size()), merged.data());
                                 if (SUCCEEDED(self->Signal(hook.mRdSpliceFence.Get(), nextFenceVal))) {
                                     hook.mRdSpliceFenceVal = nextFenceVal;

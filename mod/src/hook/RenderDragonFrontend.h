@@ -101,6 +101,13 @@ public:
         D3D12_RESOURCE_STATES      afterState
     ) noexcept;
 
+    void OnClearDepthStencilView(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* dsv) noexcept;
+    [[nodiscard]] bool IsSimpleSceneCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsSimpleResolveCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsSimpleHandClearCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] D3D12_RESOURCE_STATES GetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] D3D12_RESOURCE_STATES GetSimpleDepthStateAfter(ID3D12GraphicsCommandList* cmdList) const noexcept;
+
     void OnDispatch(ID3D12GraphicsCommandList* cmdList) noexcept;
     [[nodiscard]] bool IsShadowOnlyCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsDeadVvOnlyCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
@@ -186,7 +193,7 @@ private:
     void ClearCmdSkipTable() noexcept;
 
     std::atomic<bool>       mInitialized{ false };
-    std::atomic<void*>      mAtomOpaqueDepth{ nullptr }, mAtomTranslucentDepth{ nullptr }, mAtomGbuf0{ nullptr }, mAtomGbuf1{ nullptr }, mAtomPreHudLdr{ nullptr }, mAtomDeferredHdr{ nullptr };
+    std::atomic<void*>      mAtomOpaqueDepth{ nullptr }, mAtomTranslucentDepth{ nullptr }, mAtomGbuf0{ nullptr }, mAtomGbuf1{ nullptr }, mAtomPreHudLdr{ nullptr }, mAtomDeferredHdr{ nullptr }, mAtomSimpleColor{ nullptr }, mAtomSimpleDepth{ nullptr };
     std::atomic<bool>       mAtomDepthRolesLocked{ false };
     bool                    mEnabled     = false;
     bool                    mPrimaryMode = false;
@@ -212,6 +219,11 @@ private:
     std::unordered_set<ID3D12GraphicsCommandList*> mDisqualifiedShadowCmdLists;
     std::unordered_set<ID3D12GraphicsCommandList*> mDeadVvCandidateCmdLists;
     std::unordered_set<ID3D12GraphicsCommandList*> mDisqualifiedDeadVvCmdLists;
+    std::unordered_set<ID3D12GraphicsCommandList*> mSimpleSceneCmdLists;
+    std::unordered_set<ID3D12GraphicsCommandList*> mSimpleResolveCmdLists;
+    std::unordered_set<ID3D12GraphicsCommandList*> mSimpleHandClearCmdLists;
+    std::unordered_map<ID3D12GraphicsCommandList*, D3D12_RESOURCE_STATES> mSimpleColorStateAfter;
+    std::unordered_map<ID3D12GraphicsCommandList*, D3D12_RESOURCE_STATES> mSimpleDepthStateAfter;
 
     std::atomic<bool>                              mLastFrameSpliced{ false };
     std::atomic<bool>                              mSkipShadowsActive{ false };

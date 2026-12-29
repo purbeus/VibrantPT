@@ -81,18 +81,27 @@ float PSMain(VSOut inp) : SV_Depth {
 }
 
 // ============================================================================
-// Phase 5C — Simple-Mode Lit Terrain Color Composite onto Mojang SceneColor
+// Phase 5C — Simple-Mode Depth-Tested Lit Terrain Color+Depth Composite
+// Outputs BOTH lit terrain color (SV_Target0) AND converted Mojang D24S8 depth
+// (SV_Depth) in one hardware depth-tested pass (supports 1x, 2x, 4x, 8x MSAA).
+// Entities, mobs, banners, clouds, and water closer than terrain automatically
+// win the hardware depth test; terrain depth is written for BedrockLOD after!
 // ============================================================================
 Texture2D<float4> g_TerrainAlbedo : register(t1);
 Texture2D<float4> g_TerrainNormal : register(t2);
 
 cbuffer SimpleTerrainCompCB : register(b0, space1) {
     float4 g_SunDirAndBright; // xyz=sunDir, w=sunBrightness
-    float4 g_SkyAmbAndWidth;  // rgb=skyAmbient, w=srcWidth
-    uint4  g_CompSizeAndFlags;// x=srcW, y=srcH, z=0, w=0
+    float4 g_SkyAmbAndWidth;  // rgb=skyAmbient, w=srcNear
+    uint4  g_CompSizeAndFlags;// x=srcW, y=srcH, z=dstIsReverseZ, w=srcFarAsUint
 };
 
-float4 PSSimpleTerrainComposite(VSOut inp) : SV_Target0 {
+struct SimpleCompOut {
+    float4 color : SV_Target0;
+    float  depth : SV_Depth;
+};
+
+SimpleCompOut PSSimpleTerrainComposite(VSOut inp) {
     int2 srcPx = clamp(
         int2(floor(inp.uv * float2(g_CompSizeAndFlags.x, g_CompSizeAndFlags.y))),
         int2(0, 0),
@@ -102,6 +111,15 @@ float4 PSSimpleTerrainComposite(VSOut inp) : SV_Target0 {
     if (revZ <= 1e-7f) {
         discard;
     }
+
+    float srcN = max(g_SkyAmbAndWidth.w, 1e-4f);
+    float srcF = max(asfloat(g_CompSizeAndFlags.w), srcN + 1.0f);
+    float eyeZ = (srcN * srcF) * rcp(max(srcN + revZ * (srcF - srcN), 1e-7f));
+    float denom = max(srcF - srcN, 1e-4f);
+    float outZ = (g_CompSizeAndFlags.z != 0u)
+        ? ((srcN * (srcF - eyeZ)) * rcp(max(eyeZ * denom, 1e-7f)))
+        : ((srcF * (eyeZ - srcN)) * rcp(max(eyeZ * denom, 1e-7f)));
+
     float3 alb = g_TerrainAlbedo.Load(int3(srcPx, 0)).rgb;
     float3 nrm = g_TerrainNormal.Load(int3(srcPx, 0)).xyz;
     float  nLen = length(nrm);
@@ -111,7 +129,10 @@ float4 PSSimpleTerrainComposite(VSOut inp) : SV_Target0 {
     float  ndotl  = saturate(dot(nrm, sunDir));
     float  hemi   = nrm.y * 0.5f + 0.5f;
     float3 lit    = alb * (g_SkyAmbAndWidth.rgb * lerp(0.45f, 0.85f, hemi) + float3(1.0f, 0.96f, 0.88f) * (ndotl * 0.78f * max(g_SunDirAndBright.w, 0.25f)));
-    // Convert linear lit albedo to sRGB for Mojang's R8G8B8A8_UNORM Simple-mode SceneColor
     float3 srgb   = pow(saturate(lit), 1.0f / 2.2f);
-    return float4(srgb, 1.0f);
+
+    SimpleCompOut o;
+    o.color = float4(srgb, 1.0f);
+    o.depth = saturate(outZ);
+    return o;
 }

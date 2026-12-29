@@ -383,6 +383,15 @@ private:
         BOOL                               RTsSingleHandleToDescriptorRange,
         const D3D12_CPU_DESCRIPTOR_HANDLE* pDepthStencilDescriptor
     );
+    static void STDMETHODCALLTYPE HookClearDepthStencilView(
+        ID3D12GraphicsCommandList*  self,
+        D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView,
+        D3D12_CLEAR_FLAGS           ClearFlags,
+        FLOAT                       Depth,
+        UINT8                       Stencil,
+        UINT                        NumRects,
+        const D3D12_RECT*           pRects
+    );
     static void STDMETHODCALLTYPE HookOMSetStencilRef(
         ID3D12GraphicsCommandList* self,
         UINT                       StencilRef
@@ -435,6 +444,7 @@ private:
     using FnExecuteCommandLists                = decltype(&HookExecuteCommandLists);
     using FnDispatch                         = decltype(&HookDispatch);
     using FnOMSetRenderTargets               = decltype(&HookOMSetRenderTargets);
+    using FnClearDepthStencilView            = decltype(&HookClearDepthStencilView);
     using FnOMSetStencilRef                  = decltype(&HookOMSetStencilRef);
     using FnPresent                          = decltype(&HookPresent);
     using FnResizeBuffers                    = decltype(&HookResizeBuffers);
@@ -461,6 +471,7 @@ private:
     FnExecuteCommandLists               mOrigExecuteCommandLists               = nullptr;
     FnDispatch                          mOrigDispatch                          = nullptr;
     FnOMSetRenderTargets                mOrigOMSetRenderTargets                = nullptr;
+    FnClearDepthStencilView             mOrigClearDepthStencilView             = nullptr;
     FnOMSetStencilRef                   mOrigOMSetStencilRef                   = nullptr;
     FnPresent                           mOrigPresent                           = nullptr;
     FnResizeBuffers                     mOrigResizeBuffers                     = nullptr;

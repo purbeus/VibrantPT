@@ -855,14 +855,35 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
                 spanV = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::round(qMaxY - qMinY)), 1, 16));
             }
 
-            const uint8_t emTier = static_cast<uint8_t>(matBits & 0x0Fu);
-            const BlockAtlasUvEntry uvEntry = TerrainAtlasCapture::Instance().LookupBlockFace(
-                static_cast<uint16_t>(matBits), static_cast<uint8_t>(faceDir)
+            const uint8_t matId = static_cast<uint8_t>(matBits & 0x3Fu);
+            const uint8_t emTier = (matId >= 15u && matId <= 20u) ? 14u : 0u;
+            BlockAtlasUvEntry uvEntry = TerrainAtlasCapture::Instance().LookupBlockFace(
+                static_cast<uint16_t>(matId), static_cast<uint8_t>(faceDir)
             );
+            // Exact 64-material Minecraft palette matching StandaloneChunkStreamer::resolveMat64
+            if (uvEntry.valid == 0u) {
+                static constexpr uint32_t kMat64Rgb[64] = {
+                    0x808080u, 0x4E7A32u, 0x2B6CB0u, 0x62963Eu, 0x866043u, 0xEAECEEu, 0x3B3D42u, 0x7A7A7Au,
+                    0x878787u, 0xA88754u, 0x6B5135u, 0xC06B4Fu, 0xDBD3A0u, 0x9E5B47u, 0xA678A8u, 0xB8E0D8u,
+                    0xF4C562u, 0xE86320u, 0x49D6E0u, 0x7A3BB8u, 0xC42820u, 0x6FA082u, 0x2B6CB0u, 0x2A4BA0u,
+                    0xF0CA48u, 0xD8D8D8u, 0xECECECu, 0xA8A8A8u, 0x5A5D62u, 0x24262Au, 0x6E492Eu, 0xB0322Au,
+                    0xDE7428u, 0xE8C838u, 0x74BC2Au, 0x4D6E28u, 0x2B8894u, 0x58A8D8u, 0x344CA8u, 0x7D3CB0u,
+                    0xB844A8u, 0xE48EA8u, 0x3B5E32u, 0x688A48u, 0xEFA9C4u, 0x7A827Au, 0x4E783Au, 0x6C4E32u,
+                    0xB46638u, 0x7A3634u, 0xE2B2ACu, 0x76324Cu, 0x2C7E76u, 0xC8BEB4u, 0xA07862u, 0x52A288u,
+                    0x58D0C8u, 0x32C460u, 0xBA6830u, 0x6E3232u, 0xC8B248u, 0xC8B884u, 0x8E7458u, 0x2E4A48u
+                };
+                uvEntry.fallbackRgb24 = ((extraQuadFlags & kTerrainQuadFlagWater) != 0u)
+                    ? 0x2B6CB0u
+                    : kMat64Rgb[matId];
+                if (matId == 11u || matId == 24u || matId == 25u || matId == 54u) {
+                    uvEntry.metalness4 = 12u;
+                    uvEntry.roughness8 = 72u;
+                }
+            }
             quads.push_back(PackTerrainQuad(
                 lx, ly, lz, spanU, spanV, faceDir,
                 extraQuadFlags | uvEntry.quadFlags6,
-                static_cast<uint16_t>(matBits),
+                static_cast<uint16_t>(matId),
                 uvEntry.roughness8,
                 (std::max)(emTier, uvEntry.emissive4),
                 uvEntry.metalness4,
