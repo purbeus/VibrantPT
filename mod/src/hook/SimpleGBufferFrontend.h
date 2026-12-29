@@ -144,6 +144,8 @@ private:
     bool CreateActorPipeline(ID3D12Device* device) noexcept;
     bool CreateSimpleCompPipeline(ID3D12Device* device) noexcept;
     ID3D12PipelineState* GetOrCreateSimpleCompPso(DXGI_FORMAT rtvFmt, DXGI_FORMAT dsvFmt, uint32_t sampleCount, bool mojangIsReverseZ, bool isPtLdr = false) noexcept;
+    void DeferReleaseRenderTargetsLocked() noexcept;
+    void TickDeferredReleasesLocked() noexcept;
     void DestroyRenderTargets() noexcept;
     void SyncHostTerrainSkipFlag(bool skipNativeTerrain) noexcept;
 
@@ -162,6 +164,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> mSemanticMat;      // R16G16B16A16_UINT (blockId16, PBR, octNormal16)
     Microsoft::WRL::ComPtr<ID3D12Resource> mDepthD32f;        // R32_TYPELESS / D32_FLOAT Reverse-Z
     Microsoft::WRL::ComPtr<ID3D12Resource> mNativeHdrRgba16f; // R16G16B16A16_FLOAT HDR output
+    std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Resource>, uint32_t>> mDeferredRtReleases;
 
     // Actor G-Buffer PSO + per-slot upload vertex buffers
     Microsoft::WRL::ComPtr<ID3D12RootSignature> mActorRootSig;

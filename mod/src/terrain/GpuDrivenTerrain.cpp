@@ -253,6 +253,7 @@ bool GpuDrivenTerrain::Initialize(
 void GpuDrivenTerrain::Shutdown() noexcept {
     mInitialized = false;
     ReleaseHiZResources();
+    mDeferredHiZReleases.clear();
 
     if (mStagingBuf && mMappedStaging != nullptr) {
         mStagingBuf->Unmap(0u, nullptr);
@@ -704,7 +705,19 @@ bool GpuDrivenTerrain::EnsureHiZResources(uint32_t width, uint32_t height) noexc
         return true;
     }
 
-    ReleaseHiZResources();
+    if (mHiZTex[0] != nullptr) {
+        mDeferredHiZReleases.emplace_back(std::move(mHiZTex[0]), 6u);
+    }
+    if (mHiZTex[1] != nullptr) {
+        mDeferredHiZReleases.emplace_back(std::move(mHiZTex[1]), 6u);
+    }
+    mHiZState[0]     = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    mHiZState[1]     = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    mHiZWidth        = 0u;
+    mHiZHeight       = 0u;
+    mHiZMipCount     = 0u;
+    mCurrHiZIdx      = 0u;
+    mHasPrevHiZValid = false;
 
     uint32_t mipCount = 1u;
     uint32_t maxDim   = (std::max)(hizW, hizH);
@@ -993,6 +1006,15 @@ void GpuDrivenTerrain::ReclaimRetired(uint64_t completedFenceValue) noexcept {
         }
     }
     mRetiredSlots.resize(writeS);
+
+    for (auto it = mDeferredHiZReleases.begin(); it != mDeferredHiZReleases.end(); ) {
+        if (it->second <= 1u) {
+            it = mDeferredHiZReleases.erase(it);
+        } else {
+            --(it->second);
+            ++it;
+        }
+    }
 }
 
 uint32_t GpuDrivenTerrain::FlushUploads(

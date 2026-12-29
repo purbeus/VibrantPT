@@ -87,8 +87,10 @@ float PSMain(VSOut inp) : SV_Depth {
 // Entities, mobs, banners, clouds, and water closer than terrain automatically
 // win the hardware depth test; terrain depth is written for BedrockLOD after!
 // ============================================================================
-Texture2D<float4> g_TerrainAlbedo : register(t1);
-Texture2D<float4> g_TerrainNormal : register(t2);
+Texture2D<float4>  g_TerrainAlbedo : register(t1);
+Texture2D<float4>  g_TerrainNormal : register(t2);
+Texture2D<float>   g_MojangDepth   : register(t3);
+Texture2DMS<float> g_MojangDepthMs : register(t3);
 
 cbuffer SimpleTerrainCompCB : register(b0, space1) {
     float4 g_SunDirAndBright; // xyz=sunDir, w=sunBrightness
@@ -137,22 +139,38 @@ SimpleCompOut PSSimpleTerrainComposite(VSOut inp) {
 
 // ============================================================================
 // Phase 5C — Full Path-Traced + DLSS-RR + FinalPost + BedrockLOD Composite
-// Writes full-res graded LDR (t1, SV_Target0) + converted Mojang D24S8 depth
-// (t0, SV_Depth) with hardware depth testing at 1x..8x MSAA.
-//   - Terrain pixels (revZ > 0): exact identity (1.0 - revZ) biased 0.2% closer
-//     so path-traced terrain always beats vanilla terrain (zero Z-fighting) while
-//     closer Mojang mobs, banners, beacon beams, and particles win in front!
-//   - Sky/LOD pixels (revZ == 0): outputs 0.999995 Std-Z / 5e-6 Rev-Z so
-//     path-traced sky, clouds, and BedrockLOD cleanly replace vanilla sky dome
-//     while keeping all real Mojang geometry/entities/beams in front!
+// Uses DepthEnable = FALSE + SRV depth comparison against Mojang's promoted
+// simpleDepth (t3, Texture2D or Texture2DMS) — identical to BedrockLOD's proven
+// Simple/Fancy composite path across 1x..8x MSAA!
+//   - Terrain pixels (revZ > 0): exact identity (1.0 - revZ) biased 0.3% closer
+//     so path-traced terrain always beats identical-depth vanilla terrain while
+//     closer Mojang mobs, banners, beacon beams, chests, and particles stay in front!
+//   - Sky/LOD pixels (revZ == 0): replaces Mojang sky pixels (mojangZ >= 0.99999)
+//     with path-traced sky, volumetric clouds, and BedrockLOD distant mountains
+//     while keeping all real Mojang far chunks/entities/beams in front!
 // ============================================================================
-SimpleCompOut PSSimplePtComposite(VSOut inp) {
+float4 CompositeSimplePtCommon(VSOut inp, float mojangZ) {
     int2 depPx = clamp(
         int2(floor(inp.uv * float2(g_CompSizeAndFlags.x, g_CompSizeAndFlags.y))),
         int2(0, 0),
         int2((int)g_CompSizeAndFlags.x - 1, (int)g_CompSizeAndFlags.y - 1)
     );
     float revZ = g_ReverseZDepth.Load(int3(depPx, 0));
+
+    bool dstRevZ = (g_CompSizeAndFlags.z != 0u);
+    if (revZ <= 1e-7f) {
+        bool mojangIsSky = dstRevZ ? (mojangZ <= 1.0e-5f) : (mojangZ >= 0.99999f);
+        if (!mojangIsSky) {
+            discard;
+        }
+    } else {
+        float revBiased = saturate(revZ * 1.003f + 1.0e-6f);
+        float ourZ      = dstRevZ ? revBiased : (1.0f - revBiased);
+        bool mojangCloser = dstRevZ ? (mojangZ > ourZ) : (mojangZ < ourZ);
+        if (mojangCloser) {
+            discard;
+        }
+    }
 
     uint ldrW, ldrH;
     g_TerrainAlbedo.GetDimensions(ldrW, ldrH);
@@ -162,17 +180,17 @@ SimpleCompOut PSSimplePtComposite(VSOut inp) {
         int2((int)max(ldrW, 1u) - 1, (int)max(ldrH, 1u) - 1)
     );
     float4 ldrCol = g_TerrainAlbedo.Load(int3(ldrPx, 0));
+    return float4(ldrCol.rgb, 1.0f);
+}
 
-    float outZ;
-    if (revZ <= 1e-7f) {
-        outZ = (g_CompSizeAndFlags.z != 0u) ? 5.0e-6f : 0.999995f;
-    } else {
-        float revBiased = saturate(revZ * 1.002f + 1.0e-6f);
-        outZ = (g_CompSizeAndFlags.z != 0u) ? revBiased : (1.0f - revBiased);
-    }
+float4 PSSimplePtComposite(VSOut inp) : SV_Target0 {
+    int2 outPx = int2(inp.pos.xy);
+    float mojangZ = g_MojangDepth.Load(int3(outPx, 0));
+    return CompositeSimplePtCommon(inp, mojangZ);
+}
 
-    SimpleCompOut o;
-    o.color = float4(ldrCol.rgb, 1.0f);
-    o.depth = saturate(outZ);
-    return o;
+float4 PSSimplePtCompositeMsaa(VSOut inp) : SV_Target0 {
+    int2 outPx = int2(inp.pos.xy);
+    float mojangZ = g_MojangDepthMs.Load(outPx, 0);
+    return CompositeSimplePtCommon(inp, mojangZ);
 }

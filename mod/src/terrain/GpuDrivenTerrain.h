@@ -428,6 +428,7 @@ private:
     uint32_t mHiZMipCount     = 0u;
     uint32_t mCurrHiZIdx      = 0u;
     bool     mHasPrevHiZValid = false;
+    std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Resource>, uint32_t>> mDeferredHiZReleases;
 
     // Shader-visible CBV/SRV/UAV descriptor heap + transient DSV heap for D24S8 depth blit
     // Layout per frame slot (kDescriptorsPerSlot = 36):

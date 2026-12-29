@@ -2348,16 +2348,38 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                                 const int feFlag = runSimpleFe ? 1 : 0;
                                 if (sLastLoggedSfFe != feFlag) {
                                     sLastLoggedSfFe = feFlag;
-                                    char sfb[256]{};
+                                    const auto ddInfo = targets.simpleDepth->GetDesc();
+                                    char sfb[384]{};
                                     std::snprintf(
                                         sfb, sizeof(sfb),
-                                        "[RD_SIMPLE_SPLICE] Active! %ux%u fmt=%u msaa=%u insertPos=%u/%u(lastScene=%d stop=%d) lod=%d simpleFe=%d",
+                                        "[RD_SIMPLE_SPLICE] Active! %ux%u fmt=%u depFmt=%u depFlags=0x%X msaa=%u/%u insertPos=%u/%u(lastScene=%d stop=%d) lod=%d simpleFe=%d pt=%d",
                                         targets.simpleWidth, targets.simpleHeight,
-                                        static_cast<unsigned>(targets.simpleColorFmt), targets.simpleSampleCount,
-                                        insertPos, NumCommandLists, lastSceneIdx, firstStopIdx, runLod ? 1 : 0, feFlag
+                                        static_cast<unsigned>(targets.simpleColorFmt),
+                                        static_cast<unsigned>(ddInfo.Format), static_cast<unsigned>(ddInfo.Flags),
+                                        targets.simpleSampleCount, ddInfo.SampleDesc.Count,
+                                        insertPos, NumCommandLists, lastSceneIdx, firstStopIdx, runLod ? 1 : 0, feFlag, didSimplePt ? 1 : 0
                                     );
                                     WriteCalibrationLine(sfb);
                                     LogInfoLine(sfb);
+                                }
+                                static bool sLoggedClMap = false;
+                                if (!sLoggedClMap && NumCommandLists >= 10u) {
+                                    sLoggedClMap = true;
+                                    std::string clMap = "[SIMPLE_CL_MAP] n=" + std::to_string(NumCommandLists) +
+                                                        " insert=" + std::to_string(insertPos) + " [";
+                                    for (UINT ci = 0u; ci < NumCommandLists && ci < 40u; ++ci) {
+                                        auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[ci]);
+                                        if (ci > 0u) clMap += ' ';
+                                        clMap += std::to_string(ci) + ":";
+                                        bool anyT = false;
+                                        if (rdFeSf.IsSimpleSceneCmdList(gcl))     { clMap += 'S'; anyT = true; }
+                                        if (rdFeSf.IsSimpleHandClearCmdList(gcl)) { clMap += 'H'; anyT = true; }
+                                        if (rdFeSf.IsSimpleResolveCmdList(gcl))   { clMap += 'R'; anyT = true; }
+                                        if (!anyT) clMap += '.';
+                                    }
+                                    clMap += "]";
+                                    WriteCalibrationLine(clMap.c_str());
+                                    LogInfoLine(clMap.c_str());
                                 }
                                 std::vector<ID3D12CommandList*> merged;
                                 merged.reserve(NumCommandLists + 1u);
