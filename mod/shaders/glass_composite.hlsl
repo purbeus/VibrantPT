@@ -158,6 +158,190 @@ float3 ReconstructOutRelPosG(uint2 px, float depth) {
     float4 h = mul(float4(ScreenUvToNdc((float2(px) + 0.5) / float2(g_OutputSize)), depth, 1.0), g_InvViewProj);
     return h.xyz * ((abs(h.w) > 1e-6) ? rcp(h.w) : 1.0);
 }
+bool IsFarSkyDepthG(float d) {
+    return (g_DepthInverted != 0u) ? (d <= 1e-5) : (d >= 0.99999);
+}
+float3 ReconstructFwdSurfaceNormalG(uint2 px, float3 relP, float3 rayDir, uint maskBits) {
+    int2 maxPx = int2(g_OutputSize) - 1;
+    int2 pI    = int2(px);
+    bool hasL = false, hasR = false, hasU = false, hasD = false;
+    float3 pL = relP, pR = relP, pU = relP, pD = relP;
+    [unroll] for (int step = 1; step <= 2; ++step) {
+        if (!hasL) {
+            int2 nb = clamp(pI + int2(-step, 0), int2(0, 0), maxPx);
+            if ((g_InTexelSlot.Load(int3(nb, 0)) & maskBits) != 0u) {
+                float d = g_PrevVolumetric.Load(int3(nb, 0)).r;
+                if (!IsFarSkyDepthG(d)) {
+                    float3 r = ReconstructOutRelPosG(uint2(nb), d);
+                    if (length(r - relP) < 0.35) { pL = r; hasL = true; }
+                }
+            }
+        }
+        if (!hasR) {
+            int2 nb = clamp(pI + int2(step, 0), int2(0, 0), maxPx);
+            if ((g_InTexelSlot.Load(int3(nb, 0)) & maskBits) != 0u) {
+                float d = g_PrevVolumetric.Load(int3(nb, 0)).r;
+                if (!IsFarSkyDepthG(d)) {
+                    float3 r = ReconstructOutRelPosG(uint2(nb), d);
+                    if (length(r - relP) < 0.35) { pR = r; hasR = true; }
+                }
+            }
+        }
+        if (!hasU) {
+            int2 nb = clamp(pI + int2(0, -step), int2(0, 0), maxPx);
+            if ((g_InTexelSlot.Load(int3(nb, 0)) & maskBits) != 0u) {
+                float d = g_PrevVolumetric.Load(int3(nb, 0)).r;
+                if (!IsFarSkyDepthG(d)) {
+                    float3 r = ReconstructOutRelPosG(uint2(nb), d);
+                    if (length(r - relP) < 0.35) { pU = r; hasU = true; }
+                }
+            }
+        }
+        if (!hasD) {
+            int2 nb = clamp(pI + int2(0, step), int2(0, 0), maxPx);
+            if ((g_InTexelSlot.Load(int3(nb, 0)) & maskBits) != 0u) {
+                float d = g_PrevVolumetric.Load(int3(nb, 0)).r;
+                if (!IsFarSkyDepthG(d)) {
+                    float3 r = ReconstructOutRelPosG(uint2(nb), d);
+                    if (length(r - relP) < 0.35) { pD = r; hasD = true; }
+                }
+            }
+        }
+    }
+    float3 dX = (hasL && hasR) ? (pR - pL) : (hasR ? (pR - relP) : (hasL ? (relP - pL) : float3(0.0, 0.0, 0.0)));
+    float3 dY = (hasU && hasD) ? (pD - pU) : (hasD ? (pD - relP) : (hasU ? (relP - pU) : float3(0.0, 0.0, 0.0)));
+    float3 n  = cross(dX, dY);
+    if (dot(n, n) > 1e-8) {
+        n = normalize(n);
+        return (dot(n, -rayDir) < 0.0) ? -n : n;
+    }
+    float3 flatV = float3(-rayDir.x, 0.0, -rayDir.z);
+    return (dot(flatV, flatV) > 1e-4) ? normalize(flatV) : -rayDir;
+}
+float3 RelightForwardBannerOrSignG(
+    uint2 px, float3 relP, float fwdDist, float3 rayDir, float3 fwdCol, bool isBanner, bool hasAtlas
+) {
+    float3 worldP   = g_CameraPos.xyz + relP;
+    float3 bN       = ReconstructFwdSurfaceNormalG(px, relP, rayDir, 0x02u | 0x04u);
+    float  bias     = max(0.04, fwdDist * 0.002);
+    float3 rayOrig  = relP + bN * bias;
+    uint   dimIdB   = uint(round(g_BiomeSkyHorizonTint.w));
+    float  sunsetW  = g_SkyCloudParams.y;
+    float  dayW     = smoothstep(-0.10, 0.25, g_SunRadiance.w);
+
+    // 1. Real DXR Sun / Moon direct shadow + thin-cloth backlit transmission for banners
+    float3 directIrr   = float3(0.0, 0.0, 0.0);
+    float  frontSunVis = 0.0;
+    float  backSunVis  = 0.0;
+    float3 sunDir      = normalize(g_SunDir.xyz);
+    float  ndlF        = saturate(dot(bN, sunDir));
+    float  ndlB        = saturate(dot(-bN, sunDir));
+    if (dimIdB == 0u && (g_SunRadiance.r + g_SunRadiance.g + g_SunRadiance.b) > 1e-4) {
+        float cS = (g_SunRadiance.w < 0.0) ? g_BlocklightGroupScale1.w : g_BlocklightGroupScale1.z;
+        if (ndlF > 0.005) {
+            frontSunVis = TraceShadowVisibility(rayOrig, sunDir, 0.03, 200.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas);
+            float cloudF = (frontSunVis > 0.05) ? EvaluateCloudShadowFactor(worldP, sunDir) : 1.0;
+            directIrr += g_SunRadiance.rgb * (ndlF * frontSunVis * cloudF * cS);
+        }
+        if (isBanner && ndlB > 0.005) {
+            float3 backOrig = relP - bN * bias;
+            backSunVis = TraceShadowVisibility(backOrig, sunDir, 0.03, 200.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas);
+            float cloudB = (backSunVis > 0.05) ? EvaluateCloudShadowFactor(worldP, sunDir) : 1.0;
+            directIrr += g_SunRadiance.rgb * (ndlB * backSunVis * cloudB * cS * 0.20);
+        }
+    }
+
+    // 2. 4-ray deterministic stratified hemisphere DXR sky + SHaRC indirect bounce (zero shimmer, real roof/pillar occlusion!)
+    float3 bT = normalize(cross((abs(bN.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), bN));
+    float3 bB = cross(bN, bT);
+    static const float3 kHemiDirs[4] = {
+        float3( 0.54,  0.54, 0.645),
+        float3(-0.54,  0.54, 0.645),
+        float3( 0.54, -0.54, 0.645),
+        float3(-0.54, -0.54, 0.645)
+    };
+    float3 giIrr    = float3(0.0, 0.0, 0.0);
+    float  skyVis   = 0.0;
+    float  giBounce = clamp(g_MaterialParams.w, 0.25, 2.0);
+    [unroll] for (uint hi = 0u; hi < 4u; ++hi) {
+        float3 hDir = normalize(bT * kHemiDirs[hi].x + bB * kHemiDirs[hi].y + bN * kHemiDirs[hi].z);
+        HitInfo hHit;
+        if (TraceClosestHit(rayOrig, hDir, 0.02, 24.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, hHit)) {
+            float  hSky = 0.0;
+            float3 hW   = g_CameraPos.xyz + hHit.worldPos;
+            float3 hAlb = hasAtlas ? hHit.albedo : (hHit.albedo * EvalProcTexelG(hW, hHit.worldNormal));
+            float3 hIrr = ProbeSharcG(hW, hHit.worldNormal, hSky);
+            giIrr += (hAlb * hIrr + DecodeHitEmitG(hHit.instanceFlags) * 0.28) * (giBounce * 0.25);
+        } else {
+            skyVis += 0.25;
+            giIrr  += min(EvaluateSkyNoCloudsEx(hDir, 0.0, sunsetW), float3(10.0, 10.0, 10.0)) * 0.25;
+        }
+    }
+
+    // 3. Real DXR g_EmissiveLights / g_LightGridIndices (top-4 emitters in cell, each shadow-tested)
+    float3 emIrr = float3(0.0, 0.0, 0.0);
+    if (g_LightGridCellSize == 8u && g_LightGridIndexCount == 32768u && g_EmissiveLightCount > 0u) {
+        int3 tc = int3(floor((worldP - float3(g_LightGridOrigin)) * 0.125));
+        if (all(tc >= 0) && all(tc < int3(32, 32, 32))) {
+            uint   cBase   = (uint(tc.z) * 1024u + uint(tc.y) * 32u + uint(tc.x)) * 256u;
+            float3 blScale = g_BlocklightTint.rgb * g_BlocklightTint.w;
+            uint   nCell   = min(g_LightGridIndices[cBase], 64u);
+            uint   topId[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+            float  topSc[4] = { 0.003, 0.003, 0.003, 0.003 };
+            float3 topC[4]  = { float3(0,0,0), float3(0,0,0), float3(0,0,0), float3(0,0,0) };
+            [loop] for (uint k = 0u; k < nCell; ++k) {
+                uint lSlot = g_LightGridIndices[cBase + 1u + k];
+                if (lSlot >= g_EmissiveLightCount) continue;
+                EmissiveLight cl = g_EmissiveLights[lSlot];
+                if (cl.radius <= 0.0) continue;
+                float3 toL = cl.position - worldP;
+                float  d2  = dot(toL, toL);
+                if (d2 >= cl.radius * cl.radius) continue;
+                float  nlRaw   = dot(bN, toL) * rsqrt(max(d2, 1e-6));
+                float  nlCloth = isBanner ? (saturate(nlRaw) + saturate(-nlRaw) * 0.16) : saturate(nlRaw);
+                if (nlCloth <= 0.005) continue;
+                float  r2  = d2 * rcp(max(cl.radius * cl.radius, 0.25));
+                float  win = saturate(1.0 - r2 * r2);
+                float3 c   = (cl.radiance * blScale * GetBlocklightGroupScale(cl.blockTypeId)) * ((win * win) * rcp(d2 + 0.55) * nlCloth);
+                float  sc  = max(dot(c, float3(0.2126, 0.7152, 0.0722)), max(c.r, max(c.g, c.b)) * 0.42);
+                if (sc > topSc[3]) {
+                    uint ins = 3u;
+                    if (sc > topSc[2]) { topSc[3] = topSc[2]; topId[3] = topId[2]; topC[3] = topC[2]; ins = 2u; }
+                    if (sc > topSc[1]) { topSc[2] = topSc[1]; topId[2] = topId[1]; topC[2] = topC[1]; ins = 1u; }
+                    if (sc > topSc[0]) { topSc[1] = topSc[0]; topId[1] = topId[0]; topC[1] = topC[0]; ins = 0u; }
+                    topSc[ins] = sc; topId[ins] = lSlot; topC[ins] = c;
+                }
+            }
+            [unroll] for (uint ti = 0u; ti < 4u; ++ti) {
+                if (topId[ti] == 0xFFFFFFFFu) continue;
+                EmissiveLight bl = g_EmissiveLights[topId[ti]];
+                float3 toB  = bl.position - worldP;
+                float  bDist = length(toB);
+                float  bVis  = TraceEmitterBlockOpaqueVis(bl, rayOrig, toB * rcp(max(bDist, 1e-5)), bDist, RAY_MASK_OPAQUE | RAY_MASK_ENTITY);
+                emIrr += topC[ti] * bVis;
+            }
+        }
+    }
+
+    // 4. Hue-preserving dye/pattern albedo recovery from Mojang's deterministic forward radiance (preExposure=1.0)
+    float  mojSun = 0.50 * ndlF * frontSunVis * dayW;
+    float  mojSky = lerp(0.20, 0.36, dayW) * max(skyVis, 0.45);
+    float  mojBlk = min(dot(emIrr, float3(0.2126, 0.7152, 0.0722)) * 0.45, 0.90);
+    float  mojRef = clamp(mojSun + mojSky + mojBlk, lerp(0.16, 0.28, dayW), 1.60);
+    float3 rawAlb = fwdCol * rcp(mojRef);
+    float  albPk  = max(rawAlb.r, max(rawAlb.g, rawAlb.b));
+    float3 estAlb = (albPk > 0.88) ? (rawAlb * (0.88 * rcp(albPk))) : max(rawAlb, float3(0.015, 0.015, 0.015));
+
+    float3 totalIrr  = directIrr + giIrr + emIrr;
+    float3 litBanner = estAlb * max(totalIrr, float3(0.008, 0.008, 0.010));
+    if (!isBanner) {
+        // Glow-Ink Sign: preserve bright self-lit glowing ink text cleanly over DXR-relit sign board
+        float fwdL     = dot(fwdCol, float3(0.2126, 0.7152, 0.0722));
+        float glowInkW = smoothstep(mojRef * 1.15, mojRef * 2.10, fwdL);
+        litBanner      = lerp(litBanner, max(litBanner, fwdCol * lerp(1.30, 0.85, dayW)), glowInkW);
+    }
+    return ApplyFogG(litBanner, worldP, fwdDist, max(skyVis, max(frontSunVis, backSunVis)));
+}
 [numthreads(8, 8, 1)]
 void CSGlassComposite(uint3 dtid : SV_DispatchThreadID) {
     bool inBounds = (dtid.x < g_OutputSize.x && dtid.y < g_OutputSize.y);
@@ -171,7 +355,7 @@ void CSGlassComposite(uint3 dtid : SV_DispatchThreadID) {
     const bool isWaterOnly         = (curC7.a >= 0.05 && curC7.a <= 0.37);
     const bool isWaterOrMetal      = isOpaqueCutoutMetal || isWaterOnly;
     float opqDepth = g_Colortex2.Load(int3(px, 0)).r;
-    bool  opqIsSky = (g_DepthInverted != 0u) ? (opqDepth <= 1e-5) : (opqDepth >= 0.99999);
+    bool  opqIsSky = IsFarSkyDepthG(opqDepth);
     float farZ     = (g_DepthInverted != 0u) ? 0.001 : 0.999;
     float3 opqRel  = ReconstructOutRelPosG(px, opqIsSky ? farZ : opqDepth);
     float3 rayDir  = normalize(opqRel);
@@ -179,7 +363,7 @@ void CSGlassComposite(uint3 dtid : SV_DispatchThreadID) {
     float  stopDist = opqDist;
     if (isWaterOrMetal) {
         float transDepth = g_DepthTex0.Load(int3(px, 0)).r;
-        bool  transIsSky = (g_DepthInverted != 0u) ? (transDepth <= 1e-5) : (transDepth >= 0.99999);
+        bool  transIsSky = IsFarSkyDepthG(transDepth);
         if (!transIsSky) {
             float transDist = min(length(ReconstructOutRelPosG(px, transDepth)), 96.0);
             stopDist = min(opqDist, transDist);
@@ -189,12 +373,40 @@ void CSGlassComposite(uint3 dtid : SV_DispatchThreadID) {
     float3 rawBehind   = inBounds ? g_OutColor0[px].rgb : 0.0;
     float3 behindCol   = (any(isnan(rawBehind)) || any(isinf(rawBehind))) ? 0.0 : clamp(rawBehind, 0.0, 64.0);
     float3 fwdCol      = inBounds ? max(g_Colortex1.Load(int3(px, 0)).rgb, 0.0) : 0.0;
+    bool   hasAtlas    = HasRealBlockAtlas();
+
+    // Exact hardware S8 DXR relighting for opaque forward block entities (0x02 ActorBannerForwardPBR, 0x04 GlowInkSign/MeshFallbackForwardPBR)
+    // Replaces screen-space 12-tap ring with real DXR shadows, 4-ray hemisphere sky/SHaRC GI, and g_EmissiveLights!
+    uint fwW = 0u, fwH = 0u; g_PrevVolumetric.GetDimensions(fwW, fwH);
+    bool hasFwdDS = (fwW == g_OutputSize.x && fwH == g_OutputSize.y);
+    uint fwdS8    = (inBounds && !isHand && hasFwdDS) ? g_InTexelSlot.Load(int3(px, 0)) : 0u;
+    bool isBannerOrSign = ((fwdS8 & (0x02u | 0x04u)) != 0u);
+    if (!WaveActiveAllTrue(!isBannerOrSign)) {
+        if (isBannerOrSign) {
+            float fwdD = g_PrevVolumetric.Load(int3(px, 0)).r;
+            if (!IsFarSkyDepthG(fwdD)) {
+                float3 fwdRel  = ReconstructOutRelPosG(px, fwdD);
+                float  fwdDist = length(fwdRel);
+                bool   isBanner = ((fwdS8 & 0x02u) != 0u);
+                float3 litFwd  = RelightForwardBannerOrSignG(px, fwdRel, fwdDist, rayDir, fwdCol, isBanner, hasAtlas);
+                litFwd = (any(isnan(litFwd)) || any(isinf(litFwd))) ? behindCol : clamp(litFwd, 0.0, 64.0);
+                g_OutColor0[px] = float4(litFwd, 1.0);
+                // Banner/sign passed hardware depth test against opaque+water -> clear stale water tag behind it
+                if (isWaterOnly) {
+                    g_OutVolumetric[px] = float4(0.0, 0.0, 0.0, 0.0);
+                }
+                behindCol = litFwd;
+                opqDist   = min(opqDist, fwdDist);
+                stopDist  = min(stopDist, fwdDist);
+            }
+        }
+    }
+
     bool   canTraceGlass = inBounds && !isHand && (stopDist > 0.08);
     if (WaveActiveAllTrue(!canTraceGlass)) return;
 
     bool hitGlass = false; float hitT = 0.0; uint hitInst = 0u; uint hitPrim = 0u; float2 hitBary = 0.0;
     bool hitCutoutGrate = false; HitInfo grHit;
-    bool hasAtlas = HasRealBlockAtlas();
     if (canTraceGlass) {
         {
             RayDesc ray; ray.Origin = 0.0; ray.Direction = rayDir; ray.TMin = 0.02;

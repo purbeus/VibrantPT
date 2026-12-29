@@ -569,10 +569,12 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
     buildDesc.ScratchAccelerationStructureData = mActorBlasScratch->GetGPUVirtualAddress();
     cmdList4->BuildRaytracingAccelerationStructure(&buildDesc, 0u, nullptr);
 
-    D3D12_RESOURCE_BARRIER blasUav{};
-    blasUav.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    blasUav.UAV.pResource = mActorBlasBuffer[blasSlot].Get();
-    cmdList->ResourceBarrier(1u, &blasUav);
+    D3D12_RESOURCE_BARRIER blasUav[2]{};
+    blasUav[0].Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    blasUav[0].UAV.pResource = mActorBlasBuffer[blasSlot].Get();
+    blasUav[1].Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    blasUav[1].UAV.pResource = mActorBlasScratch.Get();
+    cmdList->ResourceBarrier(2u, blasUav);
 
     if (mDiagLogCount < 5u) {
         ++mDiagLogCount;

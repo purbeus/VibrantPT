@@ -841,9 +841,9 @@ void RayQueryLightingPass::DispatchTranslucent(ID3D12GraphicsCommandList* cmdLis
     mTexelCache.DispatchTranslucent(cmdList, frameRes, opaqueDepth, *mLastAsManager, mLightTreeBuffer.Get(), mTop4GridValid ? mTop4GridBuffer.Get() : nullptr, atlas, mDummyBuffer.Get(), mLastFrameConstantsGpuVa, mLastCurrVolumetric);
 }
 
-void RayQueryLightingPass::DispatchGlassComposite(ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& glassRes, ID3D12Resource* deferredHdr, ID3D12Resource* opaqueDepth, ID3D12Resource* handDepth) {
+void RayQueryLightingPass::DispatchGlassComposite(ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& glassRes, ID3D12Resource* deferredHdr, ID3D12Resource* opaqueDepth, ID3D12Resource* handDepth, ID3D12Resource* fwdDepthStencil) {
     if (!mInitialized || !mUseTexelCache || !mTexelCache.IsReady() || mLastAsManager == nullptr || mLastFrameConstantsGpuVa == 0ull) return;
     ID3D12Resource* atlas = mBlockAtlasOverride ? mBlockAtlasOverride : mFallbackAtlas.Get();
-    mTexelCache.DispatchGlassComposite(cmdList, glassRes, deferredHdr, opaqueDepth, handDepth, *mLastAsManager, mLightTreeBuffer.Get(), mTop4GridValid ? mTop4GridBuffer.Get() : nullptr, atlas, mDummyBuffer.Get(), mLastFrameConstantsGpuVa);
+    mTexelCache.DispatchGlassComposite(cmdList, glassRes, deferredHdr, opaqueDepth, handDepth, *mLastAsManager, mLightTreeBuffer.Get(), mTop4GridValid ? mTop4GridBuffer.Get() : nullptr, atlas, mDummyBuffer.Get(), mLastFrameConstantsGpuVa, fwdDepthStencil);
 }
 } // namespace vibrantpt::dxr

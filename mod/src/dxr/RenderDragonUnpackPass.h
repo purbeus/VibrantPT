@@ -43,7 +43,8 @@ public:
         ID3D12Resource*                     preActorDepth = nullptr,
         bool                                useExactSubPx = false,
         uint32_t                            subOx         = 0u,
-        uint32_t                            subOy         = 0u
+        uint32_t                            subOy         = 0u,
+        ID3D12Resource*                     preClearStencilDepth = nullptr
     );
 
     void DispatchTranslucent(
@@ -70,7 +71,7 @@ public:
 
 private:
     static constexpr uint32_t kFrameSlots          = 6u;
-    static constexpr uint32_t kDescriptorsPerFrame = 13u; // 7 SRVs (t0..t6) + 6 UAVs (u0..u5)
+    static constexpr uint32_t kDescriptorsPerFrame = 14u; // 8 SRVs (t0..t7) + 6 UAVs (u0..u5)
     static constexpr uint32_t kPackStatsBytes      = 32u; // 8 x uint32 (grass sumRGB+cnt, foliage sumRGB+cnt)
     static constexpr uint32_t kMaxVoxelCopiesPerFrame = 64u;
     static constexpr uint32_t kVoxelSubchunkUploadB   = 65536u;
@@ -103,6 +104,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource>       mPackStatsGpu;
     Microsoft::WRL::ComPtr<ID3D12Resource>       mPackStatsZeroUpload;
     Microsoft::WRL::ComPtr<ID3D12Resource>       mPackStatsReadback;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mDummyStencilTex;
     uint8_t*                                     mMappedVoxelUp      = nullptr;
     const uint32_t*                              mMappedPackReadback = nullptr;
 

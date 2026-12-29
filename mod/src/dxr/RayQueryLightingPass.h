@@ -42,7 +42,7 @@ public:
     );
 
     void DispatchTranslucent(ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& frameRes, ID3D12Resource* opaqueDepth);
-    void DispatchGlassComposite(ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& glassRes, ID3D12Resource* deferredHdr, ID3D12Resource* opaqueDepth, ID3D12Resource* handDepth);
+    void DispatchGlassComposite(ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& glassRes, ID3D12Resource* deferredHdr, ID3D12Resource* opaqueDepth, ID3D12Resource* handDepth, ID3D12Resource* fwdDepthStencil = nullptr);
 
     [[nodiscard]] bool IsReady() const noexcept { return mInitialized; }
     void RequestFullWorldReset() noexcept {

@@ -52,10 +52,12 @@ void D3D12Runtime::ReleaseRdSpliceResources() noexcept {
     mAppliedStyleShaderGen = 0ull;
     mRdOutputW = 0u;
     mRdOutputH = 0u;
+    mRdDepthFmt = DXGI_FORMAT_UNKNOWN;
 }
 
-bool D3D12Runtime::EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexcept {
+bool D3D12Runtime::EnsureRdSpliceResources(uint32_t outW, uint32_t outH, DXGI_FORMAT depthFmt) noexcept {
     if (mDevice == nullptr || outW == 0u || outH == 0u) return false;
+    if (depthFmt == DXGI_FORMAT_UNKNOWN) depthFmt = DXGI_FORMAT_R24G8_TYPELESS;
 
     if (!mRdSpliceFence) {
         if (FAILED(mDevice->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&mRdSpliceFence)))) {
@@ -133,7 +135,8 @@ bool D3D12Runtime::EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexcep
 
     static uint32_t sLastCommittedSpliceW = 0u;
     static uint32_t sLastCommittedSpliceH = 0u;
-    if (!mRdOutputLdr || !mRdC6 || !mRdC7 || !mRdOpaqueDepthCopy || !mPreActorDepth || mRdOutputW != outW || mRdOutputH != outH) {
+    if (!mRdOutputLdr || !mRdC6 || !mRdC7 || !mRdOpaqueDepthCopy || !mPreActorDepth ||
+        mRdOutputW != outW || mRdOutputH != outH || mRdDepthFmt != depthFmt) {
         const bool anyExisting = (mRdOutputLdr != nullptr || mRdC6 != nullptr || mRdC7 != nullptr ||
                                   mRdOpaqueDepthCopy != nullptr || mPreActorDepth != nullptr);
         const bool prevMismatch = (mRdOutputW != 0u && (mRdOutputW != outW || mRdOutputH != outH)) || (sLastCommittedSpliceW != 0u && (sLastCommittedSpliceW != outW || sLastCommittedSpliceH != outH));
@@ -208,7 +211,7 @@ bool D3D12Runtime::EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexcep
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&mRdC7)))) {
             return false;
         }
-        desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        desc.Format = depthFmt;
         desc.Flags  = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         if (FAILED(mDevice->CreateCommittedResource(
                 &hp, D3D12_HEAP_FLAG_NONE, &desc,
@@ -220,7 +223,7 @@ bool D3D12Runtime::EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexcep
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&mPreActorDepth)))) {
             return false;
         }
-        mRdOutputW = outW; mRdOutputH = outH;
+        mRdOutputW = outW; mRdOutputH = outH; mRdDepthFmt = depthFmt;
         sLastCommittedSpliceW = outW; sLastCommittedSpliceH = outH;
     }
     return true;
@@ -235,13 +238,14 @@ bool D3D12Runtime::RecordRdSpliceLists(
     ID3D12GraphicsCommandList4*     listB,
     const RenderDragonFrameTargets& targets,
     bool                            hasPreActorCopy,
+    bool                            hasPreClearStencilCopy,
     bool                            hasTranslucentSplice,
     bool                            hasForwardSplice,
     ID3D12CommandList* const*       submittedLists,
     uint32_t                        actorStartIdx,
     uint32_t                        opaqueDoneIdx
 ) {
-    if ((hasPreActorCopy && listA0 == nullptr) ||
+    if ((hasPreClearStencilCopy && listA0 == nullptr) ||
         listA1 == nullptr || (hasTranslucentSplice && (listA2 == nullptr || !targets.translucentSeenThisFrame)) ||
         (hasForwardSplice && (listCPre == nullptr || listC == nullptr || targets.deferredHdr == nullptr || !targets.deferredHdrSeenThisFrame)) ||
         listB == nullptr ||
@@ -262,7 +266,7 @@ bool D3D12Runtime::RecordRdSpliceLists(
             !dimOk(targets.preHudLdr) ||
             (hasTranslucentSplice && !dimOk(targets.translucentDepth)) ||
             (hasForwardSplice && !dimOk(targets.deferredHdr)) ||
-            (hasPreActorCopy && !dimOk(mPreActorDepth.Get()))) {
+            (hasPreClearStencilCopy && !dimOk(mPreActorDepth.Get()))) {
             if (mResizeSkipLogFrames > 0u) {
                 char dmb[224]{};
                 std::snprintf(dmb, sizeof(dmb), "[RESIZE_SKIP] reason=dimMismatch targets=%ux%u preHud=%p hdr=%p trans=%d fwd=%d",
@@ -273,7 +277,7 @@ bool D3D12Runtime::RecordRdSpliceLists(
             return false;
         }
     }
-    if (hasPreActorCopy && listA0 != nullptr && mPreActorDepth != nullptr) {
+    if (hasPreClearStencilCopy && listA0 != nullptr && mPreActorDepth != nullptr) {
         D3D12_RESOURCE_BARRIER preCopy[2]{};
         preCopy[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         preCopy[0].Transition.pResource   = targets.opaqueDepth;
@@ -404,12 +408,38 @@ bool D3D12Runtime::RecordRdSpliceLists(
 
     if (doTel) tel.WriteTimestamp(listA1, telSlot, core::FrameTelemetry::kQ_A1Start);
 
-    // 1. Pre-DXR BLAS/TLAS build (when 2-point splice: runs on listA1; when 3-point: runs on listA2)
-    if (!hasTranslucentSplice) {
+    auto runActorBlasBuild = [&](ID3D12GraphicsCommandList4* targetList) noexcept {
+        auto& actorCap = dxr::ActorGeometryCapture::Instance();
         if (resizeResetFrames >= 5u) {
-            dxr::ActorGeometryCapture::Instance().ResetAllCaptures();
+            actorCap.ResetAllCaptures();
             dxr::AccelerationStructureManager::SetActiveGpuActorBlas(0ull, 0u);
+            tel.RecordSceneCounts(mActiveTlasInstances, mActiveEmissiveCount, 0u, 0u);
+            return;
         }
+        actorCap.Initialize(mDevice);
+        const auto actorRes = actorCap.DispatchAndBuildBlas(
+            targetList, submittedLists, actorStartIdx, opaqueDoneIdx, latchedSnap.cameraPos, frameIdx
+        );
+        dxr::AccelerationStructureManager::SetActiveGpuActorBlas(actorRes.blasVa, actorRes.triCount);
+        tel.RecordSceneCounts(mActiveTlasInstances, mActiveEmissiveCount, actorRes.drawCount, actorRes.triCount);
+        static uint32_t sActorCapLogCount = 0u;
+        if (actorRes.drawCount > 0u && sActorCapLogCount < 5u && mServices.logInfo != nullptr) {
+            ++sActorCapLogCount;
+            char abuf[192]{};
+            std::snprintf(abuf, sizeof(abuf), "[ACTOR_CAP] active cmdLists=%u draws=%u tris=%u preActorMask=%d hasTrans=%d",
+                actorRes.cmdListCount, actorRes.drawCount, actorRes.triCount, hasPreActorCopy ? 1 : 0, hasTranslucentSplice ? 1 : 0);
+            mServices.logInfo(abuf);
+        } else if (frameIdx == 120u && actorRes.drawCount == 0u && mServices.logInfo != nullptr) {
+            char abuf[160]{};
+            std::snprintf(abuf, sizeof(abuf), "[ACTOR_CAP] frame=120 draws=0 tris=0 preActorMask=%d hasTrans=%d",
+                hasPreActorCopy ? 1 : 0, hasTranslucentSplice ? 1 : 0);
+            mServices.logInfo(abuf);
+        }
+    };
+
+    // 1. Pre-DXR Actor BLAS + Chunk TLAS build (when 2-point splice in waterless End/Nether: runs on listA1; when 3-point: runs on listA2)
+    if (!hasTranslucentSplice) {
+        runActorBlasBuild(listA1);
         if (mPreDxrCb) {
             LARGE_INTEGER p0{}, p1{}; QueryPerformanceCounter(&p0);
             mPreDxrCb(listA1, camSnap);
@@ -417,6 +447,12 @@ bool D3D12Runtime::RecordRdSpliceLists(
             if (mQpcFreq.QuadPart > 0) rdPreDxrMs = (static_cast<double>(p1.QuadPart - p0.QuadPart) * 1000.0) / static_cast<double>(mQpcFreq.QuadPart);
             std::lock_guard<std::mutex> lock(mMutex);
             tlas = mTlasResource;
+        }
+        if (tlas != nullptr) {
+            D3D12_RESOURCE_BARRIER tlasUav{};
+            tlasUav.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            tlasUav.UAV.pResource = tlas;
+            listA1->ResourceBarrier(1u, &tlasUav);
         }
     }
 
@@ -482,7 +518,8 @@ bool D3D12Runtime::RecordRdSpliceLists(
         targets.width, targets.height,
         scaledW, scaledH,
         (hasPreActorCopy && mPreActorDepth != nullptr) ? mPreActorDepth.Get() : nullptr,
-        useExactSubPx, subOx, subOy
+        useExactSubPx, subOx, subOy,
+        (hasPreClearStencilCopy && mPreActorDepth != nullptr) ? mPreActorDepth.Get() : nullptr
     );
 
     mStateTracker->TransitionPostRenderDragonUnpack(listA1, targets.opaqueDepth);
@@ -501,35 +538,7 @@ bool D3D12Runtime::RecordRdSpliceLists(
         if (doTel) {
             tel.WriteTimestamp(mainList, telSlot, core::FrameTelemetry::kQ_A2Start);
         }
-        {
-            auto& actorCap = dxr::ActorGeometryCapture::Instance();
-            if (resizeResetFrames >= 6u) {
-                // w77: Skip actor BLAS insertion for 1 frame immediately after resize reset so stale captures cannot flash black.
-                actorCap.ResetAllCaptures();
-                dxr::AccelerationStructureManager::SetActiveGpuActorBlas(0ull, 0u);
-                tel.RecordSceneCounts(mActiveTlasInstances, mActiveEmissiveCount, 0u, 0u);
-            } else {
-                actorCap.Initialize(mDevice);
-                const auto actorRes = actorCap.DispatchAndBuildBlas(
-                    mainList, submittedLists, actorStartIdx, opaqueDoneIdx, latchedSnap.cameraPos, frameIdx
-                );
-                dxr::AccelerationStructureManager::SetActiveGpuActorBlas(actorRes.blasVa, actorRes.triCount);
-                tel.RecordSceneCounts(mActiveTlasInstances, mActiveEmissiveCount, actorRes.drawCount, actorRes.triCount);
-                static uint32_t sActorCapLogCount = 0u;
-                if (actorRes.drawCount > 0u && sActorCapLogCount < 5u && mServices.logInfo != nullptr) {
-                    ++sActorCapLogCount;
-                    char abuf[192]{};
-                    std::snprintf(abuf, sizeof(abuf), "[ACTOR_CAP] active cmdLists=%u draws=%u tris=%u preActorMask=%d",
-                        actorRes.cmdListCount, actorRes.drawCount, actorRes.triCount, hasPreActorCopy ? 1 : 0);
-                    mServices.logInfo(abuf);
-                } else if (frameIdx == 120u && actorRes.drawCount == 0u && mServices.logInfo != nullptr) {
-                    char abuf[160]{};
-                    std::snprintf(abuf, sizeof(abuf), "[ACTOR_CAP] frame=120 draws=0 tris=0 preActorMask=%d",
-                        hasPreActorCopy ? 1 : 0);
-                    mServices.logInfo(abuf);
-                }
-            }
-        }
+        runActorBlasBuild(mainList);
         if (doTel) {
             tel.WriteTimestamp(mainList, telSlot, core::FrameTelemetry::kQ_PostActorSkin);
         }
@@ -649,24 +658,15 @@ bool D3D12Runtime::RecordRdSpliceLists(
             mainList->ResourceBarrier(1u, &uavHdr);
         }
 
-        // Always restore mod-owned translucent buffers to their frame-start states (translucentDepth untouched).
-        D3D12_RESOURCE_BARRIER restoreTrans[3]{};
-        restoreTrans[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        restoreTrans[0].Transition.pResource   = mRdOpaqueDepthCopy.Get();
-        restoreTrans[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        restoreTrans[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        restoreTrans[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
-        restoreTrans[1].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        restoreTrans[1].Transition.pResource   = mRdC6.Get();
-        restoreTrans[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        restoreTrans[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        restoreTrans[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        restoreTrans[2].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        restoreTrans[2].Transition.pResource   = mRdC7.Get();
-        restoreTrans[2].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        restoreTrans[2].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        restoreTrans[2].Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        mainList->ResourceBarrier(3u, restoreTrans);
+        // Keep mRdC6 and mRdC7 in NON_PIXEL_SHADER_RESOURCE through CSGlassComposite and FinalPost
+        // (eliminates the UAV-vs-SRV state hazard on mRdC7 in CSGlassComposite); restore to UAV once after FinalPost!
+        D3D12_RESOURCE_BARRIER restoreOpq{};
+        restoreOpq.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        restoreOpq.Transition.pResource   = mRdOpaqueDepthCopy.Get();
+        restoreOpq.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        restoreOpq.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        restoreOpq.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+        mainList->ResourceBarrier(1u, &restoreOpq);
     }
     if (doTel) {
         tel.WriteTimestamp(mainList, telSlot, core::FrameTelemetry::kQ_PostC2);
@@ -727,7 +727,7 @@ bool D3D12Runtime::RecordRdSpliceLists(
         opqSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; opqSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         mainList->ResourceBarrier(1u, &opqSrv);
         abi::VibrantPtFrameResources glassRes = execRes; glassRes.colortex5 = hdrTarget; glassRes.colortex7 = mRdC7.Get(); glassRes.depthtex0 = hasTranslucentSplice ? targets.translucentDepth : mRdOpaqueDepthCopy.Get();
-        mGlassCompositeCb(mainList, glassRes, execRes.colortex1, mRdOpaqueDepthCopy.Get(), nullptr);
+        mGlassCompositeCb(mainList, glassRes, execRes.colortex1, mRdOpaqueDepthCopy.Get(), nullptr, nullptr);
         D3D12_RESOURCE_BARRIER pG[2]{};
         pG[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; pG[0].UAV.pResource = hdrTarget;
         pG[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; pG[1].Transition.pResource = mRdOpaqueDepthCopy.Get();
@@ -743,7 +743,7 @@ bool D3D12Runtime::RecordRdSpliceLists(
                                    targets.width, targets.height, targets.width, targets.height, 0u);
         BedrockLodFrameInputV1 lodIn{};
         lodIn.structSize = sizeof(BedrockLodFrameInputV1);
-        lodIn.abiVersion = BEDROCK_MOD_INTEROP_ABI_V1;
+        lodIn.abiVersion = BEDROCK_MOD_INTEROP_ABI_V2;
         std::memcpy(lodIn.viewMatrix, camSnap.View(), sizeof(lodIn.viewMatrix));
         std::memcpy(lodIn.projMatrixUnjittered, camSnap.Proj(), sizeof(lodIn.projMatrixUnjittered));
         std::memcpy(lodIn.cameraPos, camSnap.CameraPos(), sizeof(lodIn.cameraPos));
@@ -791,33 +791,28 @@ bool D3D12Runtime::RecordRdSpliceLists(
         lodIn.cloudShadowStrength = postSettings.enableCloudShadows ? postSettings.cloudShadowStrength : 0.0f;
         lodIn.animTimeSec         = frameTimeSec;
         lodIn.biomeHumidity       = std::clamp(ba[24] * 0.5f, 0.0f, 1.0f);
-        uint32_t packShiftBits = 0u;
-        {
-            uint32_t gShift24 = 0u, fShift24 = 0u;
-            if (dxr::RenderDragonUnpackPass::TryGetLivePackShiftRgb24(gShift24, fShift24)) {
-                const bool sendFol = ((frameIdx & 1u) != 0u);
-                const uint32_t payload24 = sendFol ? fShift24 : gShift24;
-                packShiftBits = (1u << 6u) | (sendFol ? (1u << 7u) : 0u) | ((payload24 & 0xFFFFFFu) << 8u);
-            }
-        }
         lodIn.visualFlags         =
             (postSettings.enableCloudShadows       ? BEDROCK_LOD_VFLAG_CLOUD_SHADOWS       : 0u) |
             ((postSettings.renderType == 0)        ? BEDROCK_LOD_VFLAG_DITHER_TRACER       : 0u) |
             (postSettings.enablePhysicalAtmosphere ? BEDROCK_LOD_VFLAG_PHYSICAL_ATMOSPHERE : 0u) |
             (postSettings.enableValleyMist         ? BEDROCK_LOD_VFLAG_VALLEY_MIST         : 0u) |
             (postSettings.enableAlpenglow          ? BEDROCK_LOD_VFLAG_ALPENGLOW           : 0u) |
-            (postSettings.enableLodWaterReflections ? BEDROCK_LOD_VFLAG_WATER_REFLECTIONS  : 0u) |
-            packShiftBits;
+            (postSettings.enableLodWaterReflections ? BEDROCK_LOD_VFLAG_WATER_REFLECTIONS  : 0u);
+        {
+            uint32_t gShift24 = 0u, fShift24 = 0u;
+            if (dxr::RenderDragonUnpackPass::TryGetLivePackShiftRgb24(gShift24, fShift24)) {
+                lodIn.packGrassShiftRgb24   = gShift24 & 0xFFFFFFu;
+                lodIn.packFoliageShiftRgb24 = fShift24 & 0xFFFFFFu;
+            }
+        }
+        lodIn.lodRadianceScale    = 0.37f;
+        lodIn.nightRadianceScale  = 1.0f;
+        lodIn.waterReflExposure   = 1.0f;
+        lodIn.cloudAltitudeBlocks = 192.0f;
         interop::InteropHost::Instance().NotifyCameraAndEnv(lodIn);
     };
 
     if (!hasForwardSplice && finalPostReady) {
-        if (mRdC6 && mRdC7) {
-            D3D12_RESOURCE_BARRIER c67ToSrv[2]{};
-            c67ToSrv[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToSrv[0].Transition.pResource = mRdC6.Get(); c67ToSrv[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToSrv[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; c67ToSrv[0].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            c67ToSrv[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToSrv[1].Transition.pResource = mRdC7.Get(); c67ToSrv[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToSrv[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS; c67ToSrv[1].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            mainList->ResourceBarrier(2u, c67ToSrv);
-        }
         D3D12_RESOURCE_BARRIER f1Opq{};
         if (mRdOpaqueDepthCopy) {
             f1Opq.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; f1Opq.Transition.pResource = mRdOpaqueDepthCopy.Get(); f1Opq.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; f1Opq.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; f1Opq.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -844,7 +839,8 @@ bool D3D12Runtime::RecordRdSpliceLists(
             ba[26], ba[27], mStateTracker->SpecAlbedoResource(), nullptr, nullptr, jitter,
             targets.gbuf1Unorm8, mRdOpaqueDepthCopy.Get(),
             lodOutF1.hasValidOutput ? &lodOutF1 : nullptr,
-            mStateTracker->CurrVolumetricResource()
+            mStateTracker->CurrVolumetricResource(),
+            mRdOpaqueDepthCopy.Get()
         );
         if (mRdOpaqueDepthCopy) {
             std::swap(f1Opq.Transition.StateBefore, f1Opq.Transition.StateAfter);
@@ -856,6 +852,11 @@ bool D3D12Runtime::RecordRdSpliceLists(
             c67ToUav[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToUav[1].Transition.pResource = mRdC7.Get(); c67ToUav[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToUav[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; c67ToUav[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             mainList->ResourceBarrier(2u, c67ToUav);
         }
+    } else if (!hasForwardSplice && mRdOpaqueDepthCopy && mRdC6 && mRdC7) {
+        D3D12_RESOURCE_BARRIER c67ToUav[2]{};
+        c67ToUav[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToUav[0].Transition.pResource = mRdC6.Get(); c67ToUav[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToUav[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; c67ToUav[0].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        c67ToUav[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; c67ToUav[1].Transition.pResource = mRdC7.Get(); c67ToUav[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; c67ToUav[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; c67ToUav[1].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        mainList->ResourceBarrier(2u, c67ToUav);
     }
 
     if (FAILED(mainList->Close())) {
@@ -889,7 +890,7 @@ bool D3D12Runtime::RecordRdSpliceLists(
             const D3D12_RESOURCE_DESC hdd = targets.handDepth->GetDesc();
             if (hdd.Width == targets.width && hdd.Height == targets.height) { handDepthRes = targets.handDepth; }
         }
-        D3D12_RESOURCE_BARRIER prePost[5]{};
+        D3D12_RESOURCE_BARRIER prePost[8]{};
         uint32_t prePostCount = 0u;
         if (needHdrStateFix) {
             prePost[prePostCount].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -907,39 +908,37 @@ bool D3D12Runtime::RecordRdSpliceLists(
             prePost[prePostCount].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             ++prePostCount;
         }
+        if (mRdOpaqueDepthCopy) {
+            prePost[prePostCount].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            prePost[prePostCount].Transition.pResource   = mRdOpaqueDepthCopy.Get();
+            prePost[prePostCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            prePost[prePostCount].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            ++prePostCount;
+        }
+        ID3D12Resource* fwdDepthStencilRes = nullptr;
+        if (targets.opaqueDepth != nullptr && targets.opaqueDepth != handDepthRes) {
+            const D3D12_RESOURCE_DESC odd = targets.opaqueDepth->GetDesc();
+            if (odd.Width == targets.width && odd.Height == targets.height) {
+                fwdDepthStencilRes = targets.opaqueDepth;
+                prePost[prePostCount].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                prePost[prePostCount].Transition.pResource   = fwdDepthStencilRes;
+                prePost[prePostCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                prePost[prePostCount].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                ++prePostCount;
+            }
+        }
         if (prePostCount > 0u) { listC->ResourceBarrier(prePostCount, prePost); }
         if (mGlassCompositeCb && mRdOpaqueDepthCopy && mRdC7) {
-            D3D12_RESOURCE_BARRIER opqSrv{}; opqSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            opqSrv.Transition.pResource = mRdOpaqueDepthCopy.Get(); opqSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            opqSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; opqSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            listC->ResourceBarrier(1u, &opqSrv);
             abi::VibrantPtFrameResources glassRes = execRes; glassRes.colortex5 = hdrTarget; glassRes.colortex7 = mRdC7.Get(); glassRes.depthtex0 = hasTranslucentSplice ? targets.translucentDepth : mRdOpaqueDepthCopy.Get();
-            mGlassCompositeCb(listC, glassRes, targets.deferredHdr, mRdOpaqueDepthCopy.Get(), handDepthRes);
-            D3D12_RESOURCE_BARRIER pG[2]{};
-            pG[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; pG[0].UAV.pResource = hdrTarget;
-            pG[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; pG[1].Transition.pResource = mRdOpaqueDepthCopy.Get();
-            pG[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; pG[1].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            pG[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-            listC->ResourceBarrier(2u, pG);
+            mGlassCompositeCb(listC, glassRes, targets.deferredHdr, mRdOpaqueDepthCopy.Get(), handDepthRes, fwdDepthStencilRes);
+            D3D12_RESOURCE_BARRIER uavG{};
+            uavG.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uavG.UAV.pResource = hdrTarget;
+            listC->ResourceBarrier(1u, &uavG);
         }
         if (doTel) tel.WriteTimestamp(listC, telSlot, core::FrameTelemetry::kQ_PostGlass);
-        const uint32_t c67Beg = prePostCount;
-        prePost[prePostCount].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        prePost[prePostCount].Transition.pResource   = mRdC6.Get();
-        prePost[prePostCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        prePost[prePostCount].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        ++prePostCount;
-        prePost[prePostCount].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        prePost[prePostCount].Transition.pResource   = mRdC7.Get();
-        prePost[prePostCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        prePost[prePostCount].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        ++prePostCount;
-        if (mRdOpaqueDepthCopy) {
-            prePost[prePostCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; prePost[prePostCount].Transition.pResource = mRdOpaqueDepthCopy.Get(); prePost[prePostCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; prePost[prePostCount].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE; ++prePostCount;
-        }
-        listC->ResourceBarrier(prePostCount - c67Beg, prePost + c67Beg);
 
         if (finalPostReady) {
             BedrockLodOutputsV1 lodOutFwd{};
@@ -963,14 +962,32 @@ bool D3D12Runtime::RecordRdSpliceLists(
                 ba[26], ba[27], mStateTracker->SpecAlbedoResource(), targets.deferredHdr, handDepthRes, jitter,
                 targets.gbuf1Unorm8, mRdOpaqueDepthCopy.Get(),
                 lodOutFwd.hasValidOutput ? &lodOutFwd : nullptr,
-                mStateTracker->CurrVolumetricResource()
+                mStateTracker->CurrVolumetricResource(),
+                fwdDepthStencilRes ? fwdDepthStencilRes : mRdOpaqueDepthCopy.Get()
             );
         }
 
         for (uint32_t bi = 0u; bi < prePostCount; ++bi) {
             std::swap(prePost[bi].Transition.StateBefore, prePost[bi].Transition.StateAfter);
         }
-        listC->ResourceBarrier(prePostCount, prePost);
+        if (mRdC6 && mRdC7) {
+            // Restore mRdC6 & mRdC7 NON_PIXEL_SHADER_RESOURCE -> UNORDERED_ACCESS once at end of listC
+            prePost[prePostCount].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            prePost[prePostCount].Transition.pResource   = mRdC6.Get();
+            prePost[prePostCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            prePost[prePostCount].Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            ++prePostCount;
+            prePost[prePostCount].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            prePost[prePostCount].Transition.pResource   = mRdC7.Get();
+            prePost[prePostCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            prePost[prePostCount].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            prePost[prePostCount].Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            ++prePostCount;
+        }
+        if (prePostCount > 0u) {
+            listC->ResourceBarrier(prePostCount, prePost);
+        }
         if (doTel) {
             tel.WriteTimestamp(listC, telSlot, core::FrameTelemetry::kQ_PostFinalPost);
             tel.ResolveSlice(listC, telSlot, core::FrameTelemetry::kQ_CStart, 3u);

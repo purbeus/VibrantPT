@@ -22,6 +22,8 @@ Texture2D<float4> g_RdNormal           : register(t2);
 Texture2D<float>  g_RdTransDepth       : register(t3);
 Texture2D<float>  g_OpaqueDepthCopy    : register(t4);
 Texture3D<uint>   g_VoxelBlockIdTex    : register(t5);
+Texture2D<float>  g_OpaqueDepthUnused  : register(t6);
+Texture2D<uint2>  g_RdStencil          : register(t7);
 
 RWTexture2D<unorm float4> g_OutC6 : register(u0);
 RWTexture2D<float4>       g_OutC7 : register(u1);
@@ -77,19 +79,11 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     float2 ndc    = float2(currUv.x * 2.0 - 1.0, 1.0 - currUv.y * 2.0);
     float4 relH   = mul(float4(ndc, transD, 1.0), g_InvViewProj);
     float3 relP   = relH.xyz * ((abs(relH.w) > 1e-6) ? rcp(relH.w) : 1.0);
-    bool isWaterColor = (linearRoughness <= 0.28 && metalness < 0.15 &&
-                         ((worldN.y > 0.35 && linearAlbedo.b >= linearAlbedo.r * 0.72) ||
-                          (linearAlbedo.b >= linearAlbedo.r * 0.85 && linearAlbedo.b >= linearAlbedo.g * 0.65)));
-    // w71: Do NOT hijack first-person held items (e.g., held copper grates/stained glass from ItemInHandForwardPBR)
-    if (dot(relP, relP) < (0.35 * 0.35) && !isWaterColor) {
-        g_OutC6[px] = float4(0.0, 0.0, 0.0, 0.0);
-        g_OutC7[px] = float4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
     float3 worldPos = g_CameraPos.xyz + relP;
     float  maxRelAxis = max(abs(relP.x), max(abs(relP.y), abs(relP.z)));
     uint   blkClass   = 0u;
     bool   isGrate    = false;
+    bool   isWaterBlk = false;
     if (maxRelAxis < 116.0) {
         // w69: Step strictly INWARD along camera view ray (+inDir), -worldN, and -Y so +X/+Y/+Z faces (coord == b + 1.000)
         // never overshoot into adjacent air and fall through to translucent glass classification.
@@ -102,31 +96,36 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         uint cTop = (inDir.y < -0.10 || worldN.y > 0.25)
             ? g_VoxelBlockIdTex.Load(int4(int3(uint3(int3(floor(worldPos - float3(0.0, 0.08, 0.0)))) & 255u), 0))
             : 0u;
-        isGrate  = (cIn0 == 28u || cIn1 == 28u || cIn2 == 28u || cN1 == 28u || cN2 == 28u || cTop == 28u);
-        blkClass = (cN1 != 0u) ? cN1 : ((cIn0 != 0u) ? cIn0 : ((cIn1 != 0u) ? cIn1 : cN2));
+        isGrate    = (cIn0 == 28u || cIn1 == 28u || cIn2 == 28u || cN1 == 28u || cN2 == 28u || cTop == 28u);
+        blkClass   = (cN1 != 0u) ? cN1 : ((cIn0 != 0u) ? cIn0 : ((cIn1 != 0u) ? cIn1 : cN2));
+        isWaterBlk = (blkClass == 2u || cIn0 == 2u || cTop == 2u);
     }
-    // w70: Copper grates (28) / spawners / vaults / metallic blend cutouts get dedicated opaque metal classId=0.40
-    // (shades as full-alpha opaque DXR metal in translucent_composite & suppresses Mojang's pink RenderChunkForwardPBR overlay!).
+    // Exact hardware WaterPrepass S8 stencil bit 0 (live verified: S8=1 on every water pixel, 0 elsewhere!)
+    bool isNativeWaterStencil = ((g_RdStencil.Load(int3(px, 0)).g & 0x01u) != 0u);
+    // Copper grates (28) / spawners / vaults / metallic blend cutouts get dedicated opaque metal classId=0.40
     float classId   = 0.75; // Default: glass / ice
     float alpha     = 0.45;
-    if (isGrate || blkClass == 28u || (metalness >= 0.35 && emissive <= 0.35)) {
+    if (isGrate || blkClass == 28u || (metalness >= 0.35 && emissive <= 0.35 && !isWaterBlk && !isNativeWaterStencil)) {
         classId = 0.40;
-        alpha   = max(linearRoughness, 0.14); // carry MERS roughness inside 0.14..1.0 for copper patina shading
+        alpha   = max(linearRoughness, 0.14);
+    } else if (isNativeWaterStencil || blkClass == 2u) {
+        classId = 0.25; // Water (authoritative hardware S8==1 stencil + voxel class; works on swamp/murky/warm/distant water!)
+        alpha   = 0.25;
+    } else if (blkClass == 4u) {
+        classId = 1.0;  // Nether Portal (authoritative voxel class)
+        alpha   = 0.75;
     } else if (blkClass == 53u) {
         classId = 0.52; // Slime / honey gel
         alpha   = 0.76;
     } else if (blkClass == 52u) {
-        classId = 0.68; // Tinted glass (smoked darkened glass in (0.62, 0.85))
+        classId = 0.68; // Tinted glass
         alpha   = 0.72;
-    } else if (blkClass == 25u) {
-        classId = 0.75; // w83: Beacon outer glass shell -> crystal clear so glowing inner star core shines cleanly
+    } else if (blkClass == 61u) {
+        classId = 0.75; // Beacon outer glass shell
         alpha   = 0.08;
-    } else if (emissive > 0.35) {
-        classId = 1.0; // Portal
+    } else if (blkClass == 0u && emissive > 0.35) {
+        classId = 1.0; // Distant portal fallback beyond voxel grid
         alpha   = 0.75;
-    } else if (isWaterColor) {
-        classId = 0.25; // Water
-        alpha   = 0.25;
     }
 
     g_OutC6[px] = float4(linearAlbedo, alpha);

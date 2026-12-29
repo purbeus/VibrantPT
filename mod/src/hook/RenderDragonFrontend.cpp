@@ -45,7 +45,7 @@ thread_local uintptr_t                  tl_OrigPso     = 0u;
 thread_local uint8_t                    tl_OmSkip      = 0u;
 thread_local uint8_t                    tl_PsoSkip     = 0u;
 thread_local uint8_t                    tl_IsOpaqueMrt = 0u;
-ID3D12GraphicsCommandList*              g_HandForwardCmdList = nullptr;
+std::atomic<ID3D12GraphicsCommandList*> g_HandForwardCmdList{ nullptr };
 std::unordered_set<std::string>         g_SkipMatDigests;
 std::unordered_set<std::string>         g_ActorPrepassDigests;
 std::unordered_set<std::string>         g_WaterPrepassDigests;
@@ -54,6 +54,12 @@ std::unordered_set<std::string>         g_NeutralVolumeDigests;
 std::unordered_set<std::string>         g_NeutralExposureDigests;
 std::unordered_set<std::string>         g_KeepUiDigests;
 std::unordered_set<std::string>         g_SelOutlineDigests;
+std::unordered_set<std::string>         g_MeshFallbackPrepassDigests;
+std::unordered_set<std::string>         g_FwdBannerDigests;
+std::unordered_set<std::string>         g_FwdSignDigests;
+std::unordered_set<std::string>         g_FwdChunkDigests;
+std::unordered_set<std::string>         g_FwdActorDigests;
+std::unordered_set<std::string>         g_FwdParticleDigests;
 std::atomic<bool>                       g_SkipDigestsLoaded{ false };
 bool IsComputeDxbc(const uint8_t* b, size_t len) noexcept {
     if (b == nullptr || len < 36u) return false;
@@ -152,6 +158,14 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
         const bool isSelMat  = (fn == "BlockSelectionOutline.material.bin" || fn == "BlockOutlineSelection.material.bin" ||
                                 fn == "BlockSelectionOverlay.material.bin" || fn == "BlockSelectionOverlayBlockEntity.material.bin" ||
                                 fn == "CameraAimAssistHighlight.material.bin");
+        const bool isMeshFbPre  = (fn == "MeshFallbackPrepass.material.bin");
+        const bool isFwdBanner  = (fn == "ActorBannerForwardPBR.material.bin");
+        const bool isFwdSign    = (fn == "GlowInkSignForwardPBR.material.bin" || fn == "MeshFallbackForwardPBR.material.bin");
+        const bool isFwdChunk   = (fn == "RenderChunkForwardPBR.material.bin");
+        const bool isFwdActor   = (fn == "ActorForwardPBR.material.bin" || fn == "ActorMultiTextureForwardPBR.material.bin" ||
+                                   fn == "ActorPatternForwardPBR.material.bin" || fn == "ActorTintForwardPBR.material.bin" ||
+                                   fn == "ActorGlintForwardPBR.material.bin" || fn == "ActorPatternGlintForwardPBR.material.bin");
+        const bool isFwdPart    = (fn == "ParticleForwardPBR.material.bin");
         std::ifstream mf(ent.path(), std::ios::binary); if (!mf.is_open()) continue;
         std::vector<uint8_t> buf((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
         for (size_t o = 0u; o + 32u <= buf.size(); ++o) {
@@ -176,6 +190,12 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                             }
                         }
                         if (isUiKeep) g_KeepUiDigests.insert(d);
+                        if (isMeshFbPre) g_MeshFallbackPrepassDigests.insert(d);
+                        if (isFwdBanner) g_FwdBannerDigests.insert(d);
+                        if (isFwdSign)   g_FwdSignDigests.insert(d);
+                        if (isFwdChunk)  g_FwdChunkDigests.insert(d);
+                        if (isFwdActor)  g_FwdActorDigests.insert(d);
+                        if (isFwdPart)   g_FwdParticleDigests.insert(d);
                         if (isSkip) skipCand.insert(d); else keepUsed.insert(d);
                         if (isWater) waterCand.insert(d); else nonWaterUsed.insert(d);
                         if (isSelMat) selCand.insert(d); else nonSelUsed.insert(d);
@@ -250,6 +270,64 @@ bool IsSelectionOutlineShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADE
     if (vs.pShaderBytecode && vs.BytecodeLength >= 32u) { const auto h = ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength); if (kSelDigests.count(h) || g_SelOutlineDigests.count(h)) return true; }
     if (ps.pShaderBytecode && ps.BytecodeLength >= 32u) { const auto h = ExtractDxbcHex16(ps.pShaderBytecode, ps.BytecodeLength); if (kSelDigests.count(h) || g_SelOutlineDigests.count(h)) return true; }
     return false;
+}
+// Phase 2 hardware S8 stencil bitmask tagging (zero extra RTs/VRAM/draws, 100% PSO-exact):
+//   0x01 = WaterPrepass (native Mojang stencil; write mask narrowed to 0x01 so it preserves 0x80)
+//   0x02 = ActorBannerForwardPBR (banner cloth + patterns)
+//   0x04 = GlowInkSignForwardPBR / MeshFallbackForwardPBR (signs)
+//   0x08 = RenderChunkForwardPBR (stained glass / Nether portals / rails)
+//   0x10 = ActorForwardPBR 1-RT translucent (beacon outer sheath / translucent mobs)
+//   0x20 = ParticleForwardPBR (fireflies / embers / smoke / rain)
+//   0x40 = SelectionOutline LINE PSO
+//   0x80 = MeshFallbackPrepass 3-RT opaque prepass (beacon beam inner core)
+uint8_t ResolveHardwareStencilTagMask(
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+    bool                                      isSelectionOutline,
+    bool                                      isWaterPrepass,
+    bool&                                     outOnlyNarrowWriteMask
+) noexcept {
+    outOnlyNarrowWriteMask = false;
+    if (desc == nullptr) return 0u;
+    const bool hasD24S8 = (desc->DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                           desc->DSVFormat == DXGI_FORMAT_R24G8_TYPELESS ||
+                           desc->DSVFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+    if (!hasD24S8) return 0u;
+
+    // 1. WaterPrepass 0-RT stencil stamp pass -> narrow StencilWriteMask from 0xFF to 0x01 so bit 7 (0x80) survives
+    if (isWaterPrepass && desc->NumRenderTargets == 0u && desc->DepthStencilState.StencilEnable != FALSE) {
+        outOnlyNarrowWriteMask = true;
+        return 0x01u;
+    }
+
+    // All other tagging classes require original PSO to have StencilEnable == FALSE so we never disrupt Mojang stencil logic
+    if (desc->DepthStencilState.StencilEnable != FALSE) return 0u;
+
+    if (isSelectionOutline && desc->NumRenderTargets >= 1u &&
+        (desc->RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT || desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+        return 0x40u;
+    }
+
+    const std::string psHex = (desc->PS.pShaderBytecode && desc->PS.BytecodeLength >= 32u)
+        ? ExtractDxbcHex16(desc->PS.pShaderBytecode, desc->PS.BytecodeLength) : std::string{};
+    if (psHex.empty()) return 0u;
+
+    // 2. Opaque 3-RT Prepass: MeshFallbackPrepass (Beacon beam inner core) -> 0x80
+    if (desc->NumRenderTargets == 3u && desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_UINT) {
+        if (g_MeshFallbackPrepassDigests.count(psHex) > 0u) {
+            return 0x80u;
+        }
+        return 0u;
+    }
+
+    // 3. 1-RT Forward PBR (R11G11B10_FLOAT + D24S8): strictly excludes 2-RT first-person hand!
+    if (desc->NumRenderTargets == 1u && desc->RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT) {
+        if (g_FwdBannerDigests.count(psHex) > 0u)   return 0x02u;
+        if (g_FwdSignDigests.count(psHex) > 0u)     return 0x04u;
+        if (g_FwdChunkDigests.count(psHex) > 0u)    return 0x08u;
+        if (g_FwdParticleDigests.count(psHex) > 0u) return 0x20u;
+        if (g_FwdActorDigests.count(psHex) > 0u)    return 0x10u;
+    }
+    return 0u;
 }
 struct FeSubobjLayout {
     size_t innerOff  = 0u;
@@ -433,6 +511,29 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
     }
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> selCompPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> tagCompPso;
+    bool tagNeedsRefFF = false;
+    bool onlyNarrowWriteMask = false;
+    const uint8_t stencilTagMask = (device != nullptr && cls != PsoClass::ExactSkip && cls != PsoClass::ShadowMap &&
+                                    cls != PsoClass::DeadVvPost && cls != PsoClass::UiKeep)
+        ? ResolveHardwareStencilTagMask(desc, cls == PsoClass::SelectionOutline, cls == PsoClass::WaterPrepass, onlyNarrowWriteMask)
+        : 0u;
+
+    auto patchDepthStencil = [&](D3D12_DEPTH_STENCIL_DESC& ds) noexcept {
+        if (onlyNarrowWriteMask) {
+            ds.StencilWriteMask = stencilTagMask;
+        } else {
+            ds.StencilEnable                  = TRUE;
+            ds.StencilReadMask                = 0xFFu;
+            ds.StencilWriteMask               = stencilTagMask;
+            ds.FrontFace.StencilFailOp        = D3D12_STENCIL_OP_KEEP;
+            ds.FrontFace.StencilDepthFailOp   = D3D12_STENCIL_OP_KEEP;
+            ds.FrontFace.StencilPassOp        = D3D12_STENCIL_OP_REPLACE;
+            ds.FrontFace.StencilFunc          = D3D12_COMPARISON_FUNC_ALWAYS;
+            ds.BackFace                       = ds.FrontFace;
+        }
+    };
+
     if (cls == PsoClass::SelectionOutline && device != nullptr) {
         static std::atomic<uint32_t> sSelSeenCnt{ 0u };
         if (sSelSeenCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) {
@@ -440,10 +541,12 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
             D3D12Runtime::LogInfoLine(sb); D3D12Runtime::LogCalibrationLine(sb);
         }
     }
-    if (cls == PsoClass::SelectionOutline && device != nullptr && desc->NumRenderTargets >= 1u &&
-        (desc->RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT || desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+    const bool wantSelOverride = (cls == PsoClass::SelectionOutline && device != nullptr && desc->NumRenderTargets >= 1u &&
+        (desc->RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT || desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_FLOAT));
+    if ((wantSelOverride || stencilTagMask != 0u) && device != nullptr) {
         const D3D12_SHADER_BYTECODE newPs{ kRdSelectionOutlinePsDXIL, sizeof(kRdSelectionOutlinePsDXIL) };
         HRESULT hr = E_FAIL;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> builtComp;
         if (streamDesc != nullptr && streamDesc->pPipelineStateSubobjectStream != nullptr && streamDesc->SizeInBytes >= 8u) {
             Microsoft::WRL::ComPtr<ID3D12Device2> dev2;
             if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2 != nullptr) {
@@ -451,65 +554,162 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
                     static_cast<const uint8_t*>(streamDesc->pPipelineStateSubobjectStream),
                     static_cast<const uint8_t*>(streamDesc->pPipelineStateSubobjectStream) + streamDesc->SizeInBytes
                 );
-                bool patchedPs = false;
+                bool patchedPs = !wantSelOverride;
+                bool patchedDs = (stencilTagMask == 0u);
                 size_t off = 0u;
                 while (off + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= streamCopy.size()) {
                     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE st{};
                     std::memcpy(&st, streamCopy.data() + off, sizeof(st));
                     const FeSubobjLayout lay = GetFeSubobjLayout(st);
                     if (lay.stride == 0u || off + lay.innerOff + lay.innerSize > streamCopy.size()) break;
-                    if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) {
+                    if (wantSelOverride && st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) {
                         std::memcpy(streamCopy.data() + off + lay.innerOff, &newPs, sizeof(newPs));
                         patchedPs = true;
-                    } else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
+                    } else if (wantSelOverride && st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
                         D3D12_BLEND_DESC bd{};
                         std::memcpy(&bd, streamCopy.data() + off + lay.innerOff, sizeof(bd));
                         bd.RenderTarget[0].BlendEnable           = FALSE;
                         bd.RenderTarget[0].LogicOpEnable         = FALSE;
                         bd.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
                         std::memcpy(streamCopy.data() + off + lay.innerOff, &bd, sizeof(bd));
+                    } else if (stencilTagMask != 0u && st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL) {
+                        D3D12_DEPTH_STENCIL_DESC ds{};
+                        std::memcpy(&ds, streamCopy.data() + off + lay.innerOff, sizeof(ds));
+                        patchDepthStencil(ds);
+                        std::memcpy(streamCopy.data() + off + lay.innerOff, &ds, sizeof(ds));
+                        patchedDs = true;
+                    } else if (stencilTagMask != 0u && st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1) {
+                        D3D12_DEPTH_STENCIL_DESC1 ds1{};
+                        std::memcpy(&ds1, streamCopy.data() + off + lay.innerOff, sizeof(ds1));
+                        D3D12_DEPTH_STENCIL_DESC tmp{};
+                        tmp.DepthEnable = ds1.DepthEnable; tmp.DepthWriteMask = ds1.DepthWriteMask; tmp.DepthFunc = ds1.DepthFunc;
+                        tmp.StencilEnable = ds1.StencilEnable; tmp.StencilReadMask = ds1.StencilReadMask; tmp.StencilWriteMask = ds1.StencilWriteMask;
+                        tmp.FrontFace = ds1.FrontFace; tmp.BackFace = ds1.BackFace;
+                        patchDepthStencil(tmp);
+                        ds1.StencilEnable = tmp.StencilEnable; ds1.StencilReadMask = tmp.StencilReadMask; ds1.StencilWriteMask = tmp.StencilWriteMask;
+                        ds1.FrontFace = tmp.FrontFace; ds1.BackFace = tmp.BackFace;
+                        std::memcpy(streamCopy.data() + off + lay.innerOff, &ds1, sizeof(ds1));
+                        patchedDs = true;
+                    } else if (stencilTagMask != 0u && st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2) {
+                        D3D12_DEPTH_STENCIL_DESC2 ds2{};
+                        std::memcpy(&ds2, streamCopy.data() + off + lay.innerOff, sizeof(ds2));
+                        if (onlyNarrowWriteMask) {
+                            ds2.FrontFace.StencilWriteMask = stencilTagMask;
+                            ds2.BackFace.StencilWriteMask  = stencilTagMask;
+                        } else {
+                            ds2.StencilEnable                    = TRUE;
+                            ds2.FrontFace.StencilFailOp          = D3D12_STENCIL_OP_KEEP;
+                            ds2.FrontFace.StencilDepthFailOp     = D3D12_STENCIL_OP_KEEP;
+                            ds2.FrontFace.StencilPassOp          = D3D12_STENCIL_OP_REPLACE;
+                            ds2.FrontFace.StencilFunc            = D3D12_COMPARISON_FUNC_ALWAYS;
+                            ds2.FrontFace.StencilReadMask        = 0xFFu;
+                            ds2.FrontFace.StencilWriteMask       = stencilTagMask;
+                            ds2.BackFace                         = ds2.FrontFace;
+                        }
+                        std::memcpy(streamCopy.data() + off + lay.innerOff, &ds2, sizeof(ds2));
+                        patchedDs = true;
                     }
                     off += lay.stride;
                 }
-                if (patchedPs) {
+                if (stencilTagMask != 0u && !patchedDs) {
+                    struct alignas(void*) DsSubobj {
+                        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+                        D3D12_DEPTH_STENCIL_DESC            inner;
+                    } sub{};
+                    sub.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL;
+                    sub.inner.DepthEnable    = TRUE;
+                    sub.inner.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                    sub.inner.DepthFunc      = D3D12_COMPARISON_FUNC_LESS;
+                    patchDepthStencil(sub.inner);
+                    const size_t padLen = (streamCopy.size() + alignof(void*) - 1u) & ~(alignof(void*) - 1u);
+                    streamCopy.resize(padLen + sizeof(sub), 0u);
+                    std::memcpy(streamCopy.data() + padLen, &sub, sizeof(sub));
+                    patchedDs = true;
+                }
+                if (patchedPs && patchedDs) {
                     D3D12_PIPELINE_STATE_STREAM_DESC modStream{};
                     modStream.SizeInBytes                   = streamCopy.size();
                     modStream.pPipelineStateSubobjectStream = streamCopy.data();
                     tl_CreatingSelPso = true;
-                    hr = dev2->CreatePipelineState(&modStream, IID_PPV_ARGS(&selCompPso));
+                    hr = dev2->CreatePipelineState(&modStream, IID_PPV_ARGS(&builtComp));
                     tl_CreatingSelPso = false;
                 }
             }
         } else if (desc->pRootSignature != nullptr) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = *desc;
-            gd.PS = newPs;
-            gd.BlendState.RenderTarget[0].BlendEnable           = FALSE;
-            gd.BlendState.RenderTarget[0].LogicOpEnable         = FALSE;
-            gd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            if (wantSelOverride) {
+                gd.PS = newPs;
+                gd.BlendState.RenderTarget[0].BlendEnable           = FALSE;
+                gd.BlendState.RenderTarget[0].LogicOpEnable         = FALSE;
+                gd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            }
+            if (stencilTagMask != 0u) {
+                patchDepthStencil(gd.DepthStencilState);
+            }
             gd.CachedPSO = {};
             tl_CreatingSelPso = true;
-            hr = device->CreateGraphicsPipelineState(&gd, IID_PPV_ARGS(&selCompPso));
+            hr = device->CreateGraphicsPipelineState(&gd, IID_PPV_ARGS(&builtComp));
             tl_CreatingSelPso = false;
         }
-        if (FAILED(hr)) selCompPso.Reset();
-        static std::atomic<uint32_t> sSelLogCnt{ 0u };
-        if (sSelLogCnt.fetch_add(1u, std::memory_order_relaxed) < 4u) {
-            char sbuf[224]{};
-            std::snprintf(sbuf, sizeof(sbuf), "[RD_SEL_PSO] via=%s orig=%p comp=%p rtv0=%u dsv=%u hr=0x%08X",
-                (streamDesc != nullptr) ? "stream" : "gfxDesc", static_cast<void*>(pso), static_cast<void*>(selCompPso.Get()),
-                static_cast<unsigned>(desc->RTVFormats[0]), static_cast<unsigned>(desc->DSVFormat), static_cast<unsigned>(hr));
-            D3D12Runtime::LogInfoLine(sbuf);
-            D3D12Runtime::LogCalibrationLine(sbuf);
+        if (SUCCEEDED(hr) && builtComp != nullptr) {
+            if (wantSelOverride) selCompPso = builtComp;
+            if (stencilTagMask != 0u) {
+                tagCompPso    = builtComp;
+                tagNeedsRefFF = !onlyNarrowWriteMask;
+            }
+        }
+        if (wantSelOverride) {
+            static std::atomic<uint32_t> sSelLogCnt{ 0u };
+            if (sSelLogCnt.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+                char sbuf[224]{};
+                std::snprintf(sbuf, sizeof(sbuf), "[RD_SEL_PSO] via=%s orig=%p comp=%p rtv0=%u dsv=%u mask=0x%02X hr=0x%08X",
+                    (streamDesc != nullptr) ? "stream" : "gfxDesc", static_cast<void*>(pso), static_cast<void*>(selCompPso.Get()),
+                    static_cast<unsigned>(desc->RTVFormats[0]), static_cast<unsigned>(desc->DSVFormat),
+                    static_cast<unsigned>(stencilTagMask), static_cast<unsigned>(hr));
+                D3D12Runtime::LogInfoLine(sbuf);
+                D3D12Runtime::LogCalibrationLine(sbuf);
+            }
+        } else if (stencilTagMask != 0u) {
+            static std::atomic<uint32_t> sTagLogCnt{ 0u };
+            if (sTagLogCnt.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+                char tbuf[224]{};
+                std::snprintf(tbuf, sizeof(tbuf), "[RD_TAG_PSO] orig=%p comp=%p nRT=%u mask=0x%02X narrow=%d hr=0x%08X",
+                    static_cast<void*>(pso), static_cast<void*>(tagCompPso.Get()),
+                    static_cast<unsigned>(desc->NumRenderTargets), static_cast<unsigned>(stencilTagMask),
+                    onlyNarrowWriteMask ? 1 : 0, static_cast<unsigned>(hr));
+                D3D12Runtime::LogInfoLine(tbuf);
+            }
         }
     }
-    if (cls != PsoClass::Unknown) {
+    {
         std::unique_lock<std::shared_mutex> lk(mPsoMutex);
-        mPsoClasses[pso] = cls;
-        if (selCompPso != nullptr) {
-            mSelectionPsoMap[pso] = std::move(selCompPso);
+        if (cls != PsoClass::Unknown) {
+            mPsoClasses[pso] = cls;
+            if (selCompPso != nullptr) {
+                mSelectionPsoMap[pso] = selCompPso;
+            } else {
+                mSelectionPsoMap.erase(pso);
+            }
+            if (tagCompPso != nullptr) {
+                mCompanionPsoMap[pso] = CompanionPsoEntry{ std::move(tagCompPso), tagNeedsRefFF, stencilTagMask };
+            } else if (selCompPso != nullptr) {
+                mCompanionPsoMap[pso] = CompanionPsoEntry{ selCompPso, false, 0u };
+            } else {
+                mCompanionPsoMap.erase(pso);
+            }
+            mNeutralPsoMap.erase(pso);
+            mPsoMapVersion.fetch_add(1ull, std::memory_order_release);
+            mClassifiedGfxPsos.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            // Evict any stale classification if D3D12 reused a previously destroyed PSO pointer
+            bool erased = (mPsoClasses.erase(pso) > 0u);
+            erased |= (mSelectionPsoMap.erase(pso) > 0u);
+            erased |= (mCompanionPsoMap.erase(pso) > 0u);
+            erased |= (mNeutralPsoMap.erase(pso) > 0u);
+            if (erased) {
+                mPsoMapVersion.fetch_add(1ull, std::memory_order_release);
+            }
         }
-        mPsoMapVersion.fetch_add(1ull, std::memory_order_release);
-        mClassifiedGfxPsos.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
@@ -519,7 +719,17 @@ void RenderDragonFrontend::OnCreateComputePipelineState(ID3D12Device* device, co
     if (tl_CreatingNeutralPso || !mEnabled || desc == nullptr || pso == nullptr) return;
     EnsureSkipMaterialDigestsLoaded();
     const uint8_t clsCode = ClassifySkipComputeShader(desc->CS);
-    if (clsCode == 0u) return; // Spare Mip/FSR1/UI/atlas compute shaders across resize
+    if (clsCode == 0u) {
+        std::unique_lock<std::shared_mutex> lk(mPsoMutex);
+        bool erased = (mPsoClasses.erase(pso) > 0u);
+        erased |= (mNeutralPsoMap.erase(pso) > 0u);
+        erased |= (mSelectionPsoMap.erase(pso) > 0u);
+        erased |= (mCompanionPsoMap.erase(pso) > 0u);
+        if (erased) {
+            mPsoMapVersion.fetch_add(1ull, std::memory_order_release);
+        }
+        return; // Spare Mip/FSR1/UI/atlas compute shaders across resize
+    }
     const PsoClass cls = (clsCode == 2u) ? PsoClass::VvNeutralVolume
                        : (clsCode == 3u) ? PsoClass::VvNeutralExposure
                        : PsoClass::VvCompute;
@@ -571,6 +781,8 @@ void RenderDragonFrontend::OnCreatePipelineStateStream(ID3D12Device* device, con
     if (!mEnabled || desc == nullptr || desc->pPipelineStateSubobjectStream == nullptr || desc->SizeInBytes < 8u || pso == nullptr) return;
     D3D12_SHADER_BYTECODE vs{}, ps{}, cs{}; bool isCs = false; D3D12_RT_FORMAT_ARRAY rta{}; DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
     D3D12_INPUT_LAYOUT_DESC il{}; ID3D12RootSignature* rootSig = nullptr; UINT nodeMask = 0u;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE topo = D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
+    D3D12_DEPTH_STENCIL_DESC dsState{};
     const auto* cur = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream); const auto* end = cur + desc->SizeInBytes;
     while (cur + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= end) {
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE st{}; std::memcpy(&st, cur, sizeof(st));
@@ -584,8 +796,20 @@ void RenderDragonFrontend::OnCreatePipelineStateStream(ID3D12Device* device, con
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) std::memcpy(&ps, pay, lay.innerSize);
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) { std::memcpy(&cs, pay, lay.innerSize); isCs = true; }
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) std::memcpy(&il, pay, lay.innerSize);
+        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) std::memcpy(&topo, pay, lay.innerSize);
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) std::memcpy(&rta, pay, lay.innerSize);
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) std::memcpy(&dsv, pay, lay.innerSize);
+        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL) std::memcpy(&dsState, pay, sizeof(dsState));
+        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1) {
+            D3D12_DEPTH_STENCIL_DESC1 d1{}; std::memcpy(&d1, pay, sizeof(d1));
+            dsState.DepthEnable = d1.DepthEnable; dsState.DepthWriteMask = d1.DepthWriteMask; dsState.DepthFunc = d1.DepthFunc;
+            dsState.StencilEnable = d1.StencilEnable; dsState.StencilReadMask = d1.StencilReadMask; dsState.StencilWriteMask = d1.StencilWriteMask;
+            dsState.FrontFace = d1.FrontFace; dsState.BackFace = d1.BackFace;
+        } else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2) {
+            D3D12_DEPTH_STENCIL_DESC2 d2{}; std::memcpy(&d2, pay, sizeof(d2));
+            dsState.DepthEnable = d2.DepthEnable; dsState.DepthWriteMask = d2.DepthWriteMask; dsState.DepthFunc = d2.DepthFunc;
+            dsState.StencilEnable = d2.StencilEnable; dsState.StencilReadMask = d2.FrontFace.StencilReadMask; dsState.StencilWriteMask = d2.FrontFace.StencilWriteMask;
+        }
         cur += lay.stride;
     }
     if (isCs) {
@@ -597,6 +821,8 @@ void RenderDragonFrontend::OnCreatePipelineStateStream(ID3D12Device* device, con
         return;
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC synth{}; synth.pRootSignature = rootSig; synth.VS = vs; synth.PS = ps; synth.InputLayout = il;
+    synth.PrimitiveTopologyType = topo;
+    synth.DepthStencilState     = dsState;
     synth.NumRenderTargets = (rta.NumRenderTargets <= 8u) ? rta.NumRenderTargets : 8u;
     for (UINT i = 0u; i < synth.NumRenderTargets; ++i) synth.RTVFormats[i] = rta.RTFormats[i];
     synth.DSVFormat = dsv; OnCreateGraphicsPipelineState(device, &synth, pso, desc);
@@ -719,10 +945,9 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                     ID3D12Resource* r = rtvs[ri];
                     if (r == nullptr) { allDeadVv = false; continue; }
                     const D3D12_RESOURCE_DESC rd = r->GetDesc();
-                    const bool isSmallNoDsv = ((rd.Width < 320u || rd.Height < 180u) && (dsv == nullptr));
-                    const bool isSquareProbe = ((rd.Width == rd.Height && rd.Width <= 256u) || (rd.DepthOrArraySize >= 6u) || isSmallNoDsv);
+                    const bool isSquareProbe = ((rd.Width == rd.Height && rd.Width <= 256u) || (rd.DepthOrArraySize >= 6u));
                     if (isSquareProbe) {
-                        // w40-B2: Spare square/cubemap SkyProbe & IBL targets (128x128), while reclaiming 240x135 R16G16F & bloom mips!
+                        // Spare square/cubemap SkyProbe & IBL targets (128x128), while reclaiming 240x135 R16G16F & bloom mips!
                         hasSmallProbeRt = true;
                         allDeadVv = false;
                         break;
@@ -821,9 +1046,9 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                 // w49/w77: Full per-frame target/latch reset on resolution change so all MRTs + forward/hand
                 // latches re-lock cleanly at the new size in the very same frame without stale pointers.
                 mTargets                   = {};
-                g_HandForwardCmdList       = nullptr;
+                g_HandForwardCmdList.store(nullptr, std::memory_order_relaxed);
                 mOpaqueDsvLockedThisFrame  = false;
-                mDepthRolesLockedByBarrier = false; mAtomDepthRolesLocked.store(false, std::memory_order_relaxed); mAtomOpaqueDepth.store(nullptr, std::memory_order_relaxed); mAtomTranslucentDepth.store(nullptr, std::memory_order_relaxed); mAtomGbuf0.store(nullptr, std::memory_order_relaxed); mAtomPreHudLdr.store(nullptr, std::memory_order_relaxed); mAtomDeferredHdr.store(nullptr, std::memory_order_relaxed);
+                mDepthRolesLockedByBarrier = false; mAtomDepthRolesLocked.store(false, std::memory_order_relaxed); mAtomOpaqueDepth.store(nullptr, std::memory_order_relaxed); mAtomTranslucentDepth.store(nullptr, std::memory_order_relaxed); mAtomGbuf0.store(nullptr, std::memory_order_relaxed); mAtomGbuf1.store(nullptr, std::memory_order_relaxed); mAtomPreHudLdr.store(nullptr, std::memory_order_relaxed); mAtomDeferredHdr.store(nullptr, std::memory_order_relaxed);
                 mGbufDoneCmdLists.clear();
                 mSsrCompositeCmdLists.clear();
                 mForwardBeginCmdLists.clear();
@@ -848,6 +1073,7 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
             mTargets.gbuf1Unorm8 = rtvs[1];
             mTargets.gbuf2Fp16   = rtvs[2];
             mAtomGbuf0.store(rtvs[0], std::memory_order_relaxed);
+            mAtomGbuf1.store(rtvs[1], std::memory_order_relaxed);
             mTargets.width       = gW;
             mTargets.height      = gH;
             const D3D12_RESOURCE_DESC dsvDesc = dsv->GetDesc();
@@ -885,6 +1111,10 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                     tl_OmSkip      = e->omSkip.load(std::memory_order_relaxed);
                     tl_PsoSkip     = e->psoSkip.load(std::memory_order_relaxed);
                     tl_OrigPso     = e->origPso.load(std::memory_order_relaxed);
+                    if (isMainOpaque && tl_PsoSkip == static_cast<uint8_t>(PsoClass::ActorPrepass) &&
+                        mTargets.firstActorPrepassCmdList == nullptr) {
+                        mTargets.firstActorPrepassCmdList = cmdList;
+                    }
                 }
             }
             return;
@@ -917,8 +1147,8 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
         dsv != nullptr && dsv != mTargets.opaqueDepth && dsv != mTargets.translucentDepth) {
         const D3D12_RESOURCE_DESC dd = dsv->GetDesc();
         if (dd.Width == mTargets.width && dd.Height == mTargets.height) {
-            mTargets.handDepth   = dsv;
-            g_HandForwardCmdList = cmdList;
+            mTargets.handDepth = dsv;
+            g_HandForwardCmdList.store(cmdList, std::memory_order_relaxed);
         }
     }
 
@@ -957,7 +1187,7 @@ void RenderDragonFrontend::OnResourceBarrier(
         return;
     }
     if (auto* e = FindOrInsertCmdEntry(cmdList)) e->hasBarrierOrDispatch.store(1u, std::memory_order_relaxed);
-    const bool isWatched = (res == mAtomGbuf0.load(std::memory_order_relaxed)) || (res == mAtomPreHudLdr.load(std::memory_order_relaxed)) || (res == mAtomDeferredHdr.load(std::memory_order_relaxed)) || (res == mAtomOpaqueDepth.load(std::memory_order_relaxed)) || (res == mAtomTranslucentDepth.load(std::memory_order_relaxed));
+    const bool isWatched = (res == mAtomGbuf0.load(std::memory_order_relaxed)) || (res == mAtomGbuf1.load(std::memory_order_relaxed)) || (res == mAtomPreHudLdr.load(std::memory_order_relaxed)) || (res == mAtomDeferredHdr.load(std::memory_order_relaxed)) || (res == mAtomOpaqueDepth.load(std::memory_order_relaxed)) || (res == mAtomTranslucentDepth.load(std::memory_order_relaxed));
     const bool mayLockD = !mAtomDepthRolesLocked.load(std::memory_order_relaxed) && ((((beforeState & D3D12_RESOURCE_STATE_DEPTH_WRITE) != 0) && ((afterState & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0)) || ((afterState & D3D12_RESOURCE_STATE_COPY_DEST) != 0));
     if (!isWatched && !mayLockD) return;
     std::lock_guard<std::mutex> lock(mMutex);
@@ -1016,8 +1246,9 @@ void RenderDragonFrontend::OnResourceBarrier(
             // so worker-thread recording order never drops World Forward (banners, cauldron water, firefly particles, portals, hand).
             mForwardEndCmdLists[cmdList] = static_cast<uint32_t>(afterState);
             if (cmdList == mTargets.selectionOutlineCmdList) mTargets.selectionOutlineEndAfterState = static_cast<uint32_t>(afterState);
-            if (cmdList == g_HandForwardCmdList || mTargets.forwardEndCmdList == nullptr ||
-                (mTargets.forwardEndCmdList != g_HandForwardCmdList && afterState != kForwardPreState)) {
+            auto* handCmd = g_HandForwardCmdList.load(std::memory_order_relaxed);
+            if (cmdList == handCmd || mTargets.forwardEndCmdList == nullptr ||
+                (mTargets.forwardEndCmdList != handCmd && afterState != kForwardPreState)) {
                 mTargets.forwardEndCmdList    = cmdList;
                 mTargets.forwardEndAfterState = static_cast<uint32_t>(afterState);
             }
@@ -1124,6 +1355,12 @@ bool RenderDragonFrontend::IsCommandListActorPrepassOnOpaque(ID3D12GraphicsComma
     return (e != nullptr) && (e->isOpaqueMrt.load(std::memory_order_relaxed) != 0u) && (e->psoSkip.load(std::memory_order_relaxed) == static_cast<uint8_t>(PsoClass::ActorPrepass));
 }
 
+bool RenderDragonFrontend::IsCommandListMeshFallbackPrepass(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mMeshFallbackCmdLists.find(cmdList) != mMeshFallbackCmdLists.end();
+}
+
 bool RenderDragonFrontend::IsCommandListSelectionOutline(ID3D12GraphicsCommandList* cmdList) const noexcept {
     if (!mEnabled || cmdList == nullptr) return false;
     if (tl_LastCmd == cmdList) return tl_PsoSkip == static_cast<uint8_t>(PsoClass::SelectionOutline);
@@ -1215,9 +1452,70 @@ ID3D12PipelineState* RenderDragonFrontend::ResolveNeutralPsoForDispatch(ID3D12Gr
     return neutralPso;
 }
 
-ID3D12PipelineState* RenderDragonFrontend::ResolveSelectionOutlinePso(ID3D12PipelineState* origPso) const noexcept {
-    if (tl_PsoSkip != static_cast<uint8_t>(PsoClass::SelectionOutline) ||
-        !mEnabled || origPso == nullptr || !mLastFrameSpliced.load(std::memory_order_relaxed)) {
+ID3D12PipelineState* RenderDragonFrontend::ResolveCompanionPso(
+    ID3D12GraphicsCommandList* cmdList,
+    ID3D12PipelineState*       origPso,
+    bool*                      outNeedsStencilRefFF
+) const noexcept {
+    if (outNeedsStencilRefFF != nullptr) *outNeedsStencilRefFF = false;
+    if (!mEnabled || origPso == nullptr || !mLastFrameSpliced.load(std::memory_order_relaxed)) {
+        return nullptr;
+    }
+    struct CompLru { ID3D12PipelineState* k; ID3D12PipelineState* v; bool refFF; uint8_t mask; };
+    static thread_local uint64_t tl_CompVer = 0ull;
+    static thread_local CompLru  tl_CompLru[8]{};
+    static thread_local uint32_t tl_CompCur = 0u;
+    const uint64_t curVer = mPsoMapVersion.load(std::memory_order_acquire);
+    if (tl_CompVer != curVer) {
+        std::memset(tl_CompLru, 0, sizeof(tl_CompLru));
+        tl_CompVer = curVer;
+        tl_CompCur = 0u;
+    }
+    ID3D12PipelineState* comp = nullptr;
+    bool refFF = false;
+    uint8_t mask = 0u;
+    bool hit = false;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (tl_CompLru[i].k == origPso) {
+            comp  = tl_CompLru[i].v;
+            refFF = tl_CompLru[i].refFF;
+            mask  = tl_CompLru[i].mask;
+            hit   = true;
+            break;
+        }
+    }
+    if (!hit) {
+        {
+            std::shared_lock<std::shared_mutex> lk(mPsoMutex);
+            auto it = mCompanionPsoMap.find(origPso);
+            if (it != mCompanionPsoMap.end()) {
+                comp  = it->second.pso.Get();
+                refFF = it->second.needsStencilRefFF;
+                mask  = it->second.stencilMask;
+            }
+        }
+        tl_CompLru[tl_CompCur & 7u] = { origPso, comp, refFF, mask };
+        ++tl_CompCur;
+    }
+    if (mask == 0x80u && cmdList != nullptr) {
+        std::lock_guard<std::mutex> lk(mMutex);
+        mMeshFallbackCmdLists.insert(cmdList);
+    }
+    if (outNeedsStencilRefFF != nullptr) *outNeedsStencilRefFF = refFF;
+    return comp;
+}
+
+ID3D12PipelineState* RenderDragonFrontend::ResolveSelectionOutlinePso(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState* origPso) const noexcept {
+    if (!mEnabled || origPso == nullptr || !mLastFrameSpliced.load(std::memory_order_relaxed)) {
+        return nullptr;
+    }
+    uint8_t psoCls = 0u;
+    if (cmdList != nullptr && tl_LastCmd == cmdList) {
+        psoCls = tl_PsoSkip;
+    } else if (const auto* e = FindCmdEntry(cmdList)) {
+        psoCls = e->psoSkip.load(std::memory_order_relaxed);
+    }
+    if (psoCls != static_cast<uint8_t>(PsoClass::SelectionOutline)) {
         return nullptr;
     }
     ID3D12PipelineState* comp = nullptr;
@@ -1237,10 +1535,10 @@ ID3D12PipelineState* RenderDragonFrontend::ResolveSelectionOutlinePso(ID3D12Pipe
             tSnap = mTargets;
         }
         char sdb[256]{};
-        std::snprintf(sdb, sizeof(sdb), "[RD_SEL_BIND_LIVE] cmd=%p omSkip=%u psoSkip=%u fwdBeg=%p fwdEnd=%p preHud=%p hand=%p",
-            static_cast<void*>(tl_LastCmd), static_cast<unsigned>(tl_OmSkip), static_cast<unsigned>(tl_PsoSkip),
+        std::snprintf(sdb, sizeof(sdb), "[RD_SEL_BIND_LIVE] cmd=%p psoSkip=%u fwdBeg=%p fwdEnd=%p preHud=%p hand=%p",
+            static_cast<void*>(cmdList), static_cast<unsigned>(psoCls),
             static_cast<void*>(tSnap.forwardBeginCmdList), static_cast<void*>(tSnap.forwardEndCmdList),
-            static_cast<void*>(tSnap.preHudDoneCmdList), static_cast<void*>(g_HandForwardCmdList));
+            static_cast<void*>(tSnap.preHudDoneCmdList), static_cast<void*>(g_HandForwardCmdList.load(std::memory_order_relaxed)));
         D3D12Runtime::LogInfoLine(sdb);
     }
     return comp;
@@ -1309,10 +1607,11 @@ void RenderDragonFrontend::OnPresent(uint32_t frameIndex) noexcept {
         mTargets.forwardEndCmdList          = nullptr;
         mTargets.ssrCompositeCmdList        = nullptr;
         mTargets.handDepth                  = nullptr;
-        g_HandForwardCmdList                = nullptr;
+        g_HandForwardCmdList.store(nullptr, std::memory_order_relaxed);
         mTargets.forwardBeginBeforeState    = 0u;
         mTargets.forwardEndAfterState       = 0u;
         mGbufDoneCmdLists.clear();
+        mMeshFallbackCmdLists.clear();
         mSsrCompositeCmdLists.clear();
         mForwardBeginCmdLists.clear();
         mForwardEndCmdLists.clear();
@@ -1370,7 +1669,7 @@ void RenderDragonFrontend::OnPresent(uint32_t frameIndex) noexcept {
 
 void RenderDragonFrontend::OnBeforeResize() noexcept {
     std::lock_guard<std::mutex> lock(mMutex);
-    mTargets = {}; g_HandForwardCmdList = nullptr; mAtomDepthRolesLocked.store(false, std::memory_order_relaxed); mAtomOpaqueDepth.store(nullptr, std::memory_order_relaxed); mAtomTranslucentDepth.store(nullptr, std::memory_order_relaxed); mAtomGbuf0.store(nullptr, std::memory_order_relaxed); mAtomPreHudLdr.store(nullptr, std::memory_order_relaxed); mAtomDeferredHdr.store(nullptr, std::memory_order_relaxed);
+    mTargets = {}; g_HandForwardCmdList.store(nullptr, std::memory_order_relaxed); mAtomDepthRolesLocked.store(false, std::memory_order_relaxed); mAtomOpaqueDepth.store(nullptr, std::memory_order_relaxed); mAtomTranslucentDepth.store(nullptr, std::memory_order_relaxed); mAtomGbuf0.store(nullptr, std::memory_order_relaxed); mAtomGbuf1.store(nullptr, std::memory_order_relaxed); mAtomPreHudLdr.store(nullptr, std::memory_order_relaxed); mAtomDeferredHdr.store(nullptr, std::memory_order_relaxed);
     mOpaqueDsvLockedThisFrame  = false;
     mDepthRolesLockedByBarrier = false;
     mPostRtLogCount            = 0u;
@@ -1378,6 +1677,7 @@ void RenderDragonFrontend::OnBeforeResize() noexcept {
     mLoggedDispatchShapes.clear();
     mLoggedDispatchShapeCount.store(0u, std::memory_order_relaxed);
     mGbufDoneCmdLists.clear();
+    mMeshFallbackCmdLists.clear();
     mSsrCompositeCmdLists.clear();
     mForwardBeginCmdLists.clear();
     mForwardEndCmdLists.clear();

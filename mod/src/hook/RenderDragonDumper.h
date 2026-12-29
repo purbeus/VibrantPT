@@ -14,8 +14,8 @@
 namespace vibrantpt::hook {
 
 /// Lightweight, zero-idle-overhead 1-frame D3D12 RenderDragon / Vibrant Visuals pass dumper.
-/// Armed via %TEMP%\vibrantpt_trigger_rd_dump.txt (polled every 30 frames in Present)
-/// or VIBRANTPT_RD_DUMP=1 (at frame >= 120), flushing to %TEMP%\vibrantpt_rd_dump.log
+/// Armed via F8 -> "Dump 1:1 Frame Graph", %TEMP%\vibrantpt_trigger_rd_dump.txt,
+/// or VIBRANTPT_RD_DUMP=1, flushing to %TEMP%\vibrantpt_rd_dump.log (and frame-stamped copy)
 /// 4 frames after capture completion so readback requires zero GPU stalls.
 class RenderDragonDumper {
 public:
@@ -34,7 +34,7 @@ public:
     }
 
     /// Called from HookPresent: arms next frame, stops recording at end of frame,
-    /// and flushes log + deferred pixel probes at captureEndFrame + 4.
+    /// and flushes log + deferred pixel/depth/stencil probes at captureEndFrame + 4.
     void OnPresent(
         ID3D12Device* device,
         uint32_t      frameIdx,
@@ -43,7 +43,7 @@ public:
         DXGI_FORMAT   swapFmt
     ) noexcept;
 
-    /// Always-on lightweight metadata tracking for Texture2D >= 320x180 & RTV/DSV descriptors.
+    /// Always-on lightweight metadata tracking for Texture2D >= 320x180 & RTV/DSV/PSO descriptors.
     void TrackTexture2D(
         ID3D12Resource*            res,
         const D3D12_RESOURCE_DESC& desc,
@@ -78,8 +78,9 @@ public:
         ID3D12CommandList* const* cmdLists
     ) noexcept;
 
-    /// Called AFTER original ResourceBarrier while IsRecording() is true.
-    /// Issues zero-barrier 2x2 CopyTextureRegion probes on RT->COPY_SOURCE transitions.
+    /// Called AFTER original ResourceBarrier while IsRecording() is true (under ScopedInternalGuard).
+    /// Issues 2x2 color probes (gbuf0/1/2, pre/post-forward deferredHdr) and full-subresource
+    /// depth+S8 stencil probes (opaqueDepth, translucentDepth).
     void OnPostResourceBarrier(
         ID3D12GraphicsCommandList*    cmdList,
         UINT                          numBarriers,
@@ -145,15 +146,71 @@ private:
         uint32_t                   width     = 0;
         uint32_t                   height    = 0;
         ID3D12GraphicsCommandList* cmdList   = nullptr;
+        D3D12_RESOURCE_STATES      stBefore  = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES      stAfter   = D3D12_RESOURCE_STATE_COMMON;
         uint32_t                   ptX[3]{};
         uint32_t                   ptY[3]{};
+    };
+
+    struct DepthProbeSlot {
+        uint32_t                               slotIdx          = 0;
+        uint32_t                               passIdx          = 0;
+        ID3D12Resource*                        res              = nullptr;
+        uint32_t                               seqId            = 0;
+        DXGI_FORMAT                            format           = DXGI_FORMAT_UNKNOWN;
+        uint32_t                               width            = 0;
+        uint32_t                               height           = 0;
+        ID3D12GraphicsCommandList*             cmdList          = nullptr;
+        D3D12_RESOURCE_STATES                  stBefore         = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES                  stAfter          = D3D12_RESOURCE_STATE_COMMON;
+        bool                                   hasStencil       = false;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT     depthFootprint{};
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT     stencilFootprint{};
+        uint64_t                               totalBytes       = 0;
+        uint32_t                               ptX[3]{};
+        uint32_t                               ptY[3]{};
+        Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuf;
+    };
+
+    struct PsoMeta {
+        bool                          isCompute       = false;
+        uint32_t                      numRtvs         = 0u;
+        DXGI_FORMAT                   rtvFormats[8]{};
+        DXGI_FORMAT                   dsvFormat       = DXGI_FORMAT_UNKNOWN;
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE topology        = D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
+        bool                          hasBlend        = false;
+        D3D12_BLEND_DESC              blend{};
+        bool                          hasDepthStencil = false;
+        D3D12_DEPTH_STENCIL_DESC      depthStencil{};
+        bool                          hasRasterizer   = false;
+        D3D12_RASTERIZER_DESC         rasterizer{};
+        std::string                   vsDig;
+        std::string                   psDig;
+        std::string                   csDig;
+    };
+
+    struct PsoUse {
+        ID3D12PipelineState* pso               = nullptr;
+        uint32_t             draws             = 0u;
+        uint32_t             skippedDraws      = 0u;
+        uint32_t             dispatches        = 0u;
+        uint32_t             skippedDispatches = 0u;
+    };
+
+    struct CmdSummary {
+        uint32_t            draws             = 0u;
+        uint32_t            skippedDraws      = 0u;
+        uint32_t            dispatches        = 0u;
+        uint32_t            skippedDispatches = 0u;
+        std::vector<PsoUse> psoUses;
     };
 
     bool EnsureReadbackBuffer(ID3D12Device* device) noexcept;
     void FlushLog() noexcept;
 
-    static constexpr uint64_t kReadbackBufBytes = 65536ull;
-    static constexpr uint32_t kMaxProbeSlots    = 16u;
+    static constexpr uint64_t kReadbackBufBytes = 262144ull; // 64 slots * 3 pts * 1024 B = 192 KB
+    static constexpr uint32_t kMaxProbeSlots    = 64u;
+    static constexpr uint32_t kMaxDepthProbes   = 8u;
 
     std::atomic<bool> mInitialized{ false };
     std::atomic<bool> mRecording{ false };
@@ -163,31 +220,32 @@ private:
     bool              mAutoDumpFired         = false;
     bool              mEnableTriggerFilePoll = false;
 
-    uint32_t    mPendingReadbackFrame = 0u;
-    uint32_t    mCaptureFrameIdx      = 0u;
-    uint32_t    mCaptureSwapW         = 0u;
-    uint32_t    mCaptureSwapH         = 0u;
-    DXGI_FORMAT mCaptureSwapFmt       = DXGI_FORMAT_UNKNOWN;
+    uint32_t      mPendingReadbackFrame = 0u;
+    uint32_t      mCaptureFrameIdx      = 0u;
+    uint32_t      mCaptureSwapW         = 0u;
+    uint32_t      mCaptureSwapH         = 0u;
+    DXGI_FORMAT   mCaptureSwapFmt       = DXGI_FORMAT_UNKNOWN;
+    ID3D12Device* mDevice               = nullptr;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> mReadbackBuf;
 
-    mutable std::mutex                               mMutex;
-    std::unordered_map<ID3D12Resource*, TrackedTex>  mTextures;
-    std::unordered_map<SIZE_T, ViewInfo>             mRtvViews;
-    std::unordered_map<SIZE_T, ViewInfo>             mDsvViews;
-    uint32_t                                         mNextSeqId = 1u;
+    mutable std::mutex                                                  mMutex;
+    std::unordered_map<ID3D12Resource*, TrackedTex>                     mTextures;
+    std::unordered_map<SIZE_T, ViewInfo>                                mRtvViews;
+    std::unordered_map<SIZE_T, ViewInfo>                                mDsvViews;
+    uint32_t                                                            mNextSeqId = 1u;
 
-    std::unordered_map<ID3D12GraphicsCommandList*, uint32_t> mPsoCounters;
-    std::unordered_map<ID3D12Resource*, uint32_t>            mProbeCountPerRes;
-    std::vector<PassEvent>                                   mEvents;
-    std::vector<ProbeSlot>                                   mProbes;
-    std::unordered_set<ID3D12Resource*>                      mReferencedInFrame;
-    std::atomic<bool>                                        mManualRequest{ false };
-    struct PsoMeta { bool isCompute = false; uint32_t numRtvs = 0u; DXGI_FORMAT rtv0 = DXGI_FORMAT_UNKNOWN; DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN; std::string vsDig; std::string psDig; std::string csDig; };
-    struct CmdSummary { uint32_t draws = 0u; uint32_t skippedDraws = 0u; uint32_t dispatches = 0u; uint32_t skippedDispatches = 0u; std::vector<ID3D12PipelineState*> psos; };
-    std::unordered_map<ID3D12PipelineState*, PsoMeta>               mPsoMeta;
+    std::unordered_map<ID3D12GraphicsCommandList*, uint32_t>            mPsoCounters;
+    std::unordered_map<ID3D12Resource*, uint32_t>                       mProbeCountPerRes;
+    std::unordered_map<ID3D12Resource*, uint32_t>                       mDepthProbeCountPerRes;
+    std::vector<PassEvent>                                              mEvents;
+    std::vector<ProbeSlot>                                              mProbes;
+    std::vector<DepthProbeSlot>                                         mDepthProbes;
+    std::unordered_set<ID3D12Resource*>                                 mReferencedInFrame;
+    std::atomic<bool>                                                   mManualRequest{ false };
+    std::unordered_map<ID3D12PipelineState*, PsoMeta>                   mPsoMeta;
     std::unordered_map<ID3D12GraphicsCommandList*, ID3D12PipelineState*> mCurPso;
-    std::unordered_map<ID3D12GraphicsCommandList*, CmdSummary>      mCmdSummaries;
+    std::unordered_map<ID3D12GraphicsCommandList*, CmdSummary>          mCmdSummaries;
 };
 
 } // namespace vibrantpt::hook

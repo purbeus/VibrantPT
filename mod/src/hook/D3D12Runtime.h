@@ -65,7 +65,7 @@ public:
     void SetPreDXRCallback(PreDXRCallback cb) { mPreDxrCb = std::move(cb); }
     using TranslucentCallback = std::function<void(ID3D12GraphicsCommandList*, const abi::VibrantPtFrameResources&, ID3D12Resource*)>;
     void SetTranslucentCallback(TranslucentCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mTranslucentCb = std::move(cb); }
-    using GlassCompositeCallback = std::function<void(ID3D12GraphicsCommandList*, const abi::VibrantPtFrameResources&, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*)>;
+    using GlassCompositeCallback = std::function<void(ID3D12GraphicsCommandList*, const abi::VibrantPtFrameResources&, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*)>;
     void SetGlassCompositeCallback(GlassCompositeCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mGlassCompositeCb = std::move(cb); }
     void SetRayQueryCallback(RayQueryCallback cb) { mRayQueryCb = std::move(cb); }
     using WorldResetCallback = std::function<void()>;
@@ -169,6 +169,8 @@ private:
         bool                                                 ibValid         = false;
         D3D12_GPU_VIRTUAL_ADDRESS                            rootCbvs[16]{};
         D3D12_GPU_DESCRIPTOR_HANDLE                          rootTables[16]{};
+        UINT                                                 origStencilRef       = 0u;
+        bool                                                 stencilRefOverridden = false;
     };
 
     struct PerfSampleRow {
@@ -215,7 +217,7 @@ private:
     void RegisterDSV(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource* res);
     void RestoreCommandListState(ID3D12GraphicsCommandList* cmdList, const CommandListState& state);
     void ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList);
-    bool EnsureRdSpliceResources(uint32_t outW, uint32_t outH) noexcept;
+    bool EnsureRdSpliceResources(uint32_t outW, uint32_t outH, DXGI_FORMAT depthFmt = DXGI_FORMAT_R24G8_TYPELESS) noexcept;
     void ReleaseRdSpliceResources() noexcept;
     bool RecordRdSpliceLists(
         ID3D12GraphicsCommandList4*     listA0,
@@ -226,6 +228,7 @@ private:
         ID3D12GraphicsCommandList4*     listB,
         const RenderDragonFrameTargets& targets,
         bool                            hasPreActorCopy,
+        bool                            hasPreClearStencilCopy,
         bool                            hasTranslucentSplice,
         bool                            hasForwardSplice,
         ID3D12CommandList* const*       submittedLists,
@@ -365,6 +368,10 @@ private:
         BOOL                               RTsSingleHandleToDescriptorRange,
         const D3D12_CPU_DESCRIPTOR_HANDLE* pDepthStencilDescriptor
     );
+    static void STDMETHODCALLTYPE HookOMSetStencilRef(
+        ID3D12GraphicsCommandList* self,
+        UINT                       StencilRef
+    );
     static HRESULT STDMETHODCALLTYPE HookPresent(
         IDXGISwapChain* self,
         UINT            SyncInterval,
@@ -411,6 +418,7 @@ private:
     using FnExecuteCommandLists                = decltype(&HookExecuteCommandLists);
     using FnDispatch                         = decltype(&HookDispatch);
     using FnOMSetRenderTargets               = decltype(&HookOMSetRenderTargets);
+    using FnOMSetStencilRef                  = decltype(&HookOMSetStencilRef);
     using FnPresent                          = decltype(&HookPresent);
     using FnResizeBuffers                    = decltype(&HookResizeBuffers);
     using FnResizeBuffers1                   = decltype(&HookResizeBuffers1);
@@ -434,6 +442,7 @@ private:
     FnExecuteCommandLists               mOrigExecuteCommandLists               = nullptr;
     FnDispatch                          mOrigDispatch                          = nullptr;
     FnOMSetRenderTargets                mOrigOMSetRenderTargets                = nullptr;
+    FnOMSetStencilRef                   mOrigOMSetStencilRef                   = nullptr;
     FnPresent                           mOrigPresent                           = nullptr;
     FnResizeBuffers                     mOrigResizeBuffers                     = nullptr;
     FnResizeBuffers1                    mOrigResizeBuffers1                    = nullptr;
@@ -569,6 +578,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> mPreActorDepth;
     uint32_t                               mRdOutputW          = 0u;
     uint32_t                               mRdOutputH          = 0u;
+    DXGI_FORMAT                            mRdDepthFmt         = DXGI_FORMAT_UNKNOWN;
     uint32_t                               mLastSwapW          = 0u;
     uint32_t                               mLastSwapH          = 0u;
     bool                                   mRdSpliceLogged     = false;
@@ -624,6 +634,7 @@ private:
     uint64_t                                          mHdrBytesC5 = 0ull;
 
     UINT     mRtvDescriptorSize   = 0u;
+    UINT     mDsvDescriptorSize   = 0u;
     uint32_t mFrameIndex          = 0u;
     uint32_t mFramesSinceCamera   = 0u;
     uint32_t mFramesSinceCamPush  = 0u;

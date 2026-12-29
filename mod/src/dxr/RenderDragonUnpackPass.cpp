@@ -36,6 +36,21 @@ DXGI_FORMAT ResolveRdDepthSrvFormat(DXGI_FORMAT fmt) noexcept {
     }
 }
 
+DXGI_FORMAT ResolveRdStencilSrvFormat(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        return DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
 void CreateRdTex2DSRV(ID3D12Device* dev, ID3D12Resource* res, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
     d.Format                  = fmt;
@@ -43,6 +58,23 @@ void CreateRdTex2DSRV(ID3D12Device* dev, ID3D12Resource* res, DXGI_FORMAT fmt, D
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     d.Texture2D.MipLevels     = 1u;
     dev->CreateShaderResourceView(res, &d, dst);
+}
+
+void CreateRdStencilSRV(ID3D12Device* dev, ID3D12Resource* depthRes, ID3D12Resource* dummyStencil, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+    const DXGI_FORMAT sFmt = (depthRes != nullptr) ? ResolveRdStencilSrvFormat(depthRes->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+    d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Texture2D.MipLevels     = 1u;
+    if (sFmt != DXGI_FORMAT_UNKNOWN) {
+        d.Format               = sFmt;
+        d.Texture2D.PlaneSlice = 1u;
+        dev->CreateShaderResourceView(depthRes, &d, dst);
+    } else {
+        d.Format               = DXGI_FORMAT_R8G8_UINT;
+        d.Texture2D.PlaneSlice = 0u;
+        dev->CreateShaderResourceView(dummyStencil, &d, dst);
+    }
 }
 
 void CreateRdStructBufSRV(
@@ -162,7 +194,7 @@ bool RenderDragonUnpackPass::Initialize(ID3D12Device* device) {
 
     D3D12_DESCRIPTOR_RANGE srvRange{};
     srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors                    = 7u; // t0..t6
+    srvRange.NumDescriptors                    = 8u; // t0..t7 (t7 = S8 stencil)
     srvRange.BaseShaderRegister                = 0u;
     srvRange.RegisterSpace                     = 0u;
     srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
@@ -251,6 +283,21 @@ bool RenderDragonUnpackPass::Initialize(ID3D12Device* device) {
     if (FAILED(mDevice->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &vDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&mVoxelBlockIdTex))) ||
         !CreateRdUploadBuf(mDevice.Get(), voxelUpTotal, mVoxelUploadBuf)) { Shutdown(); return false; }
 
+    {
+        D3D12_RESOURCE_DESC dsDum{};
+        dsDum.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        dsDum.Width            = 1u;
+        dsDum.Height           = 1u;
+        dsDum.DepthOrArraySize = 1u;
+        dsDum.MipLevels        = 1u;
+        dsDum.Format           = DXGI_FORMAT_R8G8_UINT;
+        dsDum.SampleDesc.Count = 1u;
+        if (FAILED(mDevice->CreateCommittedResource(&defHp, D3D12_HEAP_FLAG_NONE, &dsDum, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&mDummyStencilTex)))) {
+            Shutdown();
+            return false;
+        }
+    }
+
     // 32-byte GPU live pack albedo accumulator + 192-byte zero-stall ring readback (0 extra render targets)
     {
         D3D12_RESOURCE_DESC psDesc{};
@@ -323,6 +370,7 @@ void RenderDragonUnpackPass::Shutdown() noexcept {
         mMappedPackReadback = nullptr;
     }
     mPackStatsReadback.Reset();
+    mDummyStencilTex.Reset();
     mPackStatsZeroUpload.Reset();
     mPackStatsGpu.Reset();
     mPackSampleTick = 0u;
@@ -358,7 +406,8 @@ void RenderDragonUnpackPass::Dispatch(
     ID3D12Resource*                     preActorDepth,
     bool                                useExactSubPx,
     uint32_t                            subOx,
-    uint32_t                            subOy
+    uint32_t                            subOy,
+    ID3D12Resource*                     preClearStencilDepth
 ) {
     if (!mInitialized || cmdList == nullptr ||
         rdColorMetalSss == nullptr || rdEmissiveAmbRough == nullptr ||
@@ -508,12 +557,15 @@ void RenderDragonUnpackPass::Dispatch(
         }
     }     CreateRdTex3DSRV(mDevice.Get(), mVoxelBlockIdTex.Get(),      DXGI_FORMAT_R8_UINT,            cpuAt(5u));
     CreateRdTex2DSRV(mDevice.Get(), (preActorDepth != nullptr) ? preActorDepth : rdDepth, depthSrvFmt, cpuAt(6u));
-    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledColor1(), DXGI_FORMAT_R8G8B8A8_UNORM,     cpuAt(7u));
-    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledColor2(), DXGI_FORMAT_R8G8B8A8_UNORM,     cpuAt(8u));
-    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledColor3(), DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(9u));
-    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledColor4(), DXGI_FORMAT_R16G16_FLOAT,       cpuAt(10u));
-    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledDepth(),  DXGI_FORMAT_R32_FLOAT,          cpuAt(11u));
-    CreateRdRawBufUAV(mDevice.Get(), mPackStatsGpu.Get(),        8u,                             cpuAt(12u));
+    ID3D12Resource* stencilSrc = (preClearStencilDepth != nullptr) ? preClearStencilDepth
+                               : ((preActorDepth != nullptr) ? preActorDepth : rdDepth);
+    CreateRdStencilSRV(mDevice.Get(), stencilSrc, mDummyStencilTex.Get(), cpuAt(7u));
+    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledColor1(), DXGI_FORMAT_R8G8B8A8_UNORM,     cpuAt(8u));
+    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledColor2(), DXGI_FORMAT_R8G8B8A8_UNORM,     cpuAt(9u));
+    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledColor3(), DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(10u));
+    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledColor4(), DXGI_FORMAT_R16G16_FLOAT,       cpuAt(11u));
+    CreateRdTex2DUAV(mDevice.Get(), stateTracker.ScaledDepth(),  DXGI_FORMAT_R32_FLOAT,          cpuAt(12u));
+    CreateRdRawBufUAV(mDevice.Get(), mPackStatsGpu.Get(),        8u,                             cpuAt(13u));
 
     const bool doPackSample = (mPackStatsGpu && mPackStatsZeroUpload && mPackStatsReadback && mMappedPackReadback != nullptr) &&
                               ((mPackSampleTick++ % 30u) == 0u);
@@ -559,7 +611,7 @@ void RenderDragonUnpackPass::Dispatch(
     cmdList->SetComputeRootSignature(mRootSignature.Get()); cmdList->SetPipelineState(mPipelineState.Get());
     const uint32_t dims[4] = { srcWidth, srcHeight, dstWidth, dstHeight };
     cmdList->SetComputeRoot32BitConstants(0u, 4u, dims, 0u); cmdList->SetComputeRootConstantBufferView(1u, mCameraCbUpload->GetGPUVirtualAddress() + cbOffset);
-    cmdList->SetComputeRootDescriptorTable(2u, gpuAt(0u)); cmdList->SetComputeRootDescriptorTable(3u, gpuAt(7u));
+    cmdList->SetComputeRootDescriptorTable(2u, gpuAt(0u)); cmdList->SetComputeRootDescriptorTable(3u, gpuAt(8u));
 
     cmdList->Dispatch((dstWidth + 7u) / 8u, (dstHeight + 7u) / 8u, 1u);
 
@@ -644,16 +696,17 @@ void RenderDragonUnpackPass::DispatchTranslucent(
     CreateRdTex2DSRV(mDevice.Get(), opaqueDepthCopy,       opqSrvFmt,                      cpuAt(4u));
     CreateRdTex3DSRV(mDevice.Get(), mVoxelBlockIdTex.Get(), DXGI_FORMAT_R8_UINT,           cpuAt(5u));
     CreateRdTex2DSRV(mDevice.Get(), opaqueDepthCopy,       opqSrvFmt,                      cpuAt(6u));
-    CreateRdTex2DUAV(mDevice.Get(), outC6,                 outC6->GetDesc().Format,        cpuAt(7u));
-    CreateRdTex2DUAV(mDevice.Get(), outC7,                 outC7->GetDesc().Format,        cpuAt(8u));
+    CreateRdStencilSRV(mDevice.Get(), opaqueDepthCopy,     mDummyStencilTex.Get(),         cpuAt(7u));
+    CreateRdTex2DUAV(mDevice.Get(), outC6,                 outC6->GetDesc().Format,        cpuAt(8u));
+    CreateRdTex2DUAV(mDevice.Get(), outC7,                 outC7->GetDesc().Format,        cpuAt(9u));
     if (mPackStatsGpu) {
-        CreateRdRawBufUAV(mDevice.Get(), mPackStatsGpu.Get(), 8u, cpuAt(12u));
+        CreateRdRawBufUAV(mDevice.Get(), mPackStatsGpu.Get(), 8u, cpuAt(13u));
     }
     ID3D12DescriptorHeap* heaps[] = { mDescriptorHeap.Get() }; cmdList->SetDescriptorHeaps(1u, heaps);
     cmdList->SetComputeRootSignature(mRootSignature.Get()); cmdList->SetPipelineState(mTransPipelineState.Get());
     const uint32_t dims[4] = { width, height, width, height };
     cmdList->SetComputeRoot32BitConstants(0u, 4u, dims, 0u); cmdList->SetComputeRootConstantBufferView(1u, mCameraCbUpload->GetGPUVirtualAddress() + cbOffset);
-    cmdList->SetComputeRootDescriptorTable(2u, gpuAt(0u)); cmdList->SetComputeRootDescriptorTable(3u, gpuAt(7u));
+    cmdList->SetComputeRootDescriptorTable(2u, gpuAt(0u)); cmdList->SetComputeRootDescriptorTable(3u, gpuAt(8u));
     cmdList->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 }
 

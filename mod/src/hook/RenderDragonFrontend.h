@@ -100,10 +100,12 @@ public:
     [[nodiscard]] bool ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListMainOpaqueGbuf(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListActorPrepassOnOpaque(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsCommandListMeshFallbackPrepass(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListSelectionOutline(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool ShouldSkipDispatch(ID3D12GraphicsCommandList* cmdList, uint32_t gx, uint32_t gy, uint32_t gz) noexcept;
     [[nodiscard]] ID3D12PipelineState* ResolveNeutralPsoForDispatch(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState** outOrigPso = nullptr) noexcept;
-    [[nodiscard]] ID3D12PipelineState* ResolveSelectionOutlinePso(ID3D12PipelineState* origPso) const noexcept;
+    [[nodiscard]] ID3D12PipelineState* ResolveSelectionOutlinePso(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState* origPso) const noexcept;
+    [[nodiscard]] ID3D12PipelineState* ResolveCompanionPso(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState* origPso, bool* outNeedsStencilRefFF = nullptr) const noexcept;
     [[nodiscard]] bool IsGbufDoneCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsSsrCompositeCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsForwardBeginCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
@@ -164,7 +166,7 @@ private:
     void ClearCmdSkipTable() noexcept;
 
     std::atomic<bool>       mInitialized{ false };
-    std::atomic<void*>      mAtomOpaqueDepth{ nullptr }, mAtomTranslucentDepth{ nullptr }, mAtomGbuf0{ nullptr }, mAtomPreHudLdr{ nullptr }, mAtomDeferredHdr{ nullptr };
+    std::atomic<void*>      mAtomOpaqueDepth{ nullptr }, mAtomTranslucentDepth{ nullptr }, mAtomGbuf0{ nullptr }, mAtomGbuf1{ nullptr }, mAtomPreHudLdr{ nullptr }, mAtomDeferredHdr{ nullptr };
     std::atomic<bool>       mAtomDepthRolesLocked{ false };
     bool                    mEnabled     = false;
     bool                    mPrimaryMode = false;
@@ -181,8 +183,9 @@ private:
     bool                     mDepthRolesLockedByBarrier = false;
     uint32_t                 mPostRtLogCount           = 0u;
     std::unordered_set<uint64_t>                   mLoggedPostRtKeys;
-    std::unordered_set<ID3D12GraphicsCommandList*> mGbufDoneCmdLists;
-    std::unordered_set<ID3D12GraphicsCommandList*> mSsrCompositeCmdLists;
+    std::unordered_set<ID3D12GraphicsCommandList*>         mGbufDoneCmdLists;
+    mutable std::unordered_set<ID3D12GraphicsCommandList*> mMeshFallbackCmdLists;
+    std::unordered_set<ID3D12GraphicsCommandList*>         mSsrCompositeCmdLists;
     std::unordered_set<ID3D12GraphicsCommandList*> mForwardBeginCmdLists;
     std::unordered_map<ID3D12GraphicsCommandList*, uint32_t> mForwardEndCmdLists;
     std::unordered_set<ID3D12GraphicsCommandList*> mShadowCandidateCmdLists;
@@ -212,10 +215,17 @@ private:
     std::atomic<uint32_t>                          mClassifiedActorPsos{ 0u };
     std::atomic<uint64_t>                          mPsoMapVersion{ 1ull };
 
+    struct CompanionPsoEntry {
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+        bool                                        needsStencilRefFF = false;
+        uint8_t                                     stencilMask       = 0u;
+    };
+
     mutable std::shared_mutex                                                     mPsoMutex;
     std::unordered_map<ID3D12PipelineState*, PsoClass>                            mPsoClasses;
     std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mNeutralPsoMap;
     std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mSelectionPsoMap;
+    std::unordered_map<ID3D12PipelineState*, CompanionPsoEntry>                   mCompanionPsoMap;
     std::array<CmdSkipEntry, kCmdSkipTableSize>    mCmdSkipTable{};
 };
 

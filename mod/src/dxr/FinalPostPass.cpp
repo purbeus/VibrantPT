@@ -85,6 +85,21 @@ DXGI_FORMAT ResolveDepthSrvFmt(DXGI_FORMAT fmt) noexcept {
     }
 }
 
+DXGI_FORMAT ResolveStencilSrvFmt(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        return DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
 void CreateTexSRV(ID3D12Device* dev, ID3D12Resource* res, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
     d.Format                        = fmt;
@@ -93,6 +108,23 @@ void CreateTexSRV(ID3D12Device* dev, ID3D12Resource* res, DXGI_FORMAT fmt, D3D12
     d.Texture2D.MipLevels           = 1u;
     d.Texture2D.MostDetailedMip     = 0u;
     dev->CreateShaderResourceView(res, &d, dst);
+}
+
+void CreateStencilSRV(ID3D12Device* dev, ID3D12Resource* depthRes, ID3D12Resource* dummyStencil, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+    const DXGI_FORMAT sFmt = (depthRes != nullptr) ? ResolveStencilSrvFmt(depthRes->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+    d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Texture2D.MipLevels     = 1u;
+    if (sFmt != DXGI_FORMAT_UNKNOWN) {
+        d.Format               = sFmt;
+        d.Texture2D.PlaneSlice = 1u;
+        dev->CreateShaderResourceView(depthRes, &d, dst);
+    } else {
+        d.Format               = DXGI_FORMAT_R8G8_UINT;
+        d.Texture2D.PlaneSlice = 0u;
+        dev->CreateShaderResourceView(dummyStencil, &d, dst);
+    }
 }
 
 void CreateTexUAV(ID3D12Device* dev, ID3D12Resource* res, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
@@ -342,6 +374,13 @@ bool FinalPostPass::Initialize(ID3D12Device* device) {
         Shutdown();
         return false;
     }
+    dummyDesc.Format = DXGI_FORMAT_R8G8_UINT;
+    if (FAILED(mDevice->CreateCommittedResource(
+            &defHeap, D3D12_HEAP_FLAG_NONE, &dummyDesc,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&mDummyStencilTex)))) {
+        Shutdown();
+        return false;
+    }
 
     mDescriptorSize = mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     mSlotCursor     = 0u;
@@ -363,6 +402,7 @@ void FinalPostPass::Shutdown() noexcept {
     mBloomQtrB.Reset();
     mPostAaScratch.Reset();
     mDummyTex.Reset();
+    mDummyStencilTex.Reset();
     mCbUpload.Reset();
     mBlitRtvHeap.Reset();
     mBlitSrvHeap.Reset();
@@ -545,7 +585,8 @@ void FinalPostPass::Dispatch(
     ID3D12Resource*                     nativeAlbedoInput,
     ID3D12Resource*                     nativeDepthInput,
     const BedrockLodOutputsV1*          lodOutputs,
-    ID3D12Resource*                     currVolumetricInput
+    ID3D12Resource*                     currVolumetricInput,
+    ID3D12Resource*                     fwdDepthStencilInput
 ) {
     if (!mInitialized || cmdList == nullptr || !nativeRes.IsComplete()) {
         return;
@@ -627,6 +668,10 @@ void FinalPostPass::Dispatch(
     const bool hasLodShad = hasLod && (lodOutputs->structSize >= sizeof(BedrockLodOutputsV1)) &&
                             (lodOutputs->distantShadowMapTex != nullptr);
     const bool hasVolumetric = (currVolumetricInput != nullptr && settings.volumetricQuality > 0);
+    const bool hasFwdStencil = (fwdDepthStencilInput != nullptr &&
+                                fwdDepthStencilInput->GetDesc().Width == outW &&
+                                fwdDepthStencilInput->GetDesc().Height == outH &&
+                                ResolveStencilSrvFmt(fwdDepthStencilInput->GetDesc().Format) != DXGI_FORMAT_UNKNOWN);
     cb.flags =
         ((!smoothPt && settings.lightingPipeline == 0 && settings.enablePostDlssSnap) ? (1u << 0) : 0u) |
         ((!smoothPt && settings.enableGeneratedNormals) ? (1u << 1) : 0u) |
@@ -647,7 +692,8 @@ void FinalPostPass::Dispatch(
         ((hasLod && settings.enableValleyMist) ? abi::kFinalPostFlagValleyMist : 0u) |
         ((hasLod && settings.enableAlpenglow) ? abi::kFinalPostFlagAlpenglow : 0u) |
         ((hasLod && settings.enableLodGodrays && hasLodClip) ? abi::kFinalPostFlagLodGodrays : 0u) |
-        (hasVolumetric ? abi::kFinalPostFlagHasVolumetric : 0u);
+        (hasVolumetric ? abi::kFinalPostFlagHasVolumetric : 0u) |
+        (hasFwdStencil ? (1u << 30) : 0u);
     cb.bloomQuality       = static_cast<uint32_t>(std::clamp(settings.bloomQuality, 0, 2));
     cb.debugView          = static_cast<uint32_t>(std::clamp(settings.debugView, 0, 7));
     cb.eyeMedium          = static_cast<uint32_t>(std::clamp(eyeMedium, 0, 2));
@@ -903,6 +949,9 @@ void FinalPostPass::Dispatch(
                      hasLod ? lodOutputs->lodLinearDepth->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 16u));
         CreateTexSRV(mDevice.Get(), hasVolumetric ? currVolumetricInput : mDummyTex.Get(),
                      hasVolumetric ? currVolumetricInput->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 19u));
+        CreateTexSRV(mDevice.Get(), hasFwdStencil ? fwdDepthStencilInput : mDummyTex.Get(),
+                     hasFwdStencil ? ResolveDepthSrvFmt(fwdDepthStencilInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(0u, 20u));
+        CreateStencilSRV(mDevice.Get(), hasFwdStencil ? fwdDepthStencilInput : nullptr, mDummyStencilTex.Get(), cpuAt(0u, 21u));
 
         D3D12_RESOURCE_BARRIER bPre = MakeTransition(mBloomQtrA.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmdList->ResourceBarrier(1u, &bPre);
@@ -970,6 +1019,9 @@ void FinalPostPass::Dispatch(
     CreateTexSRV(mDevice.Get(), hasLodShad ? lodOutputs->distantShadowMapTex : mDummyTex.Get(), hasLodShad ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 18u));
     CreateTexSRV(mDevice.Get(), hasVolumetric ? currVolumetricInput : mDummyTex.Get(),
                  hasVolumetric ? currVolumetricInput->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 19u));
+    CreateTexSRV(mDevice.Get(), hasFwdStencil ? fwdDepthStencilInput : mDummyTex.Get(),
+                 hasFwdStencil ? ResolveDepthSrvFmt(fwdDepthStencilInput->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(3u, 20u));
+    CreateStencilSRV(mDevice.Get(), hasFwdStencil ? fwdDepthStencilInput : nullptr, mDummyStencilTex.Get(), cpuAt(3u, 21u));
     mHasValidPreBlitSnap = false;
     ID3D12Resource* finalOutRes = runPostAa ? mPostAaScratch.Get() : nativeRes.colortex5;
     CreateTexUAV(mDevice.Get(), finalOutRes, finalOutRes->GetDesc().Format, cpuAt(3u, kSrvCountPerSub));

@@ -41,6 +41,37 @@ DXGI_FORMAT ResolveDepthSrvFormat(DXGI_FORMAT fmt) noexcept {
     }
 }
 
+DXGI_FORMAT ResolveStencilSrvFormat(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        return DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+void CreateStencilRedSRV(ID3D12Device* dev, ID3D12Resource* depthRes, DXGI_FORMAT sFmt, D3D12_CPU_DESCRIPTOR_HANDLE h) noexcept {
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+    d.Format                  = sFmt;
+    d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+    // Swizzle Plane 1 stencil (memory component 1 / G8_UINT) directly into .r so Texture2D<uint> reads exact S8!
+    d.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+        D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+        D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+        D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1
+    );
+    d.Texture2D.MipLevels  = 1u;
+    d.Texture2D.PlaneSlice = 1u;
+    dev->CreateShaderResourceView(depthRes, &d, h);
+}
+
 void CreateTex2DSRV(ID3D12Device* dev, ID3D12Resource* res, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR_HANDLE h) noexcept {
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
     d.Format                  = fmt;
@@ -831,7 +862,7 @@ void TexelCache::DispatchGlassComposite(
     ID3D12Resource* deferredHdr, ID3D12Resource* opaqueDepth, ID3D12Resource* handDepth,
     const AccelerationStructureManager& asManager, ID3D12Resource* lightTreeBuffer,
     ID3D12Resource* top4GridBuffer, ID3D12Resource* blockAtlas, ID3D12Resource* dummyBuffer,
-    D3D12_GPU_VIRTUAL_ADDRESS frameConstantsGpuVa
+    D3D12_GPU_VIRTUAL_ADDRESS frameConstantsGpuVa, ID3D12Resource* fwdDepthStencil
 ) {
     if (!mInitialized || !mGlassCompositePSO || !cmdList || !glassRes.colortex5 || !glassRes.colortex7 ||
         !deferredHdr || !opaqueDepth || mLastParamsGpuVa == 0ull || frameConstantsGpuVa == 0ull) return;
@@ -861,8 +892,18 @@ void TexelCache::DispatchGlassComposite(
     CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(10));
     CreateStructBufSRV(mDevice.Get(), treeBuf, sizeof(abi::LightTreeNode), cpuAt(11));
     CreateStructBufSRV(mDevice.Get(), top4GridBuffer ? top4GridBuffer : dummyBuffer, sizeof(uint32_t), cpuAt(12));
-    CreateTex2DSRV(mDevice.Get(), mTexelSlotTex.Get(), DXGI_FORMAT_R32_UINT, cpuAt(13));
-    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(14));
+    const DXGI_FORMAT fwdStencilFmt = (fwdDepthStencil != nullptr)
+        ? ResolveStencilSrvFormat(fwdDepthStencil->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
+    const bool bindFwdDS = (fwdDepthStencil != nullptr && fwdStencilFmt != DXGI_FORMAT_UNKNOWN &&
+                            fwdDepthStencil->GetDesc().Width == glassRes.outputWidth &&
+                            fwdDepthStencil->GetDesc().Height == glassRes.outputHeight);
+    if (bindFwdDS) {
+        CreateStencilRedSRV(mDevice.Get(), fwdDepthStencil, fwdStencilFmt, cpuAt(13)); // t14 (Texture2D<uint> g_InTexelSlot) = S8
+        CreateTex2DSRV(mDevice.Get(), fwdDepthStencil, ResolveDepthSrvFormat(fwdDepthStencil->GetDesc().Format), cpuAt(14)); // t15 = fwdDepth
+    } else {
+        CreateTex2DSRV(mDevice.Get(), mTexelSlotTex.Get(), DXGI_FORMAT_R32_UINT, cpuAt(13));
+        CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(14));
+    }
     CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(15));
     CutoutAlphaAtlas::Instance().EnsureGpuBuffer(mDevice.Get(), cmdList);
     CreateStructBufSRV(mDevice.Get(), CutoutAlphaAtlas::Instance().Buffer(), sizeof(uint32_t), cpuAt(16));

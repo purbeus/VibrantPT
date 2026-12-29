@@ -37,7 +37,7 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
         rainExposed = (c0.a > 1.5);
 
         albedo    = max(c1.rgb, 0.02);
-        F0        = max(c2.rgb, 0.04);
+        F0        = max(c2.rgb, 0.015);
         roughness = clamp(c2.a, 0.02, 1.0);
         N         = (dot(c3.rgb, c3.rgb) > 1e-6) ? normalize(c3.rgb) : float3(0.0, 1.0, 0.0);
         relPos    = ReconstructRelPosTexel(px, depth);

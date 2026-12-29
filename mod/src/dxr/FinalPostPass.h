@@ -54,7 +54,8 @@ public:
         ID3D12Resource*                     nativeAlbedoInput = nullptr,
         ID3D12Resource*                     nativeDepthInput  = nullptr,
         const BedrockLodOutputsV1*          lodOutputs        = nullptr,
-        ID3D12Resource*                     currVolumetricInput = nullptr
+        ID3D12Resource*                     currVolumetricInput = nullptr,
+        ID3D12Resource*                     fwdDepthStencilInput = nullptr
     );
 
     [[nodiscard]] bool IsInitialized() const noexcept { return mInitialized; }
@@ -65,8 +66,8 @@ public:
 private:
     static constexpr uint32_t kFrameSlots         = 4u;
     static constexpr uint32_t kSubTablesPerSlot   = 5u;  // Prefilter, Downsample, Upsample, FinalPost, PostAA
-    static constexpr uint32_t kSrvCountPerSub     = 20u; // t0..t19
-    static constexpr uint32_t kDescriptorsPerSub  = 21u; // 20 SRVs (t0..t19) + 1 UAV (u0 at slot 20)
+    static constexpr uint32_t kSrvCountPerSub     = 22u; // t0..t21 (t20=fwdDepth, t21=fwdStencil S8)
+    static constexpr uint32_t kDescriptorsPerSub  = 23u; // 22 SRVs (t0..t21) + 1 UAV (u0 at slot 22)
     static constexpr uint32_t kDescriptorsPerSlot = kSubTablesPerSlot * kDescriptorsPerSub;
     static constexpr uint64_t kCbSlotBytes        = 768ull; // >= sizeof(FinalPostCBData) (528B), 256B aligned
 
@@ -93,6 +94,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource>       mBloomQtrB;     // Invariant state: NON_PIXEL_SHADER_RESOURCE
     Microsoft::WRL::ComPtr<ID3D12Resource>       mPostAaScratch; // Lazy RGBA8 intermediate when postAaMode > 0 (UNORDERED_ACCESS)
     Microsoft::WRL::ComPtr<ID3D12Resource>       mDummyTex;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mDummyStencilTex;
     uint8_t*                                     mMappedCb = nullptr;
     uint32_t                                     mScratchW = 0u;
     uint32_t                                     mScratchH = 0u;

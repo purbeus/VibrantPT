@@ -3,6 +3,21 @@
 #include "brdf.hlsli"
 #include "emissive_palette.hlsli"
 
+uint PackOctNormal32(float3 n) {
+    n *= rcp(max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6));
+    float2 oct = (n.z >= 0.0) ? n.xy : ((1.0 - abs(n.yx)) * float2((n.x >= 0.0) ? 1.0 : -1.0, (n.y >= 0.0) ? 1.0 : -1.0));
+    uint2 q = uint2(clamp(round((oct * 0.5 + 0.5) * 65535.0), 0.0, 65535.0));
+    return (q.x & 0xFFFFu) | ((q.y & 0xFFFFu) << 16u);
+}
+float3 UnpackOctNormal32(uint packed) {
+    float2 oct = float2(float(packed & 0xFFFFu), float((packed >> 16u) & 0xFFFFu)) * (2.0 / 65535.0) - 1.0;
+    float3 n   = float3(oct.x, oct.y, 1.0 - abs(oct.x) - abs(oct.y));
+    if (n.z < 0.0) {
+        n.xy = (1.0 - abs(n.yx)) * float2((n.x >= 0.0) ? 1.0 : -1.0, (n.y >= 0.0) ? 1.0 : -1.0);
+    }
+    return (dot(n, n) > 1e-8) ? normalize(n) : float3(0.0, 1.0, 0.0);
+}
+
 float3 EnvBRDFApproxDLSS(float3 F0, float linearRoughness, float NdotV) {
     const float4 c0 = float4(-1.0, -0.0275, -0.572,  0.022);
     const float4 c1 = float4( 1.0,  0.0425,  1.040, -0.040);
@@ -218,7 +233,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
     }
 
     float4 c2 = g_Colortex2.Load(int3(px, 0)), c3 = g_Colortex3.Load(int3(px, 0));
-    float3 albedo = max(c1.rgb, 0.02), F0 = max(c2.rgb, 0.04);
+    float3 albedo = max(c1.rgb, 0.02), F0 = max(c2.rgb, 0.015);
     float  roughness = clamp(c2.a, 0.02, 1.0);
     uint   emTier   = matFlags & MAT_EMISSIVE_TIER_MASK;
     float3 emissive = float3(0.0, 0.0, 0.0);
@@ -676,30 +691,17 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                         irrad += dirRad * sssTint * (hgPhase * backMask * edgeMask * rimBoost * 0.95 * g_LightingTuningA.x);
                     }
                 }
-                // WO-021 Task 5A: Expanded MERS-style SSS (0 extra rays: entities, snow/ice, wax/honey/coral)
-                float f0MaxMers = max(F0.r, max(F0.g, F0.b));
-                if (!isFoliage && !isEndFlash && f0MaxMers < 0.15 && g_VvParityParamsA.y > 0.01 && g_SunRadiance.w > 0.01) {
-                    float  aLum = dot(albedo, float3(0.2126, 0.7152, 0.0722));
-                    float  aMax = max(albedo.r, max(albedo.g, albedo.b));
-                    float  aMin = min(albedo.r, min(albedo.g, albedo.b));
-                    float  aSat = (aMax - aMin) / max(aMax, 1e-4);
-                    float  sssW = 0.0;
-                    float3 sssT = float3(1.0, 1.0, 1.0);
-                    if (isDynEntity) {
-                        sssW = 0.35;
-                        sssT = float3(1.15, 0.78, 0.62);
-                    } else if (aLum > 0.68 && aSat < 0.18 && roughness > 0.55) {
-                        sssW = 0.42;
-                        sssT = float3(0.76, 0.94, 1.12);
-                    }
-                    // w49: Strictly entities and sunlit snow/ice get SSS (removed broad aSat>0.38 wrap that washed out wood/dirt/grass)
-                    if (sssW > 0.0) {
-                        float sVisM   = max(sunVis.r, max(sunVis.g, sunVis.b));
-                        if (sVisM > 0.02) {
-                            float wrap    = saturate((dot(N, sunDir) + 0.30) / 1.30) * (1.0 - saturate(dot(N, sunDir)));
-                            float backLit = pow(saturate(dot(V, -sunDir) * 0.5 + 0.5), 3.0) * sVisM;
-                            irrad += sssT * dirRad * ((wrap * 0.16 + backLit * 0.14) * sssW * g_VvParityParamsA.y * sVisM);
-                        }
+                // Native Mojang MERS Subsurface Scattering (driven by real gbuf1.a subsurface bit carried in c3.a — zero RGB guesses!)
+                bool hasNativeSss = (c3.a > 0.015 && c3.a < 0.035) || (c3.a > 0.095 && c3.a < 0.115) || (c3.a > 0.775 && c3.a < 0.815);
+                if (!isFoliage && !isEndFlash && hasNativeSss && g_VvParityParamsA.y > 0.01 && g_SunRadiance.w > 0.01) {
+                    float  sssW = isDynEntity ? 0.35 : 0.42;
+                    float3 sssT = isDynEntity ? lerp(float3(1.0, 1.0, 1.0), pow(max(albedo, float3(0.05, 0.05, 0.05)), 0.45), 0.55)
+                                              : lerp(float3(0.84, 0.94, 1.06), max(albedo, float3(0.15, 0.15, 0.15)), 0.40);
+                    float sVisM = max(sunVis.r, max(sunVis.g, sunVis.b));
+                    if (sVisM > 0.02) {
+                        float wrap    = saturate((dot(N, sunDir) + 0.30) / 1.30) * (1.0 - saturate(dot(N, sunDir)));
+                        float backLit = pow(saturate(dot(V, -sunDir) * 0.5 + 0.5), 3.0) * sVisM;
+                        irrad += sssT * dirRad * ((wrap * 0.16 + backLit * 0.14) * sssW * g_VvParityParamsA.y * sVisM);
                     }
                 }
             }
@@ -778,17 +780,21 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                             int3 cVox        = int3(floor(ecl.position));
                             bool isSolidSrc  = ((ecl.blockTypeId & 0x80000000u) != 0u);
                             bool isBeaconSrc = ((ecl.blockTypeId & 0x08000000u) != 0u);
-                            bool isBeamCol   = isBeaconSrc &&
+                            bool isBeamCol   = isBeaconSrc && isDynEntity &&
                                                (cVox.x == surfVoxel.x && cVox.z == surfVoxel.z &&
                                                 surfVoxel.y > cVox.y && surfVoxel.y <= 320);
                             if (isBeamCol) {
-                                float  beamPeak = max(albPeak, 0.04);
-                                float3 beamHue  = albedo * rcp(beamPeak);
-                                float3 vividCol = lerp(beamHue, float3(1.0, 1.0, 1.0), 0.16);
-                                float  beamAttn = lerp(0.85, 1.0, saturate(1.0 - float(surfVoxel.y - cVox.y) * (1.0 / 384.0)));
-                                emissive        = max(emissive, vividCol * (5.2 * beamAttn));
-                                needSurfEmit    = false;
-                                break;
+                                float beamDistY = max(directWorld.y - ecl.position.y - 0.65, 0.02);
+                                float beamClear = (beamDistY <= 0.10) ? 1.0 : TraceOpaqueShadowVisibility((ecl.position - g_CameraPos.xyz) + float3(0.0, 0.6, 0.0), float3(0.0, 1.0, 0.0), 0.01, beamDistY, RAY_MASK_OPAQUE);
+                                if (beamClear > 0.5) {
+                                    float  beamPeak = max(albPeak, 0.04);
+                                    float3 beamHue  = albedo * rcp(beamPeak);
+                                    float3 vividCol = lerp(beamHue, float3(1.0, 1.0, 1.0), 0.16);
+                                    float  beamAttn = lerp(0.85, 1.0, saturate(1.0 - float(surfVoxel.y - cVox.y) * (1.0 / 384.0)));
+                                    emissive        = max(emissive, vividCol * (5.2 * beamAttn));
+                                    needSurfEmit    = false;
+                                    break;
+                                }
                             } else if (albPeak > 0.28 && all(cVox == surfVoxel)) {
                                 if (isSolidSrc || (albPeak > 0.72 && albLuma > 0.48)) {
                                     float  peakC        = max(ecl.radiance.r, max(ecl.radiance.g, ecl.radiance.b));
@@ -810,16 +816,20 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                             int3 cVox        = int3(floor(cl.position));
                             bool isSolidSrc  = ((cl.blockTypeId & 0x80000000u) != 0u);
                             bool isBeaconSrc = ((cl.blockTypeId & 0x08000000u) != 0u);
-                            bool isBeamCol   = isBeaconSrc &&
+                            bool isBeamCol   = isBeaconSrc && isDynEntity &&
                                                (cVox.x == surfVoxel.x && cVox.z == surfVoxel.z &&
                                                 surfVoxel.y > cVox.y && surfVoxel.y <= 320);
                             if (isBeamCol) {
-                                float  beamPeak = max(albPeak, 0.04);
-                                float3 beamHue  = albedo * rcp(beamPeak);
-                                float3 vividCol = lerp(beamHue, float3(1.0, 1.0, 1.0), 0.16);
-                                float  beamAttn = lerp(0.85, 1.0, saturate(1.0 - float(surfVoxel.y - cVox.y) * (1.0 / 384.0)));
-                                emissive        = max(emissive, vividCol * (5.2 * beamAttn));
-                                needSurfEmit    = false;
+                                float beamDistY = max(directWorld.y - cl.position.y - 0.65, 0.02);
+                                float beamClear = (beamDistY <= 0.10) ? 1.0 : TraceOpaqueShadowVisibility((cl.position - g_CameraPos.xyz) + float3(0.0, 0.6, 0.0), float3(0.0, 1.0, 0.0), 0.01, beamDistY, RAY_MASK_OPAQUE);
+                                if (beamClear > 0.5) {
+                                    float  beamPeak = max(albPeak, 0.04);
+                                    float3 beamHue  = albedo * rcp(beamPeak);
+                                    float3 vividCol = lerp(beamHue, float3(1.0, 1.0, 1.0), 0.16);
+                                    float  beamAttn = lerp(0.85, 1.0, saturate(1.0 - float(surfVoxel.y - cVox.y) * (1.0 / 384.0)));
+                                    emissive        = max(emissive, vividCol * (5.2 * beamAttn));
+                                    needSurfEmit    = false;
+                                }
                             } else if (albPeak > 0.28 && all(cVox == surfVoxel)) {
                                 if (isSolidSrc || (albPeak > 0.72 && albLuma > 0.48)) {
                                     float  peakC        = max(cl.radiance.r, max(cl.radiance.g, cl.radiance.b));
@@ -1091,9 +1101,8 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                 float2 prevUv = currUv + mvec;
                 if (all(prevUv >= 0.0) && all(prevUv < 1.0)) {
                     int2 qPx = clamp(int2(prevUv * float2(g_RenderSize)), int2(0, 0), int2(g_RenderSize) - 1);
-                    float3 prevNRaw = g_Colortex3.Load(int3(qPx, 0)).rgb;
-                    float3 prevN    = (dot(prevNRaw, prevNRaw) > 1e-6) ? normalize(prevNRaw) : N;
                     DIReservoir prevR = g_PrevReservoirs[uint(qPx.y) * g_RenderSize.x + uint(qPx.x)];
+                    float3 prevN = UnpackOctNormal32(prevR.rngState);
                     float3 dHit = prevR.hitPos - directWorld;
                     float planeTol = min(max(0.06, distToCam * 0.006), 0.22);
                     float hitTolSq = min(max(0.25, distToCam * distToCam * 0.00045), 1.40);
@@ -1177,7 +1186,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     outRes.weightSum  = finalW;
                     outRes.M          = float(min(combM, 14u));
                     outRes.hitPos     = directWorld;
-                    outRes.rngState   = rng;
+                    outRes.rngState   = PackOctNormal32(N);
 
                     float3 tempContrib = EvalLocalEmitterContrib(l, directWorld, N, blScale);
                     float3 tempDiff    = min(tempContrib * (finalVis * finalW), float3(maxTailDiff, maxTailDiff, maxTailDiff)) * tailScale;
@@ -1219,7 +1228,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     }
                     if (outRes.lightIndex == 0xFFFFFFFFu) {
                         outRes.lightIndex = risSlotB; outRes.targetPdf = risTargetB; outRes.weightSum = tailWB;
-                        outRes.M = 1.0; outRes.hitPos = directWorld; outRes.rngState = rng;
+                        outRes.M = 1.0; outRes.hitPos = directWorld; outRes.rngState = PackOctNormal32(N);
                     }
                 }
             }
@@ -1331,9 +1340,13 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     float3 specTint = (g_ArtColorB.y > 0.005)
                         ? lerp(float3(1.0, 1.0, 1.0), float3(1.16, 1.04, 0.82), saturate(g_ArtColorB.y * 0.55) * saturate(g_SunRadiance.w * 3.0 + 0.25))
                         : float3(1.0, 1.0, 1.0);
-                    float rtSv = (IsWorldTexelRTMode() && !isDynEntity && !isFoliage) ? TraceOpaqueShadowVisibility(directOrigin, sL, 0.01, 256.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY) : 1.0;
-                    if (IsWorldTexelRTMode() && !isDynEntity && !isFoliage) sunVis = rtSv.xxx;
-                    specRad += min(F * (D * matteGain * ndlS), float3(2.6, 2.6, 2.6)) * g_SunRadiance.rgb * specTint * (cScale * rtSv);
+                    float3 specSunVis = sunVis;
+                    if (IsWorldTexelRTMode() && !isDynEntity && !isFoliage) {
+                        float rtSv = TraceOpaqueShadowVisibility(directOrigin, sL, 0.01, 256.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY);
+                        specSunVis = rtSv.xxx;
+                        sunVis     = specSunVis;
+                    }
+                    specRad += min(F * (D * matteGain * ndlS), float3(2.6, 2.6, 2.6)) * g_SunRadiance.rgb * specTint * (cScale * specSunVis);
                 }
             }
             if (isEndFlash && skyExposed && roughness < 0.68) {
@@ -1353,16 +1366,12 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                 }
             }
             // (1.2 Wave 2c: Grazing Rim Highlights removed)
-            // Sunlit + 1.2 W3 Moonlit 16x16 Snow & Sand Crystal Micro-Sparkle (0 extra rays)
+            // Crystal Micro-Sparkle strictly gated on native MERS subsurface snow/ice (never white wool/concrete/terracotta!)
             bool isNightTwk = (g_ArtStyleD.w > 0.005 && g_SunRadiance.w < -0.04);
-            if (g_WeatherOpticsA.w > 0.01 && skyExposed && !isFoliage && !isDynEntity && roughness > 0.45 && distToCam < 28.0 && (g_SunRadiance.w > 0.04 || isNightTwk)) {
-                float aLumSp = dot(albedo, float3(0.2126, 0.7152, 0.0722));
-                float aMaxSp = max(albedo.r, max(albedo.g, albedo.b));
-                float aMinSp = min(albedo.r, min(albedo.g, albedo.b));
-                float aSatSp = (aMaxSp - aMinSp) / max(aMaxSp, 1e-4);
-                bool  isSnowOrSand = (aLumSp > 0.58 && aSatSp < 0.16) || (aLumSp > 0.42 && albedo.r > albedo.b * 1.15 && albedo.g > albedo.b * 1.05 && aSatSp < 0.48);
-                float spVisOk = (IsWorldTexelRTMode() && !isDynEntity && !isFoliage && isSnowOrSand) ? TraceOpaqueShadowVisibility(directOrigin, normalize(g_SunDir.xyz), 0.01, 200.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY) : max(sunVis.r, max(sunVis.g, sunVis.b));
-                if (isSnowOrSand && spVisOk > 0.12) {
+            bool isNativeSssSnow = (c3.a > 0.015 && c3.a < 0.035) || (c3.a > 0.095 && c3.a < 0.115);
+            if (g_WeatherOpticsA.w > 0.01 && skyExposed && !isFoliage && !isDynEntity && isNativeSssSnow && roughness > 0.45 && distToCam < 28.0 && (g_SunRadiance.w > 0.04 || isNightTwk)) {
+                float spVisOk = (IsWorldTexelRTMode() && !isDynEntity && !isFoliage) ? TraceOpaqueShadowVisibility(directOrigin, normalize(g_SunDir.xyz), 0.01, 200.0, RAY_MASK_OPAQUE | RAY_MASK_ENTITY) : max(sunVis.r, max(sunVis.g, sunVis.b));
+                if (spVisOk > 0.12) {
                     int3   tx3 = int3(floor(directWorld * 16.0));
                     uint   sh  = uint(tx3.x * 73856093) ^ uint(tx3.y * 19349663) ^ uint(tx3.z * 83492791);
                     sh = (sh ^ (sh >> 13u)) * 1274126177u; sh ^= (sh >> 16u);

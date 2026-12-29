@@ -46,6 +46,7 @@ constexpr size_t kIdxCmdListReset                      = 10;
 constexpr size_t kIdxCmdListDrawInstanced              = 12;
 constexpr size_t kIdxCmdListDrawIndexedInstanced       = 13;
 constexpr size_t kIdxCmdListDispatch                   = 14;
+constexpr size_t kIdxCmdListOMSetStencilRef            = 24;
 constexpr size_t kIdxCmdListSetPipelineState            = 25;
 constexpr size_t kIdxCmdListResourceBarrier            = 26;
 constexpr size_t kIdxCmdListSetDescriptorHeaps         = 28;
@@ -334,6 +335,7 @@ void D3D12Runtime::LazyHookDevice(ID3D12Device* device) {
     RenderDragonFrontend::Instance().InitializeOnce();
 
     mRtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    mDsvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     mCbvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     void** vtbl = *reinterpret_cast<void***>(device);
@@ -381,6 +383,7 @@ void D3D12Runtime::LazyHookCommandList(ID3D12GraphicsCommandList* cmdList) {
     InstallSingleHook(vtbl[kIdxCmdListDrawInstanced], reinterpret_cast<void*>(&HookDrawInstanced), reinterpret_cast<void**>(&mOrigDrawInstanced));
     InstallSingleHook(vtbl[kIdxCmdListDrawIndexedInstanced], reinterpret_cast<void*>(&HookDrawIndexedInstanced), reinterpret_cast<void**>(&mOrigDrawIndexedInstanced));
     InstallSingleHook(vtbl[kIdxCmdListDispatch], reinterpret_cast<void*>(&HookDispatch), reinterpret_cast<void**>(&mOrigDispatch));
+    InstallSingleHook(vtbl[kIdxCmdListOMSetStencilRef], reinterpret_cast<void*>(&HookOMSetStencilRef), reinterpret_cast<void**>(&mOrigOMSetStencilRef));
     InstallSingleHook(vtbl[kIdxCmdListSetPipelineState], reinterpret_cast<void*>(&HookSetPipelineState), reinterpret_cast<void**>(&mOrigSetPipelineState));
     InstallSingleHook(vtbl[kIdxCmdListResourceBarrier], reinterpret_cast<void*>(&HookResourceBarrier), reinterpret_cast<void**>(&mOrigResourceBarrier));
     InstallSingleHook(vtbl[kIdxCmdListSetDescriptorHeaps], reinterpret_cast<void*>(&HookSetDescriptorHeaps), reinterpret_cast<void**>(&mOrigSetDescriptorHeaps));
@@ -1500,6 +1503,24 @@ void STDMETHODCALLTYPE D3D12Runtime::HookResourceBarrier(
     }
 }
 
+void STDMETHODCALLTYPE D3D12Runtime::HookOMSetStencilRef(
+    ID3D12GraphicsCommandList* self,
+    UINT                       StencilRef
+) {
+    auto& hook = Instance();
+    bool suppressCall = false;
+    if (g_InternalCallDepth == 0) {
+        auto& shard = hook.GetCmdListShard(self);
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto& st = shard.map[self];
+        st.origStencilRef = StencilRef;
+        suppressCall = st.stencilRefOverridden;
+    }
+    if (!suppressCall && hook.mOrigOMSetStencilRef != nullptr) {
+        hook.mOrigOMSetStencilRef(self, StencilRef);
+    }
+}
+
 void STDMETHODCALLTYPE D3D12Runtime::HookSetPipelineState(
     ID3D12GraphicsCommandList* self,
     ID3D12PipelineState*       pPipelineState
@@ -1509,20 +1530,35 @@ void STDMETHODCALLTYPE D3D12Runtime::HookSetPipelineState(
     if (profHook) QueryPerformanceCounter(&hp0);
     if (g_InternalCallDepth == 0) { RenderDragonFrontend::Instance().OnSetPipelineState(self, pPipelineState); }
     auto& hook = Instance();
+    ID3D12PipelineState* effectivePso = pPipelineState;
+    bool needsRefFF = false;
+    bool doSetStencilRef = false;
+    UINT stencilRefToApply = 0u;
     if (g_InternalCallDepth == 0) {
         if (RenderDragonDumper::Instance().IsRecording()) {
             RenderDragonDumper::Instance().RecordSetPipelineState(self, pPipelineState);
         }
-        if (!RenderDragonFrontend::Instance().IsRenderDragonPrimary() || RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self)) {
+        if (pPipelineState != nullptr) {
+            if (ID3D12PipelineState* compPso = RenderDragonFrontend::Instance().ResolveCompanionPso(self, pPipelineState, &needsRefFF)) {
+                effectivePso = compPso;
+            }
+        }
+        {
             auto& shard = hook.GetCmdListShard(self);
             std::lock_guard<std::mutex> lock(shard.mutex);
-            shard.map[self].pipelineState = pPipelineState;
-        }
-    }
-    ID3D12PipelineState* effectivePso = pPipelineState;
-    if (g_InternalCallDepth == 0 && pPipelineState != nullptr) {
-        if (ID3D12PipelineState* compPso = RenderDragonFrontend::Instance().ResolveSelectionOutlinePso(pPipelineState)) {
-            effectivePso = compPso;
+            auto& st = shard.map[self];
+            st.pipelineState = pPipelineState;
+            if (needsRefFF) {
+                if (!st.stencilRefOverridden) {
+                    st.stencilRefOverridden = true;
+                    doSetStencilRef         = true;
+                    stencilRefToApply       = 0xFFu;
+                }
+            } else if (st.stencilRefOverridden) {
+                st.stencilRefOverridden = false;
+                doSetStencilRef         = true;
+                stencilRefToApply       = st.origStencilRef;
+            }
         }
     }
     if (profHook) {
@@ -1530,6 +1566,9 @@ void STDMETHODCALLTYPE D3D12Runtime::HookSetPipelineState(
         core::FrameTelemetry::Instance().AddCpuHookQpcTicks(hp1.QuadPart - hp0.QuadPart);
     }
     hook.mOrigSetPipelineState(self, effectivePso);
+    if (doSetStencilRef && hook.mOrigOMSetStencilRef != nullptr) {
+        hook.mOrigOMSetStencilRef(self, stencilRefToApply);
+    }
 }
 
 void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
@@ -1641,7 +1680,10 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                         return;
                     }
                     hook.ProcessPendingWorldResetOnRenderThread();
-                    if (hook.EnsureRdSpliceResources(targets.width, targets.height)) {
+                    const DXGI_FORMAT opqDepthFmt = (targets.opaqueDepth != nullptr)
+                        ? targets.opaqueDepth->GetDesc().Format
+                        : DXGI_FORMAT_R24G8_TYPELESS;
+                    if (hook.EnsureRdSpliceResources(targets.width, targets.height, opqDepthFmt)) {
                         const uint32_t slotIdx = hook.mRdSpliceCursor % kRdSpliceSlots;
                         auto& slot = hook.mRdSpliceRing[slotIdx];
 
@@ -1724,9 +1766,13 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                             }
                         }
                         if (fwdBegIdx > baseGbufIdx) {
-                            targets.forwardBeginBeforeState = (fwdBegIdx == fwdBegBarrierIdx)
-                                ? kFwdPreBarrierState
-                                : static_cast<uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            if (fwdBegIdx == fwdBegBarrierIdx) {
+                                targets.forwardBeginBeforeState = kFwdPreBarrierState;
+                            } else if (selIdx >= 0 && fwdBegIdx == (selIdx + 1) && targets.selectionOutlineEndAfterState != 0u) {
+                                targets.forwardBeginBeforeState = targets.selectionOutlineEndAfterState;
+                            } else {
+                                targets.forwardBeginBeforeState = static_cast<uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            }
                         }
                         const bool deferredHdrSizeOk = targets.deferredHdrSeenThisFrame &&
                             (targets.deferredHdr != nullptr) &&
@@ -1749,18 +1795,24 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                                 WriteCalibrationLine(fbuf);
                             }
                         }
-                        // earliestActorScan: pick earliest ActorPrepass list in GPU order (fixes chest bevel flicker)
-                        int actorIdx = -1;
+                        // earliestActorScan: pick earliest ActorPrepass list in GPU order (fixes chest bevel flicker
+                        // and also snapshots pre-clear S8 bit 0x80 from MeshFallbackPrepass before CMD[15] clears stencil!)
+                        int actorIdx  = -1;
+                        int meshFbIdx = -1;
                         const UINT maxActorScan = (opaqueIdx > 0) ? static_cast<UINT>(opaqueIdx) : NumCommandLists;
                         for (UINT ai = 0u; ai < maxActorScan; ++ai) {
                             auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[ai]);
-                            if ((targets.firstActorPrepassCmdList != nullptr && ppCommandLists[ai] == targets.firstActorPrepassCmdList) ||
-                                RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(gcl)) {
+                            if (actorIdx < 0 &&
+                                ((targets.firstActorPrepassCmdList != nullptr && ppCommandLists[ai] == targets.firstActorPrepassCmdList) ||
+                                 RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(gcl))) {
                                 actorIdx = static_cast<int>(ai);
-                                break;
+                            }
+                            if (RenderDragonFrontend::Instance().IsCommandListMeshFallbackPrepass(gcl)) {
+                                meshFbIdx = static_cast<int>(ai);
                             }
                         }
-                        const bool hasPreActorCopy = (actorIdx >= 0 && actorIdx < opaqueIdx);
+                        const bool hasPreActorCopy        = (actorIdx >= 0 && actorIdx < opaqueIdx);
+                        const bool hasPreClearStencilCopy = hasPreActorCopy || (meshFbIdx >= 0 && meshFbIdx < opaqueIdx);
                         bool openA0 = false, openA = false, openA2 = false, openCPre = false, openC = false, openB = false;
                         auto resetPair = [](ID3D12CommandAllocator* a, ID3D12GraphicsCommandList4* l, bool& opened) noexcept -> bool {
                             if (a == nullptr || l == nullptr) return false;
@@ -1769,7 +1821,7 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                             return true;
                         };
                         const bool resetOk =
-                            (!hasPreActorCopy || resetPair(slot.allocA0.Get(), slot.listA0.Get(), openA0)) &&
+                            (!hasPreClearStencilCopy || resetPair(slot.allocA0.Get(), slot.listA0.Get(), openA0)) &&
                             resetPair(slot.allocA.Get(), slot.listA.Get(), openA) &&
                             (!hasTranslucentSplice || resetPair(slot.allocA2.Get(), slot.listA2.Get(), openA2)) &&
                             (!hasForwardSplice || (resetPair(slot.allocCPre.Get(), slot.listCPre.Get(), openCPre) &&
@@ -1780,7 +1832,7 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                             hook.RecordRdSpliceLists(
                                 slot.listA0.Get(), slot.listA.Get(), slot.listA2.Get(),
                                 slot.listCPre.Get(), slot.listC.Get(), slot.listB.Get(),
-                                targets, hasPreActorCopy, hasTranslucentSplice, hasForwardSplice,
+                                targets, hasPreActorCopy, hasPreClearStencilCopy, hasTranslucentSplice, hasForwardSplice,
                                 ppCommandLists,
                                 hasPreActorCopy ? static_cast<uint32_t>(actorIdx) : 0u,
                                 hasTranslucentSplice ? static_cast<uint32_t>(transIdx) : static_cast<uint32_t>(opaqueIdx)
@@ -1806,6 +1858,7 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                             for (UINT i = 0u; i < NumCommandLists; ++i) {
                                 const bool isAnchorIdx =
                                     static_cast<int>(i) == actorIdx ||
+                                    static_cast<int>(i) == meshFbIdx ||
                                     static_cast<int>(i) == opaqueIdx ||
                                     static_cast<int>(i) == transIdx ||
                                     static_cast<int>(i) == fwdBegIdx ||
@@ -1827,6 +1880,9 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                                     spliced.push_back(slot.listCPre.Get());
                                 }
                                 spliced.push_back(ppCommandLists[i]);
+                                if (!hasPreActorCopy && hasPreClearStencilCopy && static_cast<int>(i) == meshFbIdx) {
+                                    spliced.push_back(slot.listA0.Get());
+                                }
                                 if (static_cast<int>(i) == opaqueIdx) {
                                     spliced.push_back(slot.listA.Get());
                                 } else if (hasTranslucentSplice && static_cast<int>(i) == transIdx) {
@@ -1988,6 +2044,8 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCmdListReset(
     ID3D12PipelineState*       pInitialState
 ) {
     auto& hook = Instance();
+    ID3D12PipelineState* effectiveInitPso = pInitialState;
+    bool needsRefFF = false;
     if (g_InternalCallDepth == 0) {
         {
             auto& shard = hook.GetCmdListShard(self);
@@ -1999,9 +2057,23 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCmdListReset(
         if (pInitialState != nullptr) {
             RenderDragonFrontend::Instance().OnSetPipelineState(self, pInitialState);
             if (RenderDragonDumper::Instance().IsRecording()) RenderDragonDumper::Instance().RecordSetPipelineState(self, pInitialState);
+            if (ID3D12PipelineState* compPso = RenderDragonFrontend::Instance().ResolveCompanionPso(self, pInitialState, &needsRefFF)) {
+                effectiveInitPso = compPso;
+            }
+            if (needsRefFF) {
+                auto& shard = hook.GetCmdListShard(self);
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                auto& st = shard.map[self];
+                st.pipelineState        = pInitialState;
+                st.stencilRefOverridden = true;
+            }
         }
     }
-    return hook.mOrigCmdListReset(self, pAllocator, pInitialState);
+    const HRESULT hr = hook.mOrigCmdListReset(self, pAllocator, effectiveInitPso);
+    if (SUCCEEDED(hr) && needsRefFF && hook.mOrigOMSetStencilRef != nullptr) {
+        hook.mOrigOMSetStencilRef(self, 0xFFu);
+    }
+    return hr;
 }
 
 void STDMETHODCALLTYPE D3D12Runtime::HookCreateConstantBufferView(
@@ -2024,10 +2096,34 @@ void STDMETHODCALLTYPE D3D12Runtime::HookCopyDescriptorsSimple(
     D3D12_DESCRIPTOR_HEAP_TYPE  DescriptorHeapsType
 ) {
     auto& hook = Instance();
-    if (g_InternalCallDepth == 0 && DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && NumDescriptors > 0u) {
-        dxr::ActorGeometryCapture::Instance().CopyCbvDescriptors(
-            DestDescriptorRangeStart.ptr, SrcDescriptorRangeStart.ptr, NumDescriptors, hook.mCbvDescriptorSize
-        );
+    if (g_InternalCallDepth == 0 && NumDescriptors > 0u) {
+        if (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+            dxr::ActorGeometryCapture::Instance().CopyCbvDescriptors(
+                DestDescriptorRangeStart.ptr, SrcDescriptorRangeStart.ptr, NumDescriptors, hook.mCbvDescriptorSize
+            );
+        } else if (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_RTV && hook.mRtvDescriptorSize > 0u) {
+            std::lock_guard<std::mutex> lock(hook.mMutex);
+            for (UINT i = 0u; i < NumDescriptors; ++i) {
+                const SIZE_T srcPtr = SrcDescriptorRangeStart.ptr + static_cast<SIZE_T>(i) * hook.mRtvDescriptorSize;
+                const SIZE_T dstPtr = DestDescriptorRangeStart.ptr + static_cast<SIZE_T>(i) * hook.mRtvDescriptorSize;
+                auto it = hook.mRtvToResource.find(srcPtr);
+                if (it != hook.mRtvToResource.end()) {
+                    hook.mRtvToResource[dstPtr] = it->second;
+                    RenderDragonDumper::Instance().TrackRTV(D3D12_CPU_DESCRIPTOR_HANDLE{ dstPtr }, it->second, DXGI_FORMAT_UNKNOWN);
+                }
+            }
+        } else if (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_DSV && hook.mDsvDescriptorSize > 0u) {
+            std::lock_guard<std::mutex> lock(hook.mMutex);
+            for (UINT i = 0u; i < NumDescriptors; ++i) {
+                const SIZE_T srcPtr = SrcDescriptorRangeStart.ptr + static_cast<SIZE_T>(i) * hook.mDsvDescriptorSize;
+                const SIZE_T dstPtr = DestDescriptorRangeStart.ptr + static_cast<SIZE_T>(i) * hook.mDsvDescriptorSize;
+                auto it = hook.mDsvToResource.find(srcPtr);
+                if (it != hook.mDsvToResource.end()) {
+                    hook.mDsvToResource[dstPtr] = it->second;
+                    RenderDragonDumper::Instance().TrackDSV(D3D12_CPU_DESCRIPTOR_HANDLE{ dstPtr }, it->second, DXGI_FORMAT_UNKNOWN);
+                }
+            }
+        }
     }
     hook.mOrigCopyDescriptorsSimple(self, NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
 }
@@ -2120,11 +2216,12 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
                         for (UINT rp = 0u; rp < 16u; ++rp) {
                             if (st.rootCbvs[rp] != 0ull) { draw.cb0GpuVa = st.rootCbvs[rp]; break; }
                         }
-                        if (draw.cb0GpuVa == 0ull && st.cbvSrvUavHeap != nullptr) {
+                        if (draw.cb0GpuVa == 0ull && st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
                             const D3D12_GPU_DESCRIPTOR_HANDLE gStart = st.cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
                             const D3D12_CPU_DESCRIPTOR_HANDLE cStart = st.cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
+                            const UINT64 heapSpanBytes = static_cast<UINT64>(st.cbvSrvUavHeap->GetDesc().NumDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
                             for (UINT rp = 0u; rp < 16u; ++rp) {
-                                if (st.rootTables[rp].ptr >= gStart.ptr) {
+                                if (st.rootTables[rp].ptr >= gStart.ptr && (st.rootTables[rp].ptr - gStart.ptr) < heapSpanBytes) {
                                     const SIZE_T cpuPtr = cStart.ptr + static_cast<SIZE_T>(st.rootTables[rp].ptr - gStart.ptr);
                                     const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(cpuPtr);
                                     if (va != 0ull) { draw.cb0GpuVa = va; draw.cbvFromTable = true; break; }
@@ -2196,11 +2293,12 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
                         for (UINT rp = 0u; rp < 16u; ++rp) {
                             if (st.rootCbvs[rp] != 0ull) { draw.cb0GpuVa = st.rootCbvs[rp]; break; }
                         }
-                        if (draw.cb0GpuVa == 0ull && st.cbvSrvUavHeap != nullptr) {
+                        if (draw.cb0GpuVa == 0ull && st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
                             const D3D12_GPU_DESCRIPTOR_HANDLE gStart = st.cbvSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
                             const D3D12_CPU_DESCRIPTOR_HANDLE cStart = st.cbvSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
+                            const UINT64 heapSpanBytes = static_cast<UINT64>(st.cbvSrvUavHeap->GetDesc().NumDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
                             for (UINT rp = 0u; rp < 16u; ++rp) {
-                                if (st.rootTables[rp].ptr >= gStart.ptr) {
+                                if (st.rootTables[rp].ptr >= gStart.ptr && (st.rootTables[rp].ptr - gStart.ptr) < heapSpanBytes) {
                                     const SIZE_T cpuPtr = cStart.ptr + static_cast<SIZE_T>(st.rootTables[rp].ptr - gStart.ptr);
                                     const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(cpuPtr);
                                     if (va != 0ull) { draw.cb0GpuVa = va; draw.cbvFromTable = true; break; }
@@ -2848,7 +2946,7 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
         if (hook.mCameraUpdated) {
             ++hook.mFramesSinceCamera;
             ++hook.mFramesSinceCamPush;
-            if (hook.mFramesSinceCamPush > 15u) {
+            if (hook.mFramesSinceCamPush > 45u) {
                 hook.mCameraUpdated     = false;
                 hook.mFramesSinceCamera = 0u;
                 hook.mResetDlssHistory  = true;
@@ -2864,7 +2962,7 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
                 RenderDragonFrontend::Instance().SetLastFrameSpliced(false, false, false, false);
                 RenderDragonFrontend::Instance().ResetForMenuExit();
                 if (hook.mServices.logInfo != nullptr) {
-                    hook.mServices.logInfo("[RD_MENU] Camera idle >15 frames; disarmed world splice for main menu");
+                    hook.mServices.logInfo("[RD_MENU] Camera idle >45 frames; disarmed world splice for main menu");
                 }
             }
         }

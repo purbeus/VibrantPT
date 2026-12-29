@@ -41,6 +41,22 @@ void CSReduceLevel(uint3 dtid : SV_DispatchThreadID) {
     else { P.bboxMin = float3(1e20,1e20,1e20); P.bboxMax = float3(-1e20,-1e20,-1e20); }
     g_TreeNodes[nodeIdx] = P;
 }
+float ComputeBeaconTopY(EmissiveLight l) {
+    if (g_HasTlas == 0u || l.position.y >= 319.0) return 320.0;
+    RayDesc ray;
+    ray.Origin    = (l.position - g_CamPos) + float3(0.0, 0.6, 0.0);
+    ray.Direction = float3(0.0, 1.0, 0.0);
+    ray.TMin      = 0.01;
+    ray.TMax      = max(320.0 - l.position.y - 0.6, 0.1);
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(g_SceneTLAS, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0x01u, ray);
+    q.Proceed();
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        return clamp(l.position.y + 0.6 + q.CommittedRayT(), l.position.y, 320.0);
+    }
+    return 320.0;
+}
+
 // 8-probe stratified TLAS visibility test from emitter to an 8x8x8 grid cell (opaque walls only: RAY_MASK_OPAQUE=0x01).
 // Returns true if ANY of the 8 probes reaches the cell unobstructed; false if wall-occluded across all 8 corners.
 bool IsLightVisibleToCell(EmissiveLight l, float3 cellMin) {
@@ -114,7 +130,8 @@ void CSBuildTop4Grid(uint3 dtid : SV_DispatchThreadID) {
                 EmissiveLight cl = g_EmissiveLights[lSlot];
                 float3 clPos = cl.position;
                 if (((cl.blockTypeId & 0x08000000u) != 0u) && cellMax.y > cl.position.y) {
-                    clPos.y = clamp(cellMin.y + 4.0, cl.position.y, 320.0);
+                    float bTopY = ComputeBeaconTopY(cl);
+                    clPos.y = clamp(cellMin.y + 4.0, cl.position.y, bTopY);
                 }
                 float3 clamped = clamp(clPos, cellMin, cellMax);
                 float3 delta   = clPos - clamped;
@@ -156,8 +173,9 @@ void CSBuildTop4Grid(uint3 dtid : SV_DispatchThreadID) {
     float3 gMin = float3(float(g_GridMinX), float(g_GridMinY), float(g_GridMinZ));
     int3 c0 = max(int3(floor((l.position - rScan - gMin) * 0.125)), int3(0, 0, 0));
     int3 c1 = min(int3(floor((l.position + rScan - gMin) * 0.125)), int3(31, 31, 31));
+    float beaconTopY = isBeaconSrc ? ComputeBeaconTopY(l) : l.position.y;
     if (isBeaconSrc) {
-        c1.y = min(int(floor((320.0 - gMin.y) * 0.125)), 31);
+        c1.y = min(int(floor((beaconTopY - gMin.y) * 0.125)), 31);
     }
     if (any(c0 > c1)) return;
     [loop] for (int cz = c0.z; cz <= c1.z; ++cz) {
@@ -166,7 +184,7 @@ void CSBuildTop4Grid(uint3 dtid : SV_DispatchThreadID) {
                 float3 cellMin = gMin + float3(float(cx), float(cy), float(cz)) * 8.0;
                 float3 lEffPos = l.position;
                 if (isBeaconSrc && (cellMin.y + 8.0) > l.position.y) {
-                    lEffPos.y = clamp(cellMin.y + 4.0, l.position.y, 320.0);
+                    lEffPos.y = clamp(cellMin.y + 4.0, l.position.y, beaconTopY);
                 }
                 float3 d = max(max(cellMin - lEffPos, lEffPos - (cellMin + 8.0)), 0.0);
                 float d2 = dot(d, d);

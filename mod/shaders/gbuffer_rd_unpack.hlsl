@@ -36,6 +36,7 @@ Texture2D<float>                  g_RdDepth            : register(t3);
 StructuredBuffer<EntityMotionBox> g_EntityMotionBoxes  : register(t4);
 Texture3D<uint>                   g_VoxelBlockIdTex    : register(t5);
 Texture2D<float>                  g_PreActorDepth      : register(t6);
+Texture2D<uint2>                  g_RdStencil          : register(t7);
 
 RWTexture2D<unorm float4> g_DstC1    : register(u0);
 RWTexture2D<unorm float4> g_DstC2    : register(u1);
@@ -196,11 +197,21 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     float  metalness    = saturate((c0.a - (128.0 / 255.0)) * (255.0 / 127.0));
     float  subsurface   = saturate(((127.0 / 255.0) - c0.a) * (255.0 / 127.0));
 
-    // 2. Emissive / Ambient / LinearRoughness (R16G16B16A16_UINT)
-    uint4 u               = g_RdEmissiveAmbRough.Load(int3(srcPx, 0));
-    float emissive        = float(u.x & 0xFFu) * (1.0 / 255.0);
-    float linearRoughness = clamp(float((u.x >> 8u) & 0xFFu) * (1.0 / 255.0), 0.04, 1.0);
-    float rawSkyLight     = float(u.w & 0xFFu) * (1.0 / 255.0);
+    // 2. Full 64-bit gbuf0Uint16 decode (DXIL + live verified):
+    //    u.x[7:0]=emissive, u.x[15:8]=linearRoughness,
+    //    u.y/u.z=RGBM blockLight (range 6.0),
+    //    u.w[7:0]=8-bit skyLight, u.w[8]=actorFlag, u.w[11:9]=3-bit cardinal geoN (0=smooth, 1=X, 2=Y, 3=Z, bit2=sign)
+    uint4  u               = g_RdEmissiveAmbRough.Load(int3(srcPx, 0));
+    float  emissive        = float(u.x & 0xFFu) * (1.0 / 255.0);
+    float  linearRoughness = clamp(float((u.x >> 8u) & 0xFFu) * (1.0 / 255.0), 0.04, 1.0);
+    float3 blockLightRGB   = float3(float((u.y >> 8u) & 0xFFu), float(u.y & 0xFFu), float((u.z >> 8u) & 0xFFu)) *
+                             (float(u.z & 0xFFu) * (6.0 / 65025.0));
+    float  rawSkyLight     = float(u.w & 0xFFu) * (1.0 / 255.0);
+    uint   cardGeoCode     = (u.w >> 9u) & 7u;
+    uint   cardGeoAxis     = cardGeoCode & 3u;
+    float  cardGeoSign     = ((cardGeoCode & 4u) != 0u) ? -1.0 : 1.0;
+    uint   rdStencilS8     = g_RdStencil.Load(int3(srcPx, 0)).g;
+    bool   isMeshFallbackPrepass = ((rdStencilS8 & 0x80u) != 0u);
 
     // 3. World-space octahedral normal + native Mojang motion vector (R16G16B16A16_FLOAT)
     float4 gbuf2   = g_RdNormal.Load(int3(srcPx, 0));
@@ -234,11 +245,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
     float  entityMask        = isActorPx ? 0.75 : 0.0;
     bool   usedNativeActorMv = false;
     if (isActorPx) {
-        // w81: Verified via ActorPrepass.material.bin PS DXIL: SV_Target2.zw = (currNdc - prevNdc) * 0.5.
+        // Verified via ActorPrepass.material.bin PS DXIL: SV_Target2.zw = (currNdc - prevNdc) * 0.5.
         // Convert to colortex4 D3D12 Y-down UV space (prevUv - currUv): (-gbuf2.z, +gbuf2.w).
+        // Trust valid (0, 0) native actor MVs so stationary mobs/chests/shulkers don't fall back to coarse AABBs!
         float2 nativeMv = float2(-rdMvRaw.x, rdMvRaw.y);
         float  natLenSq = dot(nativeMv, nativeMv);
-        if (!any(isnan(nativeMv)) && !any(isinf(nativeMv)) && natLenSq > 1e-10 && natLenSq < 4.0) {
+        if (!any(isnan(nativeMv)) && !any(isinf(nativeMv)) && natLenSq < 4.0) {
             mv                = nativeMv;
             usedNativeActorMv = true;
         }
@@ -251,18 +263,14 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // When VibrantPT IntegratedPBR+ has precedence (packPbrBlend -> 0), keep block face normals crisp & axis-aligned
-    // so Stage D native-res extruded 16x16 bevel normals dominate over soft pack bump maps (e.g. Actions & Stuff).
+    // Use Mojang's exact hardware 3-bit cardinal geometric normal from gbuf0Uint16.w[11:9]
+    // instead of an approximate max(absN) > 0.78 threshold snap.
     float3 origWorldN = worldN;
-    if (genNormEnabled && packPbrBlend < 0.99 && entityMask < 0.5 && subsurface <= 0.15) {
-        float3 absN = abs(worldN);
-        if (max(absN.x, max(absN.y, absN.z)) > 0.78) {
-            float  ix   = step(absN.y, absN.x) * step(absN.z, absN.x);
-            float  iy   = (1.0 - ix) * step(absN.z, absN.y);
-            float  iz   = 1.0 - ix - iy;
-            float3 geoN = float3(ix * sign(worldN.x), iy * sign(worldN.y), iz * sign(worldN.z));
-            worldN      = normalize(lerp(geoN, worldN, packPbrBlend));
-        }
+    if (genNormEnabled && packPbrBlend < 0.99 && entityMask < 0.5 && subsurface <= 0.15 && cardGeoAxis != 0u) {
+        float3 geoN = (cardGeoAxis == 1u) ? float3(cardGeoSign, 0.0, 0.0)
+                    : (cardGeoAxis == 2u) ? float3(0.0, cardGeoSign, 0.0)
+                                          : float3(0.0, 0.0, cardGeoSign);
+        worldN      = normalize(lerp(geoN, worldN, packPbrBlend));
     }
 
     float3 worldPos      = g_CameraPos.xyz + relP;
@@ -297,12 +305,12 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         float3 inDirE = (dot(relP, relP) > 1e-8) ? normalize(relP) : -origWorldN;
         uint   eCls   = g_VoxelBlockIdTex.Load(int4(int3(uint3(int3(floor(worldPos - origWorldN * 0.08))) & 255u), 0));
         if (eCls == 0u) eCls = g_VoxelBlockIdTex.Load(int4(int3(uint3(int3(floor(worldPos + inDirE * 0.08))) & 255u), 0));
-        if (eCls == 12u || eCls == 13u || eCls == 25u || eCls == 56u || eCls == 59u) {
+        if (eCls == 12u || eCls == 13u || eCls == 25u || eCls == 56u || eCls == 59u || eCls == 61u || eCls == 65u || eCls == 66u) {
             blkClass = eCls;
         }
     }
     // w56: Systematic Native-MERS + 5-Tier Physical Material Model (replaces fragile per-block RGB heuristics!)
-    bool isFoliageMat = (blkClass == 1u) || (subsurface > 0.15 && blkClass != 26u && emissive <= 0.02 && blkClass == 0u);
+    bool isFoliageMat = (blkClass == 1u || blkClass == 64u) || (subsurface > 0.15 && blkClass != 26u && emissive <= 0.02 && blkClass == 0u);
     if (isFoliageMat) {
         matFlags |= MAT_FLAG_FOLIAGE_CUTOUT;
     }
@@ -376,24 +384,20 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         ipbrF0 = float3(0.035, 0.035, 0.035);
         ipbrR  = 0.06;
     } else if (blkClass == 30u || blkClass == 28u || (metalness > 0.45 && blkClass != 38u && blkClass != 39u && blkClass != 60u)) {
-        // 4. Native Metals (uses Mojang/pack MERS metalness + roughness; weathered copper patina auto-matte)
-        float patina = smoothstep(0.02, 0.14, s.g - s.r) * smoothstep(0.01, 0.08, s.g - s.b * 0.90);
-        float3 mF0   = clamp(lerp(float3(0.20, 0.20, 0.20), linearAlbedo * 0.88, 0.85) * metalReflBoost, float3(0.18, 0.18, 0.18), float3(0.88, 0.88, 0.88));
-        float  mR    = clamp(lerp(0.26, linearRoughness, 0.55) * rcp(max(metalReflBoost, 0.5)), 0.14, 0.48);
-        ipbrF0 = lerp(mF0, float3(0.045, 0.045, 0.045), patina);
-        ipbrR  = lerp(mR, clamp(0.64 - albLum * 0.08, 0.52, 0.72), patina);
-    } else if ((blkClass == 25u && s.r > s.b + 0.14 && s.r > 0.24) ||
-               (blkClass == 0u && maxRelAxis >= 122.0 &&
-                ((origWorldN.y > 0.70 && s.r > 0.62 && s.r > s.b * 3.0 && s.g > 0.18 && s.g < s.r * 0.88) ||
-                 (isNetherDim && s.r > 0.74 && s.g > 0.24 && s.r > s.b * 3.5 && s.g < s.r * 0.90)))) {
-        // 1.2 W3d / 1.3 W2b: Molten lava & distant Nether lava-fall/fire self-emission independent of LightGrid & 122m voxel box
+        // 4. Native Metals: drive metallic vs oxidized dielectric strictly from Mojang/pack MERS metalness + roughness
+        float effMetal = (metalness > 0.04) ? metalness : ((blkClass == 30u || blkClass == 28u) ? saturate(1.0 - smoothstep(0.55, 0.85, linearRoughness)) : 0.0);
+        float3 mF0     = clamp(lerp(float3(0.20, 0.20, 0.20), linearAlbedo * 0.88, 0.85) * metalReflBoost, float3(0.18, 0.18, 0.18), float3(0.88, 0.88, 0.88));
+        float  mR      = clamp(lerp(0.26, linearRoughness, 0.55) * rcp(max(metalReflBoost, 0.5)), 0.14, 0.48);
+        ipbrF0 = lerp(float3(0.045, 0.045, 0.045), mF0, effMetal);
+        ipbrR  = lerp(clamp(linearRoughness, 0.48, 0.78), mR, effMetal);
+    } else if (blkClass == 25u) {
+        // Molten lava (voxel-verified class 25u; distant lava beyond 122m uses native gbuf0 emissive/blocklight)
         float heatFrac = saturate((s.r * 0.65 + s.g * 0.35 - 0.24) * 1.45);
         linearAlbedo = lerp(linearAlbedo, lerp(float3(0.95, 0.22, 0.005), float3(1.00, 0.46, 0.012), heatFrac), 0.48);
         ipbrF0  = float3(0.04, 0.04, 0.04);
         ipbrR   = lerp(0.56, 0.24, heatFrac);
         ipbrEmT = uint(clamp(round(lerp(10.0, 14.0, heatFrac)), 10.0, 14.0));
-    } else if (blkClass == 57u || blkClass == 58u ||
-               (isNetherDim && blkClass == 0u && maxRelAxis >= 122.0 && s.b > 0.84 && s.g > 0.78 && s.b > s.r * 2.6 && s.r < 0.26)) {
+    } else if (blkClass == 57u || blkClass == 58u) {
         float flameHeat = saturate((max(s.r, max(s.g, s.b)) - 0.10) * 1.35);
         if (blkClass == 57u) { linearAlbedo = lerp(linearAlbedo, lerp(float3(1.00, 0.22, 0.008), float3(1.00, 0.54, 0.035), flameHeat), 0.45); }
         else { linearAlbedo = lerp(linearAlbedo, lerp(float3(0.03, 0.56, 0.78), float3(0.18, 0.92, 1.00), flameHeat), 0.28); }
@@ -405,29 +409,28 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
         ipbrF0 = float3(f0S, f0S, f0S);
         ipbrR  = clamp((0.26 - albLum * 0.08) * rcp(max(dielecGlossBoost, 0.5)), 0.14, 0.34);
     } else if (blkClass == 54u || blkClass == 55u) {
-        // w86: Lit Copper Bulb (all 8 waxed/unwaxed variants) — keep copper/oxidized outer frame crisp metallic while lighting inner bulb window
-        float patina = smoothstep(0.02, 0.14, s.g - s.r) * smoothstep(0.01, 0.08, s.g - s.b * 0.90);
-        float3 mF0   = clamp(lerp(float3(0.20, 0.20, 0.20), linearAlbedo * 0.88, 0.85) * metalReflBoost, float3(0.18, 0.18, 0.18), float3(0.88, 0.88, 0.88));
-        float  mR    = clamp(lerp(0.26, linearRoughness, 0.55) * rcp(max(metalReflBoost, 0.5)), 0.14, 0.48);
-        ipbrF0 = lerp(mF0, float3(0.045, 0.045, 0.045), patina);
-        ipbrR  = lerp(mR, clamp(0.64 - albLum * 0.08, 0.52, 0.72), patina);
+        // Lit Copper Bulb (all 8 waxed/unwaxed variants) — native MERS metalness/roughness + emissive bulb window
+        float effMetal = (metalness > 0.04) ? metalness : saturate(1.0 - smoothstep(0.55, 0.85, linearRoughness));
+        float3 mF0     = clamp(lerp(float3(0.20, 0.20, 0.20), linearAlbedo * 0.88, 0.85) * metalReflBoost, float3(0.18, 0.18, 0.18), float3(0.88, 0.88, 0.88));
+        float  mR      = clamp(lerp(0.26, linearRoughness, 0.55) * rcp(max(metalReflBoost, 0.5)), 0.14, 0.48);
+        ipbrF0 = lerp(float3(0.045, 0.045, 0.045), mF0, effMetal);
+        ipbrR  = lerp(clamp(linearRoughness, 0.48, 0.78), mR, effMetal);
         float3 absNw = abs(origWorldN);
         float3 fracP = frac(worldPos);
         float2 faceUv = (absNw.y > absNw.x && absNw.y > absNw.z) ? fracP.xz
                       : (absNw.x > absNw.z)                     ? fracP.zy
                                                                  : fracP.xy;
         bool inBulbWin = (faceUv.x >= 0.28 && faceUv.x <= 0.72 && faceUv.y >= 0.28 && faceUv.y <= 0.72);
-        bool warmCore  = (s.r > 0.40 && s.g > 0.18 && s.r > s.b * 1.35);
-        if (emissive > 0.04 || (inBulbWin && (emissive > 0.01 || warmCore))) {
+        if (emissive > 0.04 || (inBulbWin && (emissive > 0.01 || blockLightRGB.r > 0.35))) {
             ipbrF0  = float3(0.032, 0.032, 0.032);
             ipbrR   = 0.62;
             ipbrEmT = (blkClass == 55u) ? 14u : 11u;
         }
-    } else if (blkClass >= 11u && blkClass <= 25u) {
-        // Emitter blocks: trust native MERS emissive from gbuf0Uint16.x; only suppress lower wooden torch sticks
-        uint bEm = blkClass - 10u;
+    } else if ((blkClass >= 11u && blkClass <= 25u) || blkClass == 61u || blkClass == 62u || blkClass == 63u) {
+        // Emitter blocks: trust native MERS emissive from gbuf0Uint16.x; only suppress lower wooden torch sticks (19u/20u)
+        uint bEm = (blkClass <= 25u) ? (blkClass - 10u) : 12u;
         ipbrF0 = float3(0.032, 0.032, 0.032);
-        ipbrR  = (bEm == 4u || bEm == 7u || bEm == 9u || bEm == 10u) ? 0.94 : 0.62;
+        ipbrR  = (bEm == 4u || bEm == 7u || bEm == 9u || bEm == 10u || blkClass == 62u) ? 0.94 : 0.62;
         if (blkClass == 13u && entityMask >= 0.5) {
             // w82: Ender Chest (ActorPrepass block entity) -> subtle mystical glow on teal eye & dark obsidian shell (keep silver latch metallic)
             bool isTealEye = (s.g > s.r + 0.08 && s.b > s.r + 0.04 && s.g > 0.25);
@@ -436,125 +439,60 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             } else if (albLum < 0.16) {
                 ipbrEmT = 2u;
             }
-        } else if (blkClass == 25u && albLum > 0.06 && s.b > 0.10 && s.g > 0.10 && s.b >= s.r * 0.50) {
-            // w82/w83: Beacon inner star core -> crisp glowing cyan-white emission (leaves obsidian base & orange lava untouched)
+        } else if (blkClass == 61u && albLum > 0.06 && s.b > 0.10 && s.g > 0.10 && s.b >= s.r * 0.50) {
+            // w82/w83: Beacon inner star core (split ID 61u, never collides with lava 25u!)
             ipbrEmT = 15u;
-        } else if (blkClass == 18u && albLum > 0.42 && s.r > 0.72 && s.g > 0.65 && s.b > 0.58) {
-            // v1.3 W3: End Rod white-lavender shaft glow (leaves dark purple base non-emissive)
+        } else if (blkClass == 63u && albLum > 0.42 && s.r > 0.72 && s.g > 0.65 && s.b > 0.58) {
+            // v1.3 W3: End Rod white-lavender shaft glow (split ID 63u, never collides with lit furnace 18u!)
             ipbrEmT = 13u;
         } else if (blkClass == 12u && (s.r + s.b) > 0.55 && s.b > s.g * 1.10) {
-            // v1.3 W3: Dragon Egg / Chorus Flower royal violet-magenta glow
+            // v1.3 W3: Chorus Flower royal violet-magenta glow
             ipbrEmT = 11u;
         }
-        if ((bEm == 9u || bEm == 10u) && frac(worldPos.y) <= 0.47 && emissive <= 0.04) {
+        if ((blkClass == 19u || blkClass == 20u) && frac(worldPos.y) <= 0.47 && emissive <= 0.04) {
             matFlags &= ~MAT_EMISSIVE_TIER_MASK;
             emissive = 0.0;
         }
+    } else if (blkClass == 65u || blkClass == 66u) {
+        // Shulker Box (65u: satin chitin shell) & Decorated Pot (66u: matte terracotta ceramic)
+        ipbrF0 = float3(0.036, 0.036, 0.036);
+        ipbrR  = (blkClass == 65u) ? 0.58 : 0.84;
     }
-    else if (entityMask >= 0.5 && blkClass == 0u) {
+    // Exact hardware PSO-based Beacon Beam Inner Core detection (Phase 0 live-verified in Scenes 3, 4, 15):
+    // MeshFallbackPrepass (S8 bit 0x80 captured pre-clear in mPreActorDepth) draws the inner opaque beacon beam core
+    // with MERSUniforms (emissive==0, skyLight==1.0, full pure-white RGBM blockLightRGB==[1,1,1], vertical face normal).
+    // Works identically for white and all 16 stained-glass dye colors, at any pitch/distance, with zero morphology hacks!
+    bool isExactBeaconCore = isMeshFallbackPrepass && (emissive <= 0.01) && (rawSkyLight >= 0.90) &&
+                             (min(blockLightRGB.r, min(blockLightRGB.g, blockLightRGB.b)) >= 0.90) &&
+                             (abs(origWorldN.y) < 0.25);
+    if (isExactBeaconCore) {
+        ipbrEmT      = 15u;
+        linearAlbedo = max(linearAlbedo, linearAlbedo * 1.15 + s * 0.14);
+        ipbrF0       = float3(0.04, 0.04, 0.04);
+        ipbrR        = 0.92;
+    } else if (entityMask >= 0.5 && blkClass == 0u) {
         // Trust native Mojang MERS emissive channel (Endermen/Spider eyes, Blazes, Magma Cubes, Glow Squid, Warden, Allay)
-        // without over-amplifying tiny sheen noise (<0.035) on Happy Ghasts/mobs or falsely lighting pots/banners.
         if (emissive > 0.035) {
             ipbrEmT = max(ipbrEmT, uint(clamp(round(emissive * 15.0), 2.0, 14.0)));
         }
-        // Stained-glass / colored BeaconBeam inner core rendered in actor prepass with emissive == 0:
-        // Verify BOTH tall vertical column geometry (ySpan > 1.2m, <0.65m XZ drift, flat vertical normal, uniform color)
-        // AND strict horizontal narrowness (<0.70m wide on BOTH left & right!) -> 100% rejects 4x4x4 Happy Ghasts & wide
-        // mob/banner faces while making single & triple stained-glass beacons glow vibrantly day & night!
-        if (ipbrEmT == 0u && abs(origWorldN.y) < 0.08 && sPeak > 0.08) {
-            int2 srcMaxB = int2(g_SrcSize) - 1;
-            int  vStepB  = max(int(g_SrcSize.y / 45u), 16);
-            int  vStepH  = max(vStepB / 2, 8);
-            bool vertOk  = false;
-            float pxPerM = 0.0;
-            [unroll] for (int vi = 0; vi < 2; ++vi) {
-                if (vertOk) break;
-                int  vs    = (vi == 0) ? vStepB : vStepH;
-                int2 upPxB = clamp(int2(srcPx) + int2(0, -vs), int2(0, 0), srcMaxB);
-                int2 dnPxB = clamp(int2(srcPx) + int2(0,  vs), int2(0, 0), srcMaxB);
-                float dUpB = g_RdDepth.Load(int3(upPxB, 0));
-                float dDnB = g_RdDepth.Load(int3(dnPxB, 0));
-                bool skyUpB = (g_DepthInverted == 0u) ? (dUpB >= 0.99999) : (dUpB <= 1e-5);
-                bool skyDnB = (g_DepthInverted == 0u) ? (dDnB >= 0.99999) : (dDnB <= 1e-5);
-                if (!skyUpB && !skyDnB) {
-                    float2 uvUpB = (float2(upPxB) + 0.5) / float2(g_SrcSize);
-                    float2 uvDnB = (float2(dnPxB) + 0.5) / float2(g_SrcSize);
-                    float4 rUpH  = mul(float4(uvUpB.x * 2.0 - 1.0, 1.0 - uvUpB.y * 2.0, dUpB, 1.0), g_InvViewProj);
-                    float4 rDnH  = mul(float4(uvDnB.x * 2.0 - 1.0, 1.0 - uvDnB.y * 2.0, dDnB, 1.0), g_InvViewProj);
-                    float3 rUpP  = rUpH.xyz * ((abs(rUpH.w) > 1e-6) ? rcp(rUpH.w) : 1.0);
-                    float3 rDnP  = rDnH.xyz * ((abs(rDnH.w) > 1e-6) ? rcp(rDnH.w) : 1.0);
-                    float  xzDrU = length(rUpP.xz - relP.xz);
-                    float  xzDrD = length(rDnP.xz - relP.xz);
-                    float  ySpan = abs(rUpP.y - rDnP.y);
-                    float3 cUpB  = g_RdColorMetalSss.Load(int3(upPxB, 0)).rgb;
-                    float3 cDnB  = g_RdColorMetalSss.Load(int3(dnPxB, 0)).rgb;
-                    if (xzDrU < 0.65 && xzDrD < 0.65 && ySpan > 1.20 &&
-                        length(cUpB - s) < 0.16 && length(cDnB - s) < 0.16) {
-                        vertOk = true;
-                        pxPerM = (2.0 * float(vs)) * rcp(max(ySpan, 0.25));
-                    }
-                }
-            }
-            if (vertOk && pxPerM > 1.0) {
-                // Probe +/-0.38m and +/-0.62m horizontally in world-matched pixels:
-                // a 0.40m BeaconBeam MUST drop off on BOTH sides (even between 1m-spaced triple beacons!),
-                // whereas a 4.0m Happy Ghast stays flat & continuous on at least one side!
-                int h1 = clamp(int(round(0.38 * pxPerM)), 3, int(g_SrcSize.x / 10u));
-                int h2 = clamp(int(round(0.62 * pxPerM)), h1 + 2, int(g_SrcSize.x / 6u));
-                bool leftOff  = false;
-                bool rightOff = false;
-                [unroll] for (int hi = 0; hi < 2; ++hi) {
-                    int hs = (hi == 0) ? h1 : h2;
-                    int2 lPx = clamp(int2(srcPx) + int2(-hs, 0), int2(0, 0), srcMaxB);
-                    int2 rPx = clamp(int2(srcPx) + int2( hs, 0), int2(0, 0), srcMaxB);
-                    float dL = g_RdDepth.Load(int3(lPx, 0));
-                    float dR = g_RdDepth.Load(int3(rPx, 0));
-                    bool skyL = (g_DepthInverted == 0u) ? (dL >= 0.99999) : (dL <= 1e-5);
-                    bool skyR = (g_DepthInverted == 0u) ? (dR >= 0.99999) : (dR <= 1e-5);
-                    if (skyL) {
-                        leftOff = true;
-                    } else if (!leftOff) {
-                        float2 uvL = (float2(lPx) + 0.5) / float2(g_SrcSize);
-                        float4 rLH = mul(float4(uvL.x * 2.0 - 1.0, 1.0 - uvL.y * 2.0, dL, 1.0), g_InvViewProj);
-                        float3 rLP = rLH.xyz * ((abs(rLH.w) > 1e-6) ? rcp(rLH.w) : 1.0);
-                        float3 cL  = g_RdColorMetalSss.Load(int3(lPx, 0)).rgb;
-                        if (abs(dot(rLP - relP, origWorldN)) > 0.18 || length(rLP.xz - relP.xz) > 0.85 || length(cL - s) > 0.16) {
-                            leftOff = true;
-                        }
-                    }
-                    if (skyR) {
-                        rightOff = true;
-                    } else if (!rightOff) {
-                        float2 uvR = (float2(rPx) + 0.5) / float2(g_SrcSize);
-                        float4 rRH = mul(float4(uvR.x * 2.0 - 1.0, 1.0 - uvR.y * 2.0, dR, 1.0), g_InvViewProj);
-                        float3 rRP = rRH.xyz * ((abs(rRH.w) > 1e-6) ? rcp(rRH.w) : 1.0);
-                        float3 cR  = g_RdColorMetalSss.Load(int3(rPx, 0)).rgb;
-                        if (abs(dot(rRP - relP, origWorldN)) > 0.18 || length(rRP.xz - relP.xz) > 0.85 || length(cR - s) > 0.16) {
-                            rightOff = true;
-                        }
-                    }
-                }
-                if (leftOff && rightOff) {
-                    ipbrEmT = 15u;
-                    linearAlbedo = max(linearAlbedo, s * 0.55);
-                }
-            }
-        }
     }
-    if (ipbrEmT > 0u && packPbrBlend < 0.75) {
+    if (ipbrEmT > 0u && (packPbrBlend < 0.75 || isExactBeaconCore)) {
         uint curT = matFlags & MAT_EMISSIVE_TIER_MASK;
         matFlags = (matFlags & ~MAT_EMISSIVE_TIER_MASK) | (max(curT, ipbrEmT) & MAT_EMISSIVE_TIER_MASK);
     }
     float3 rawF0    = lerp(float3(0.04, 0.04, 0.04), clamp(linearAlbedo, float3(0.04, 0.04, 0.04), float3(0.96, 0.96, 0.96)), metalness);
     float3 f0       = lerp(ipbrF0, rawF0, packPbrBlend);
     float  outRough = lerp(ipbrR, linearRoughness, packPbrBlend);
-    if (emissive > 0.02) { outRough = max(outRough, 0.30); }
+    if (emissive > 0.02 || isExactBeaconCore) { outRough = max(outRough, 0.30); }
 
-    // A3: Carry strict native skylight==15 (rawSkyLight >= 0.96, >=245/255) into colortex3.a for static/rail blocks
-    // (static: 0.00 -> 0.08, rail: 0.25 -> 0.33; actors stay 0.75; preserves all c3.a <= 0.5 / rail [0.15..0.40] / actor [0.60..0.88] tests)
+    // Carry native skylight==15 (rawSkyLight >= 0.96) + native MERS subsurface (> 0.08) in colortex3.a
+    // preserving exact disjoint bands: static [0.00/0.02/0.08/0.10], rail [0.25/0.33], actor [0.75/0.79]
     float outC3Alpha = entityMask;
     if (entityMask < 0.50 && rawSkyLight >= 0.96) {
         outC3Alpha += 0.08;
+    }
+    if (subsurface > 0.08 && !isFoliageMat) {
+        outC3Alpha += (entityMask >= 0.50) ? 0.04 : 0.02;
     }
 
     g_DstC1[dstPx]    = float4(linearAlbedo, float(matFlags) / 255.0);

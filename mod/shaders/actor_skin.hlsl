@@ -44,7 +44,8 @@ RWByteAddressBuffer g_OutVerts  : register(u0, space0);
 
 uint LoadIndexSafe(uint idxPos) {
     if (g_IsIndexed == 0u) {
-        return g_StartIndex + idxPos;
+        // baseIdx already includes g_StartIndex (StartVertexLocation); do NOT add g_StartIndex twice!
+        return idxPos;
     }
     if (g_Is16BitIndex != 0u) {
         uint byteOff = idxPos * 2u;
