@@ -227,9 +227,9 @@ bool GpuDrivenTerrain::Initialize(
     mConfig = config;
 
     if (!CreateCoreBuffers() ||
-        !CreateCommandSignature() ||
         !CreateDescriptorHeaps() ||
-        !CreateRootSignaturesAndPsos(bytecodes)) {
+        !CreateRootSignaturesAndPsos(bytecodes) ||
+        !CreateCommandSignature()) {
         Shutdown();
         return false;
     }
@@ -301,9 +301,10 @@ void GpuDrivenTerrain::Shutdown() noexcept {
 }
 
 bool GpuDrivenTerrain::CreateCoreBuffers() noexcept {
+    constexpr uint64_t kIndirectDrawCmdBytes = sizeof(uint32_t) + sizeof(D3D12_DRAW_ARGUMENTS);
     const uint64_t arenaBytes    = static_cast<uint64_t>(mConfig.maxQuads) * sizeof(TerrainQuad);
     const uint64_t descBytes     = static_cast<uint64_t>(mConfig.maxSubchunkSlots) * sizeof(SubchunkGpuDesc);
-    const uint64_t indirectBytes = static_cast<uint64_t>(mConfig.maxSubchunkSlots) * sizeof(D3D12_DRAW_ARGUMENTS);
+    const uint64_t indirectBytes = static_cast<uint64_t>(mConfig.maxSubchunkSlots) * kIndirectDrawCmdBytes;
     const uint64_t stagingBytes  = (std::max)(static_cast<uint64_t>(mConfig.stagingRingBytes), 1024ull * 1024ull);
 
     if (!CreateBufferResource(mDevice.Get(), arenaBytes, D3D12_HEAP_TYPE_DEFAULT,
@@ -358,17 +359,22 @@ bool GpuDrivenTerrain::CreateCoreBuffers() noexcept {
 }
 
 bool GpuDrivenTerrain::CreateCommandSignature() noexcept {
-    D3D12_INDIRECT_ARGUMENT_DESC argDesc{};
-    argDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+    if (!mTerrainRootSig) return false;
+    D3D12_INDIRECT_ARGUMENT_DESC argDescs[2]{};
+    argDescs[0].Type                             = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    argDescs[0].Constant.RootParameterIndex      = 2u; // b1, space0 (g_DrawSubchunkSlot)
+    argDescs[0].Constant.DestOffsetIn32BitValues = 0u;
+    argDescs[0].Constant.Num32BitValuesToSet     = 1u;
+    argDescs[1].Type                             = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
 
     D3D12_COMMAND_SIGNATURE_DESC sigDesc{};
-    sigDesc.ByteStride       = sizeof(D3D12_DRAW_ARGUMENTS);
-    sigDesc.NumArgumentDescs = 1u;
-    sigDesc.pArgumentDescs   = &argDesc;
+    sigDesc.ByteStride       = sizeof(uint32_t) + sizeof(D3D12_DRAW_ARGUMENTS);
+    sigDesc.NumArgumentDescs = 2u;
+    sigDesc.pArgumentDescs   = argDescs;
     sigDesc.NodeMask         = 0u;
 
     return SUCCEEDED(mDevice->CreateCommandSignature(
-        &sigDesc, nullptr, IID_PPV_ARGS(mCommandSignature.ReleaseAndGetAddressOf())
+        &sigDesc, mTerrainRootSig.Get(), IID_PPV_ARGS(mCommandSignature.ReleaseAndGetAddressOf())
     ));
 }
 
@@ -514,7 +520,7 @@ bool GpuDrivenTerrain::CreateRootSignaturesAndPsos(const TerrainShaderBytecodes*
         srvRange.RegisterSpace                     = 0u;
         srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER params[2]{};
+        D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor.ShaderRegister = 0u;
         params[0].Descriptor.RegisterSpace  = 0u;
@@ -524,6 +530,12 @@ bool GpuDrivenTerrain::CreateRootSignaturesAndPsos(const TerrainShaderBytecodes*
         params[1].DescriptorTable.NumDescriptorRanges = 1u;
         params[1].DescriptorTable.pDescriptorRanges   = &srvRange;
         params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[2].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[2].Constants.ShaderRegister = 1u; // b1, space0 (g_DrawSubchunkSlot)
+        params[2].Constants.RegisterSpace  = 0u;
+        params[2].Constants.Num32BitValues = 1u;
+        params[2].ShaderVisibility         = D3D12_SHADER_VISIBILITY_VERTEX;
 
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         samplers[0].Filter           = D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -540,7 +552,7 @@ bool GpuDrivenTerrain::CreateRootSignaturesAndPsos(const TerrainShaderBytecodes*
         samplers[1].ShaderRegister   = 1u;
 
         D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-        rsDesc.NumParameters     = 2u;
+        rsDesc.NumParameters     = 3u;
         rsDesc.pParameters       = params;
         rsDesc.NumStaticSamplers = 2u;
         rsDesc.pStaticSamplers   = samplers;
@@ -577,7 +589,7 @@ bool GpuDrivenTerrain::CreateRootSignaturesAndPsos(const TerrainShaderBytecodes*
             pso.SampleMask                        = UINT_MAX;
             pso.RasterizerState.FillMode          = D3D12_FILL_MODE_SOLID;
             pso.RasterizerState.CullMode          = D3D12_CULL_MODE_BACK;
-            pso.RasterizerState.FrontCounterClockwise = TRUE;
+            pso.RasterizerState.FrontCounterClockwise = FALSE;
             pso.RasterizerState.DepthClipEnable   = TRUE;
 
             // Reverse-Z D32_FLOAT (1.0 near, 0.0 far -> GREATER_EQUAL)
@@ -1191,11 +1203,12 @@ bool GpuDrivenTerrain::CullAndRender(
     const uint32_t slotIdx = frameSlot % kFrameSlots;
     const uint32_t prevHiZIdx = 1u - (mCurrHiZIdx & 1u);
 
-    // Build exact Reverse-Z unjittered, jittered, and previous ViewProj matrices
+    // Build exact camera-relative Reverse-Z unjittered, jittered, and previous ViewProj matrices
+    // (terrain_cull.hlsl and terrain_render.hlsl subtract g_CameraPos.xyz before multiplying!)
     float unjRevZ[16]{};
     float prevRevZ[16]{};
-    ConvertToReverseZViewProj(camera.ViewProj(), camera.IsDepthInverted(), unjRevZ);
-    ConvertToReverseZViewProj(camera.PrevViewProj(), camera.IsDepthInverted(), prevRevZ);
+    ConvertToReverseZViewProj(camera.RelViewProj(), camera.IsDepthInverted(), unjRevZ);
+    ConvertToReverseZViewProj(camera.PrevRelViewProj(), camera.IsDepthInverted(), prevRevZ);
 
     float jitRevZ[16]{};
     std::memcpy(jitRevZ, unjRevZ, sizeof(jitRevZ));
@@ -1270,14 +1283,14 @@ bool GpuDrivenTerrain::CullAndRender(
         d.Texture2D.MipLevels     = (hizRes != nullptr) ? mHiZMipCount : 1u;
         mDevice->CreateShaderResourceView(hizRes, &d, cpuAt(1u));
     }
-    // u0 (cull): AppendStructuredBuffer<DrawArguments> with counter in mIndirectCountBuf at offset 0
+    // u0 (cull): AppendStructuredBuffer<IndirectDrawCmd> with counter in mIndirectCountBuf at offset 0
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
         u.Format                      = DXGI_FORMAT_UNKNOWN;
         u.ViewDimension               = D3D12_UAV_DIMENSION_BUFFER;
         u.Buffer.FirstElement         = 0u;
         u.Buffer.NumElements          = mConfig.maxSubchunkSlots;
-        u.Buffer.StructureByteStride  = sizeof(D3D12_DRAW_ARGUMENTS);
+        u.Buffer.StructureByteStride  = sizeof(uint32_t) + sizeof(D3D12_DRAW_ARGUMENTS);
         u.Buffer.CounterOffsetInBytes = 0u;
         mDevice->CreateUnorderedAccessView(mIndirectArgsBuf.Get(), mIndirectCountBuf.Get(), &u, cpuAt(2u));
     }

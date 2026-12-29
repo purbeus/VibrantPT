@@ -619,8 +619,8 @@ bool SimpleGBufferFrontend::ExecuteFrame(
         std::memcpy(mActorVbMapped[slot], mPendingActorVerts.data(),
                     static_cast<size_t>(actorVertCount) * sizeof(ActorGbufVertexCpu));
 
-        const float* curVp   = camera.ViewProj();
-        const float* prevVp  = camera.HasPrevFrame() ? camera.PrevViewProj() : camera.ViewProj();
+        const float* curVp   = camera.RelViewProj();
+        const float* prevVp  = camera.HasPrevFrame() ? camera.PrevRelViewProj() : camera.RelViewProj();
         const float* curPos  = camera.CameraPos();
         const float* prevPos = camera.HasPrevFrame() ? camera.PrevCameraPos() : camera.CameraPos();
 

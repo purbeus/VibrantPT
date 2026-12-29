@@ -1852,6 +1852,7 @@ bool D3D12Runtime::RecordSimplePtSplice(
         }
     }
 
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostGlass);
     abi::VibrantPtFrameResources postRes = execRes;
     postRes.colortex5 = mRdOutputLdr.Get();
     g_FinalPostPass.Dispatch(
@@ -1866,6 +1867,7 @@ bool D3D12Runtime::RecordSimplePtSplice(
     if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostFinalPost);
 
     // 8. Stage 5: Restore Simple G-buffers & Composite Final Path-Traced LDR + Converted Depth onto Mojang SimpleColor/Depth
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_BStart);
     sf.TransitionGbuffersForRayQuery(cmdList, false);
     const bool compOk = sf.CompositeFinalLdrToSimple(
         cmdList, slotIdx,
@@ -1895,13 +1897,17 @@ bool D3D12Runtime::RecordSimplePtSplice(
     }
 
     static bool sLoggedSimplePt = false;
-    if (compOk && !sLoggedSimplePt) {
+    static bool sLoggedSimpleTerrainPop = false;
+    const auto gStats = sf.GpuTerrain().Stats();
+    if (compOk && (!sLoggedSimplePt || (!sLoggedSimpleTerrainPop && gStats.activeSubchunks >= 16u))) {
         sLoggedSimplePt = true;
-        char ptb[256]{};
+        if (gStats.activeSubchunks >= 16u) sLoggedSimpleTerrainPop = true;
+        char ptb[288]{};
         std::snprintf(
             ptb, sizeof(ptb),
-            "[PHASE5C_SIMPLE_PT] Active! Simple-mode DXR Path Tracing + DLSS-RR (%ux%u -> %ux%u, msaa=%u, dlss=%d, lod=%d)",
-            scaledW, scaledH, outW, outH, targets.simpleSampleCount, dlssOk ? 1 : 0, lodOut.hasValidOutput ? 1 : 0
+            "[PHASE5C_SIMPLE_PT] Active! Simple-mode DXR Path Tracing + DLSS-RR (%ux%u -> %ux%u, msaa=%u, dlss=%d, lod=%d, subchunks=%u, quads=%u)",
+            scaledW, scaledH, outW, outH, targets.simpleSampleCount, dlssOk ? 1 : 0, lodOut.hasValidOutput ? 1 : 0,
+            gStats.activeSubchunks, gStats.usedQuads
         );
         WriteCalibrationLine(ptb);
         LogInfoLine(ptb);

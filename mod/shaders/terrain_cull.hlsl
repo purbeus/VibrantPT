@@ -16,8 +16,10 @@ struct SubchunkGpuDesc {
     float  boundsMaxY;  // Tight local Y max [0..16]
 };
 
-// Matches D3D12_DRAW_ARGUMENTS (16 bytes) 1:1 for ExecuteIndirect.
+// Matches IndirectDrawCmd (20 bytes: 1 root constant + D3D12_DRAW_ARGUMENTS) for ExecuteIndirect.
+// D3D12 SV_VertexID always starts at 0 (ignores StartVertexLocation), so subchunkSlot is bound via b1.
 struct DrawArguments {
+    uint SubchunkSlot;
     uint VertexCountPerInstance;
     uint InstanceCount;
     uint StartVertexLocation;
@@ -165,12 +167,13 @@ void CSCullChunks(uint3 dtid : SV_DispatchThreadID) {
         return;
     }
 
-    // Emit single ExecuteIndirect draw command for this subchunk's contiguous quad slice.
+    // Emit single ExecuteIndirect draw command with per-draw root constant subchunkSlot -> b1.
     DrawArguments args;
+    args.SubchunkSlot           = slot;
     args.VertexCountPerInstance = sc.quadCount * 6u;
     args.InstanceCount          = 1u;
-    args.StartVertexLocation    = sc.quadOffset * 6u;
-    args.StartInstanceLocation  = slot;
+    args.StartVertexLocation    = 0u;
+    args.StartInstanceLocation  = 0u;
     g_VisibleDraws.Append(args);
 }
 

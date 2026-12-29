@@ -112,6 +112,8 @@ public:
     [[nodiscard]] const float* ViewProj() const noexcept { return mViewProj; }
     [[nodiscard]] const float* InvViewProj() const noexcept { return mInvViewProj; }
     [[nodiscard]] const float* PrevViewProj() const noexcept { return mPrevViewProj; }
+    [[nodiscard]] const float* RelViewProj() const noexcept { return mRelViewProj; }
+    [[nodiscard]] const float* PrevRelViewProj() const noexcept { return mPrevRelViewProj; }
     [[nodiscard]] const float* ClipToPrevClip() const noexcept { return mClipToPrevClip; }
     [[nodiscard]] const float* PrevClipToClip() const noexcept { return mPrevClipToClip; }
 

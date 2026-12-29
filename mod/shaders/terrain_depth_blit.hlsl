@@ -112,13 +112,11 @@ SimpleCompOut PSSimpleTerrainComposite(VSOut inp) {
         discard;
     }
 
-    float srcN = max(g_SkyAmbAndWidth.w, 1e-4f);
-    float srcF = max(asfloat(g_CompSizeAndFlags.w), srcN + 1.0f);
-    float eyeZ = (srcN * srcF) * rcp(max(srcN + revZ * (srcF - srcN), 1e-7f));
-    float denom = max(srcF - srcN, 1e-4f);
-    float outZ = (g_CompSizeAndFlags.z != 0u)
-        ? ((srcN * (srcF - eyeZ)) * rcp(max(eyeZ * denom, 1e-7f)))
-        : ((srcF * (eyeZ - srcN)) * rcp(max(eyeZ * denom, 1e-7f)));
+    // Exact algebraic identity: z_rev = 1.0 - z_std (zero near/far drift!),
+    // biased 0.2% closer so our terrain beats identical-depth vanilla terrain (zero Z-fighting)
+    // while closer Mojang mobs/chests/banners/beacon beams/particles always win in front!
+    float revBiased = saturate(revZ * 1.002f + 1.0e-6f);
+    float outZ = (g_CompSizeAndFlags.z != 0u) ? revBiased : (1.0f - revBiased);
 
     float3 alb = g_TerrainAlbedo.Load(int3(srcPx, 0)).rgb;
     float3 nrm = g_TerrainNormal.Load(int3(srcPx, 0)).xyz;
@@ -141,11 +139,12 @@ SimpleCompOut PSSimpleTerrainComposite(VSOut inp) {
 // Phase 5C — Full Path-Traced + DLSS-RR + FinalPost + BedrockLOD Composite
 // Writes full-res graded LDR (t1, SV_Target0) + converted Mojang D24S8 depth
 // (t0, SV_Depth) with hardware depth testing at 1x..8x MSAA.
-//   - Terrain pixels (revZ > 0): hardware depth-test lets closer Mojang mobs,
-//     entities, banners, beacon beams, and particles win cleanly in front!
-//   - Sky/LOD pixels (revZ == 0): outputs far-plane depth (1.0 Std-Z / 0.0 Rev-Z)
-//     so path-traced sky, volumetric clouds, and BedrockLOD replace vanilla sky
-//     while keeping all Mojang entities/blimps/beams in front!
+//   - Terrain pixels (revZ > 0): exact identity (1.0 - revZ) biased 0.2% closer
+//     so path-traced terrain always beats vanilla terrain (zero Z-fighting) while
+//     closer Mojang mobs, banners, beacon beams, and particles win in front!
+//   - Sky/LOD pixels (revZ == 0): outputs 0.999995 Std-Z / 5e-6 Rev-Z so
+//     path-traced sky, clouds, and BedrockLOD cleanly replace vanilla sky dome
+//     while keeping all real Mojang geometry/entities/beams in front!
 // ============================================================================
 SimpleCompOut PSSimplePtComposite(VSOut inp) {
     int2 depPx = clamp(
@@ -166,15 +165,10 @@ SimpleCompOut PSSimplePtComposite(VSOut inp) {
 
     float outZ;
     if (revZ <= 1e-7f) {
-        outZ = (g_CompSizeAndFlags.z != 0u) ? 0.0f : 1.0f;
+        outZ = (g_CompSizeAndFlags.z != 0u) ? 5.0e-6f : 0.999995f;
     } else {
-        float srcN = max(g_SkyAmbAndWidth.w, 1e-4f);
-        float srcF = max(asfloat(g_CompSizeAndFlags.w), srcN + 1.0f);
-        float eyeZ = (srcN * srcF) * rcp(max(srcN + revZ * (srcF - srcN), 1e-7f));
-        float denom = max(srcF - srcN, 1e-4f);
-        outZ = (g_CompSizeAndFlags.z != 0u)
-            ? ((srcN * (srcF - eyeZ)) * rcp(max(eyeZ * denom, 1e-7f)))
-            : ((srcF * (eyeZ - srcN)) * rcp(max(eyeZ * denom, 1e-7f)));
+        float revBiased = saturate(revZ * 1.002f + 1.0e-6f);
+        outZ = (g_CompSizeAndFlags.z != 0u) ? revBiased : (1.0f - revBiased);
     }
 
     SimpleCompOut o;

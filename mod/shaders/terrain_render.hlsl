@@ -70,6 +70,10 @@ cbuffer TerrainFrameCB : register(b0, space0) {
     float              g_CutoutAlphaRef;
 };
 
+cbuffer TerrainDrawCB : register(b1, space0) {
+    uint g_DrawSubchunkSlot;
+};
+
 // Terrain resources (space0)
 StructuredBuffer<TerrainQuad>     g_QuadArena    : register(t0, space0);
 StructuredBuffer<SubchunkGpuDesc> g_Subchunks    : register(t1, space0);
@@ -156,52 +160,63 @@ struct VSTerrainOut {
 };
 
 // 6 face directions: 0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z
+// All faces anchor at their exact min corner (lx, ly, lz) + faceOffset and expand strictly in
+// positive +axisU (spanU) and +axisV (spanV) so greedy quads of any 1..16 size match [min, max] 1:1.
+// flipWinding selects CW screen-space front-facing triangles (D3D12 FrontCounterClockwise = FALSE).
 void DecodeFaceBasis(
     uint faceDir,
     out float3 normal,
     out float3 axisU,
     out float3 axisV,
-    out float3 faceOffset
+    out float3 faceOffset,
+    out bool   flipWinding
 ) {
-    if (faceDir == 0u) {        // +Y (top)
-        normal     = float3(0.0f, 1.0f, 0.0f);
-        axisU      = float3(1.0f, 0.0f, 0.0f);
-        axisV      = float3(0.0f, 0.0f, 1.0f);
-        faceOffset = float3(0.0f, 1.0f, 0.0f);
-    } else if (faceDir == 1u) { // -Y (bottom)
-        normal     = float3(0.0f, -1.0f, 0.0f);
-        axisU      = float3(1.0f, 0.0f, 0.0f);
-        axisV      = float3(0.0f, 0.0f, -1.0f);
-        faceOffset = float3(0.0f, 0.0f, 1.0f);
-    } else if (faceDir == 2u) { // +X (east)
-        normal     = float3(1.0f, 0.0f, 0.0f);
-        axisU      = float3(0.0f, 0.0f, -1.0f);
-        axisV      = float3(0.0f, -1.0f, 0.0f);
-        faceOffset = float3(1.0f, 1.0f, 1.0f);
-    } else if (faceDir == 3u) { // -X (west)
-        normal     = float3(-1.0f, 0.0f, 0.0f);
-        axisU      = float3(0.0f, 0.0f, 1.0f);
-        axisV      = float3(0.0f, -1.0f, 0.0f);
-        faceOffset = float3(0.0f, 1.0f, 0.0f);
-    } else if (faceDir == 4u) { // +Z (south)
-        normal     = float3(0.0f, 0.0f, 1.0f);
-        axisU      = float3(1.0f, 0.0f, 0.0f);
-        axisV      = float3(0.0f, -1.0f, 0.0f);
-        faceOffset = float3(0.0f, 1.0f, 1.0f);
-    } else {                    // -Z (north)
-        normal     = float3(0.0f, 0.0f, -1.0f);
-        axisU      = float3(-1.0f, 0.0f, 0.0f);
-        axisV      = float3(0.0f, -1.0f, 0.0f);
-        faceOffset = float3(1.0f, 1.0f, 0.0f);
+    if (faceDir == 0u) {        // +Y (top): spanU=dX, spanV=dZ; axisU x axisV = -Y = -N -> CW
+        normal      = float3(0.0f, 1.0f, 0.0f);
+        axisU       = float3(1.0f, 0.0f, 0.0f);
+        axisV       = float3(0.0f, 0.0f, 1.0f);
+        faceOffset  = float3(0.0f, 1.0f, 0.0f);
+        flipWinding = false;
+    } else if (faceDir == 1u) { // -Y (bottom): spanU=dX, spanV=dZ; axisU x axisV = -Y = +N -> flip to CW
+        normal      = float3(0.0f, -1.0f, 0.0f);
+        axisU       = float3(1.0f, 0.0f, 0.0f);
+        axisV       = float3(0.0f, 0.0f, 1.0f);
+        faceOffset  = float3(0.0f, 0.0f, 0.0f);
+        flipWinding = true;
+    } else if (faceDir == 2u) { // +X (east): spanU=dZ, spanV=dY; axisU x axisV = -X = -N -> CW
+        normal      = float3(1.0f, 0.0f, 0.0f);
+        axisU       = float3(0.0f, 0.0f, 1.0f);
+        axisV       = float3(0.0f, 1.0f, 0.0f);
+        faceOffset  = float3(1.0f, 0.0f, 0.0f);
+        flipWinding = false;
+    } else if (faceDir == 3u) { // -X (west): spanU=dZ, spanV=dY; axisU x axisV = -X = +N -> flip to CW
+        normal      = float3(-1.0f, 0.0f, 0.0f);
+        axisU       = float3(0.0f, 0.0f, 1.0f);
+        axisV       = float3(0.0f, 1.0f, 0.0f);
+        faceOffset  = float3(0.0f, 0.0f, 0.0f);
+        flipWinding = true;
+    } else if (faceDir == 4u) { // +Z (south): spanU=dX, spanV=dY; axisU x axisV = +Z = +N -> flip to CW
+        normal      = float3(0.0f, 0.0f, 1.0f);
+        axisU       = float3(1.0f, 0.0f, 0.0f);
+        axisV       = float3(0.0f, 1.0f, 0.0f);
+        faceOffset  = float3(0.0f, 0.0f, 1.0f);
+        flipWinding = true;
+    } else {                    // -Z (north): spanU=dX, spanV=dY; axisU x axisV = +Z = -N -> CW
+        normal      = float3(0.0f, 0.0f, -1.0f);
+        axisU       = float3(1.0f, 0.0f, 0.0f);
+        axisV       = float3(0.0f, 1.0f, 0.0f);
+        faceOffset  = float3(0.0f, 0.0f, 0.0f);
+        flipWinding = false;
     }
 }
 
 VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
-    uint quadIdx   = vertexId / 6u;
-    uint cornerIdx = vertexId - quadIdx * 6u;
+    SubchunkGpuDesc sc = g_Subchunks[g_DrawSubchunkSlot];
+    uint localQuad = vertexId / 6u;
+    uint cornerIdx = vertexId - localQuad * 6u;
 
-    // Two CCW triangles per quad: (0,0)-(1,0)-(1,1) and (0,0)-(1,1)-(0,1)
-    static const float2 kCorners[6] = {
+    // Two CW screen-space front-facing triangles per quad (flipped when axisU x axisV == +normal)
+    static const float2 kCornersA[6] = {
         float2(0.0f, 0.0f),
         float2(1.0f, 0.0f),
         float2(1.0f, 1.0f),
@@ -209,10 +224,16 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
         float2(1.0f, 1.0f),
         float2(0.0f, 1.0f)
     };
-    float2 cUv = kCorners[cornerIdx];
+    static const float2 kCornersB[6] = {
+        float2(0.0f, 0.0f),
+        float2(1.0f, 1.0f),
+        float2(1.0f, 0.0f),
+        float2(0.0f, 0.0f),
+        float2(0.0f, 1.0f),
+        float2(1.0f, 1.0f)
+    };
 
-    TerrainQuad     q  = g_QuadArena[quadIdx];
-    SubchunkGpuDesc sc = g_Subchunks[q.subchunkSlot];
+    TerrainQuad q = g_QuadArena[sc.quadOffset + localQuad];
 
     uint lx       = q.packedPosSize & 31u;
     uint ly       = (q.packedPosSize >> 5u) & 31u;
@@ -223,7 +244,9 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     uint matBits6 = (q.packedPosSize >> 26u) & 63u;
 
     float3 faceN, axisU, axisV, faceOff;
-    DecodeFaceBasis(faceDir, faceN, axisU, axisV, faceOff);
+    bool flipWinding = false;
+    DecodeFaceBasis(faceDir, faceN, axisU, axisV, faceOff, flipWinding);
+    float2 cUv = flipWinding ? kCornersB[cornerIdx] : kCornersA[cornerIdx];
 
     float3 localCorner = float3((float)lx, (float)ly, (float)lz) + faceOff
                        + axisU * (cUv.x * spanU)
@@ -255,11 +278,12 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     o.svPos        = mul(float4(currRel, 1.0f), g_JitteredViewProj);
     o.currUnjClip  = mul(float4(currRel, 1.0f), g_UnjitteredViewProj);
     o.prevClip     = mul(float4(prevRel, 1.0f), g_PrevViewProj);
-    o.tileLocalUv  = float2(cUv.x * spanU, cUv.y * spanV);
+    // Keep vertical wall textures upright (v=0 at top, v=spanV at bottom)
+    o.tileLocalUv  = float2(cUv.x * spanU, (faceDir >= 2u ? (1.0f - cUv.y) : cUv.y) * spanV);
     o.uvRect       = float4(uv0, uvExt);
     o.worldNormal  = faceN;
     o.worldTangent = axisU;
-    o.worldBitang  = axisV;
+    o.worldBitang  = (faceDir >= 2u) ? -axisV : axisV;
     o.tintLinear   = SrgbToLinear(tintSrgb);
     o.packedPbr    = q.packedBlockPbr;
     o.packedFlags  = matBits6 | (sss4 << 8u) | (sky4 << 12u);
