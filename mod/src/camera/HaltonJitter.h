@@ -82,6 +82,15 @@ public:
         float       timeOfDayNorm
     ) noexcept;
 
+    void CopyEnvironmentFrom(const CameraHistoryTracker& src) noexcept {
+        for (int i = 0; i < 4; ++i) {
+            mSunDir[i]      = src.mSunDir[i];
+            mSunRadiance[i] = src.mSunRadiance[i];
+            mSkyZenith[i]   = src.mSkyZenith[i];
+            mSkyHorizon[i]  = src.mSkyHorizon[i];
+        }
+    }
+
     /// Populates FrameConstants (b0) with unjittered matrices and current Halton jitter.
     void FillFrameConstants(
         abi::FrameConstants& out,

@@ -600,6 +600,19 @@ private:
     static void STDMETHODCALLTYPE HookIASetIndexBuffer(ID3D12GraphicsCommandList* self, const D3D12_INDEX_BUFFER_VIEW* pView);
     static void STDMETHODCALLTYPE HookIASetVertexBuffers(ID3D12GraphicsCommandList* self, UINT StartSlot, UINT NumViews, const D3D12_VERTEX_BUFFER_VIEW* pViews);
 
+    bool RecordSimplePtSplice(
+        ID3D12GraphicsCommandList4*         cmdList,
+        const RenderDragonFrameTargets&     targets,
+        const camera::CameraHistoryTracker& camSnap,
+        uint32_t                            frameIdx,
+        uint32_t                            slotIdx,
+        uint64_t                            completedFence,
+        uint64_t                            nextFenceVal,
+        D3D12_RESOURCE_STATES               curColorState,
+        D3D12_RESOURCE_STATES               curDepthState,
+        bool                                runLod
+    ) noexcept;
+
     RdSpliceSlot                           mRdSpliceRing[kRdSpliceSlots]{};
     Microsoft::WRL::ComPtr<ID3D12Fence>    mRdSpliceFence;
     HANDLE                                 mRdSpliceFenceEvent = nullptr;
@@ -616,6 +629,7 @@ private:
     uint32_t                               mLastSwapW          = 0u;
     uint32_t                               mLastSwapH          = 0u;
     bool                                   mRdSpliceLogged     = false;
+    camera::CameraHistoryTracker           mSimplePtCam{};
 
     // Ring-buffered GPU timestamp profiler (CONTRACT.md §3.2.6)
     // Per-slot indices: 0=PreTLAS, 1=PostTLAS, 2=PostDS, 3=PostB0, 4=PostB1, 5=PostB2,

@@ -214,6 +214,7 @@ struct VibrantPtSettings {
     bool  enableLodWaterReflections          = true;
     bool  enableDistantTerrainShadowsOnNative = true;
     bool  enableSimpleFrontend                = false; // Phase 5: Simple-mode GPU-driven terrain G-buffer frontend (beta)
+    bool  enableSimplePathTracing             = true;  // Phase 5C: Full DXR 1.1 Path Tracing + DLSS-RR on Simple mode
 
     // --- Transient Session Overrides (never persisted to JSON) ---
     int   biomePreviewOverride    = -1; // -1=Auto (World), 0..N-1=Biome Archetype Preview

@@ -872,12 +872,23 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
                     0xB46638u, 0x7A3634u, 0xE2B2ACu, 0x76324Cu, 0x2C7E76u, 0xC8BEB4u, 0xA07862u, 0x52A288u,
                     0x58D0C8u, 0x32C460u, 0xBA6830u, 0x6E3232u, 0xC8B248u, 0xC8B884u, 0x8E7458u, 0x2E4A48u
                 };
-                uvEntry.fallbackRgb24 = ((extraQuadFlags & kTerrainQuadFlagWater) != 0u)
-                    ? 0x2B6CB0u
-                    : kMat64Rgb[matId];
-                if (matId == 11u || matId == 24u || matId == 25u || matId == 54u) {
+                const bool isWaterQuad   = (extraQuadFlags & kTerrainQuadFlagWater) != 0u;
+                const bool isFoliageQuad = (extraQuadFlags & kTerrainQuadFlagFoliage) != 0u;
+                uvEntry.fallbackRgb24 = isWaterQuad ? 0x2B6CB0u : kMat64Rgb[matId];
+                if (isWaterQuad) {
+                    uvEntry.roughness8  = 14u;
+                    uvEntry.metalness4  = 0u;
+                    uvEntry.subsurface4 = 6u;
+                } else if (isFoliageQuad || matId == 3u || matId == 42u || matId == 43u || matId == 44u) {
+                    uvEntry.roughness8  = 208u;
+                    uvEntry.subsurface4 = 10u;
+                } else if (matId == 11u || matId == 24u || matId == 25u || matId == 54u || matId == 56u || matId == 57u || matId == 58u) {
                     uvEntry.metalness4 = 12u;
-                    uvEntry.roughness8 = 72u;
+                    uvEntry.roughness8 = 64u;
+                } else if (matId == 21u || matId == 22u || matId == 23u) {
+                    uvEntry.roughness8 = 28u;
+                } else {
+                    uvEntry.roughness8 = 196u;
                 }
             }
             quads.push_back(PackTerrainQuad(
@@ -906,6 +917,7 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
     }
     if (!mesh.water.Empty()) {
         scFlags |= kSubchunkFlagHasWater;
+        appendSlice(mesh.water, kTerrainQuadFlagWater);
     }
 
     if (quads.empty()) {

@@ -11,6 +11,7 @@
 #include "core/LogDir.h"
 #include "core/SettingsStore.h"
 #include "hook/RenderDragonDumper.h"
+#include "hook/SimpleGBufferFrontend.h"
 
 #include <algorithm>
 #include <cmath>
@@ -171,6 +172,7 @@ bool D3D12Runtime::EnsureRdSpliceResources(uint32_t outW, uint32_t outH, DXGI_FO
                 mResizeSkipLogFrames      = 30u;
                 SetResizeResetFramesRemaining(6u);
                 mCamera.InvalidateHistory();
+                mSimplePtCam.InvalidateHistory();
             }
             {
                 char rdbuf[192]{};
@@ -1563,6 +1565,348 @@ void D3D12Runtime::ExecuteLightingAndDLSSRR(ID3D12GraphicsCommandList* cmdList) 
         );
         WriteCalibrationLine(execBuf);
     }
+}
+
+bool D3D12Runtime::RecordSimplePtSplice(
+    ID3D12GraphicsCommandList4*         cmdList,
+    const RenderDragonFrameTargets&     targets,
+    const camera::CameraHistoryTracker& camSnap,
+    uint32_t                            frameIdx,
+    uint32_t                            slotIdx,
+    uint64_t                            completedFence,
+    uint64_t                            nextFenceVal,
+    D3D12_RESOURCE_STATES               curColorState,
+    D3D12_RESOURCE_STATES               curDepthState,
+    bool                                runLod
+) noexcept {
+    if (cmdList == nullptr || mDevice == nullptr || mStateTracker == nullptr || mStreamline == nullptr ||
+        !mRayQueryCb || targets.simpleColor == nullptr || targets.simpleDepth == nullptr ||
+        targets.simpleWidth == 0u || targets.simpleHeight == 0u) {
+        return false;
+    }
+
+    auto& sf = SimpleGBufferFrontend::Instance();
+    if (!sf.IsEnabled() || !sf.GpuTerrain().ArePipelinesReady()) {
+        return false;
+    }
+
+    const uint32_t outW = targets.simpleWidth;
+    const uint32_t outH = targets.simpleHeight;
+    if (!mRdOutputLdr || mRdOutputW != outW || mRdOutputH != outH) {
+        return false;
+    }
+
+    // 1. Sync Streamline settings & query optimal internal DLSS-RR resolution (e.g. 1280x720 or 1920x1080 -> 4K)
+    SyncSettingsStoreToStreamline(mStreamline);
+    const core::VibrantPtSettings postSettings = core::SettingsStore::Instance().Snapshot();
+    const bool srOff = (postSettings.lightingPipeline == 1 && !postSettings.enableRtDlssSr) || !postSettings.enableDlssRr;
+    uint32_t scaledW = outW;
+    uint32_t scaledH = outH;
+    if (!srOff && mStreamline->IsActiveUpscalerSupported()) {
+        uint32_t optW = 0u, optH = 0u;
+        mStreamline->QueryOptimalSettings(outW, outH, optW, optH);
+        if (optW >= 320u && optH >= 180u) {
+            scaledW = optW;
+            scaledH = optH;
+        }
+    }
+    if (scaledW == 0u || scaledH == 0u) {
+        scaledW = outW;
+        scaledH = outH;
+    }
+
+    if (!mStateTracker->EnsureAuxiliaryResources(mDevice, scaledW, scaledH) ||
+        !mStateTracker->EnsureScaledResources(mDevice, scaledW, scaledH) ||
+        !sf.EnsureRenderTargets(scaledW, scaledH)) {
+        return false;
+    }
+    ID3D12Resource* hdrTarget = g_FinalPostPass.PrepareHdrTarget(mDevice, outW, outH);
+    const bool finalPostReady = g_FinalPostPass.Initialize(mDevice);
+    if (hdrTarget == nullptr || !finalPostReady) {
+        return false;
+    }
+
+    // 2. Build Reverse-Z camera for SimpleGBufferFrontend + DXR + DLSS-RR + FinalPost
+    float projRev[16]{};
+    terrain::GpuDrivenTerrain::ConvertToReverseZViewProj(camSnap.Proj(), camSnap.IsDepthInverted(), projRev);
+    mSimplePtCam.SetCurrentCamera(
+        camSnap.View(), projRev, camSnap.CameraPos(),
+        camSnap.NearPlane(), camSnap.FarPlane(), camSnap.FovRadians(),
+        (outH > 0u) ? (static_cast<float>(outW) / static_cast<float>(outH)) : camSnap.AspectRatio(),
+        true /*depthInverted: Reverse-Z D32_FLOAT*/
+    );
+    mSimplePtCam.CopyEnvironmentFrom(camSnap);
+
+    const camera::JitterSample jitter = (!srOff && mStreamline->IsActiveUpscalerSupported())
+        ? camera::ComputeHaltonJitter(frameIdx, scaledW, scaledH, outW)
+        : camera::JitterSample{};
+
+    bool resetHist = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        resetHist         = mResetDlssHistory || !mSimplePtCam.HasPrevFrame();
+        mResetDlssHistory = false;
+        mFrameRes.renderWidth  = scaledW;
+        mFrameRes.renderHeight = scaledH;
+        mFrameRes.outputWidth  = outW;
+        mFrameRes.outputHeight = outH;
+    }
+
+    LARGE_INTEGER cpuStart{};
+    QueryPerformanceCounter(&cpuStart);
+    double preDxrMs = 0.0;
+
+    auto& tel = core::FrameTelemetry::Instance();
+    const bool doTel = tel.EnsureResources(mDevice, mCommandQueue);
+    const uint32_t telSlot = doTel ? tel.BeginSpliceSlot(frameIdx, false) : 0u;
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A1Start);
+
+    // 3. Stage 0: Build DXR 1.1 BLAS + TLAS + Emissive Light Grid
+    ID3D12Resource* tlas = nullptr;
+    if (mPreDxrCb) {
+        LARGE_INTEGER p0{}, p1{};
+        QueryPerformanceCounter(&p0);
+        mPreDxrCb(cmdList, mSimplePtCam);
+        QueryPerformanceCounter(&p1);
+        if (mQpcFreq.QuadPart > 0) {
+            preDxrMs = static_cast<double>(p1.QuadPart - p0.QuadPart) * 1000.0 / static_cast<double>(mQpcFreq.QuadPart);
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        tlas = mTlasResource;
+    }
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostTlas);
+
+    // 4. Stage 1: GPU-Driven 1-Draw Terrain + Actor G-Buffer + Hi-Z into clean 5 semantic MRTs (scaledW x scaledH)
+    if (!sf.ExecuteFrame(
+            cmdList, mSimplePtCam, jitter, frameIdx, slotIdx,
+            completedFence, nextFenceVal,
+            nullptr, D3D12_RESOURCE_STATE_DEPTH_WRITE, 0u, 0u, false)) {
+        return false;
+    }
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A1End);
+
+    // Transition SimpleGBufferFrontend's MRTs + Reverse-Z D32F -> SRV, and StateTracker aux buffers -> UAV
+    sf.TransitionGbuffersForRayQuery(cmdList, true);
+    mStateTracker->TransitionSimplePreRayQuery(cmdList, tlas);
+
+    // 5. Stage 2: Full DXR 1.1 Path Tracer (B0 Light Tree + B1..B3 2-Bounce SHaRC + B4v/B4a/B4b)
+    abi::VibrantPtFrameResources execRes{};
+    execRes.colortex0    = mStateTracker->ScaledColor0();
+    execRes.colortex1    = sf.Colortex1Resource();
+    execRes.colortex2    = sf.Colortex2Resource();
+    execRes.colortex3    = sf.Colortex3Resource();
+    execRes.colortex4    = sf.Colortex4Resource();
+    execRes.colortex5    = hdrTarget;
+    execRes.depthtex0    = sf.DepthD32fResource();
+    execRes.renderWidth  = scaledW;
+    execRes.renderHeight = scaledH;
+    execRes.outputWidth  = outW;
+    execRes.outputHeight = outH;
+
+    RenderDragonFrontend::Instance().SetCurrentFrameHasForwardSplice(false);
+    const uint32_t rqTsBase = telSlot * core::FrameTelemetry::kQueriesPerSlot + 3u;
+    mRayQueryCb(
+        cmdList, execRes, *mStateTracker, mSimplePtCam, jitter, frameIdx,
+        doTel ? tel.QueryHeap() : nullptr, rqTsBase
+    );
+
+    // 6. Stage 3: NVIDIA DLSS-RR Denoising & Upscaling (scaledW x scaledH -> outW x outH RGBA16F)
+    mStateTracker->TransitionRenderDragonPreDLSSRR(cmdList);
+    const bool dlssOk = srOff ? false : mStreamline->Evaluate(
+        cmdList, execRes,
+        mStateTracker->RoughnessResource(),
+        mStateTracker->SpecHitDistResource(),
+        mStateTracker->SpecAlbedoResource(),
+        mSimplePtCam, jitter, frameIdx, resetHist
+    );
+    if (!dlssOk && scaledW == outW && scaledH == outH) {
+        D3D12_RESOURCE_BARRIER toCopy[2]{};
+        toCopy[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy[0].Transition.pResource   = execRes.colortex0;
+        toCopy[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        toCopy[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        toCopy[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        toCopy[1].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy[1].Transition.pResource   = hdrTarget;
+        toCopy[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        toCopy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        toCopy[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+        cmdList->ResourceBarrier(2u, toCopy);
+        cmdList->CopyResource(hdrTarget, execRes.colortex0);
+        std::swap(toCopy[0].Transition.StateBefore, toCopy[0].Transition.StateAfter);
+        std::swap(toCopy[1].Transition.StateBefore, toCopy[1].Transition.StateAfter);
+        cmdList->ResourceBarrier(2u, toCopy);
+    }
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostDlss);
+
+    // 7. Stage 4: Sync BedrockLOD Distant Horizon & Run FinalPostPass (AgX/Filmic + Bloom + Style Packs + LOD)
+    float ba[28]{};
+    GetLiveBiomeAtmosphere(ba);
+    LARGE_INTEGER nowQpc{};
+    QueryPerformanceCounter(&nowQpc);
+    const float frameTimeSec = (mQpcFreq.QuadPart > 0)
+        ? static_cast<float>(static_cast<double>(nowQpc.QuadPart - g_PostStartQpc.QuadPart) / static_cast<double>(mQpcFreq.QuadPart))
+        : 0.0f;
+
+    BedrockLodOutputsV1 lodOut{};
+    if (runLod && interop::InteropHost::Instance().HasProvider()) {
+        abi::FrameConstants lodFc{};
+        mSimplePtCam.FillFrameConstants(lodFc, camera::JitterSample{}, frameIdx, outW, outH, outW, outH, 0u);
+        BedrockLodFrameInputV1 lodIn{};
+        lodIn.structSize = sizeof(BedrockLodFrameInputV1);
+        lodIn.abiVersion = BEDROCK_MOD_INTEROP_ABI_V2;
+        std::memcpy(lodIn.viewMatrix, mSimplePtCam.View(), sizeof(lodIn.viewMatrix));
+        std::memcpy(lodIn.projMatrixUnjittered, mSimplePtCam.Proj(), sizeof(lodIn.projMatrixUnjittered));
+        std::memcpy(lodIn.cameraPos, mSimplePtCam.CameraPos(), sizeof(lodIn.cameraPos));
+        lodIn.nearPlane       = mSimplePtCam.NearPlane();
+        lodIn.farPlane        = mSimplePtCam.FarPlane();
+        lodIn.fovRadians      = mSimplePtCam.FovRadians();
+        lodIn.aspectRatio     = (outH > 0u) ? (static_cast<float>(outW) / static_cast<float>(outH)) : mSimplePtCam.AspectRatio();
+        lodIn.depthInverted   = 1u; // Reverse-Z D32F matches mSimplePtCam
+        const auto curTel     = core::SettingsStore::Instance().Telemetry();
+        lodIn.dimensionId     = curTel.activeDimensionId;
+        lodIn.sunDir[0]       = lodFc.sunDir[0];
+        lodIn.sunDir[1]       = lodFc.sunDir[1];
+        lodIn.sunDir[2]       = lodFc.sunDir[2];
+        lodIn.sunRadiance[0]  = lodFc.sunRadiance[0];
+        lodIn.sunRadiance[1]  = lodFc.sunRadiance[1];
+        lodIn.sunRadiance[2]  = lodFc.sunRadiance[2];
+        lodIn.sunElevationSin = lodFc.sunRadiance[3];
+        lodIn.skyZenith[0]    = lodFc.skyZenith[0];
+        lodIn.skyZenith[1]    = lodFc.skyZenith[1];
+        lodIn.skyZenith[2]    = lodFc.skyZenith[2];
+        lodIn.rainLevel       = lodFc.skyZenith[3];
+        lodIn.skyHorizon[0]   = lodFc.skyHorizon[0];
+        lodIn.skyHorizon[1]   = lodFc.skyHorizon[1];
+        lodIn.skyHorizon[2]   = lodFc.skyHorizon[2];
+        lodIn.fogColor[0]     = lodFc.skyHorizon[0];
+        lodIn.fogColor[1]     = lodFc.skyHorizon[1];
+        lodIn.fogColor[2]     = lodFc.skyHorizon[2];
+        lodIn.timeOfDayNorm   = lodFc.skyHorizon[3];
+        lodIn.thunderLevel    = curTel.activeThunderLevel;
+        lodIn.detectedNativeRenderDistBlocks = std::clamp(interop::InteropHost::Instance().DetectedNativeDistBlocks(), 96.0f, 1024.0f);
+        lodIn.vramTier        = (postSettings.simulate4GbVram || interop::InteropHost::Instance().VramTier() != 0u) ? 1u : 0u;
+        lodIn.preExposure     = 0.31f;
+        lodIn.frameIndex      = frameIdx;
+        lodIn.frameTimeSec    = frameTimeSec;
+        lodIn.bypassToNativeVv = 0u;
+        float lodCs[16]{};
+        GetLiveCloudShape(lodCs);
+        const float windDrift = lodCs[12] * 0.55f;
+        lodIn.cloudWindOffsetX    = windDrift;
+        lodIn.cloudWindOffsetZ    = windDrift * 0.14f;
+        lodIn.cloudScale          = 1.0f;
+        lodIn.cloudCoverage       = std::clamp(ba[8], 0.0f, 1.0f);
+        lodIn.cloudShadowStrength = postSettings.enableCloudShadows ? postSettings.cloudShadowStrength : 0.0f;
+        lodIn.animTimeSec         = frameTimeSec;
+        lodIn.biomeHumidity       = std::clamp(ba[24] * 0.5f, 0.0f, 1.0f);
+        lodIn.visualFlags         =
+            (postSettings.enableCloudShadows        ? BEDROCK_LOD_VFLAG_CLOUD_SHADOWS       : 0u) |
+            ((postSettings.renderType == 0)         ? BEDROCK_LOD_VFLAG_DITHER_TRACER       : 0u) |
+            (postSettings.enablePhysicalAtmosphere  ? BEDROCK_LOD_VFLAG_PHYSICAL_ATMOSPHERE : 0u) |
+            (postSettings.enableValleyMist          ? BEDROCK_LOD_VFLAG_VALLEY_MIST         : 0u) |
+            (postSettings.enableAlpenglow           ? BEDROCK_LOD_VFLAG_ALPENGLOW           : 0u) |
+            (postSettings.enableLodWaterReflections ? BEDROCK_LOD_VFLAG_WATER_REFLECTIONS   : 0u);
+        lodIn.lodRadianceScale    = 0.37f;
+        lodIn.nightRadianceScale  = 1.0f;
+        lodIn.waterReflExposure   = 1.0f;
+        lodIn.cloudAltitudeBlocks = 192.0f;
+        interop::InteropHost::Instance().NotifyCameraAndEnv(lodIn);
+
+        BedrockLodRenderContextV1 lodCtx{};
+        lodCtx.structSize             = sizeof(BedrockLodRenderContextV1);
+        lodCtx.abiVersion             = BEDROCK_MOD_INTEROP_ABI_V1;
+        lodCtx.outputWidth            = outW;
+        lodCtx.outputHeight           = outH;
+        lodCtx.frameIndex             = frameIdx;
+        lodCtx.d3d12YDown             = 1u;
+        lodCtx.inNativeVvBypass       = 0u;
+        lodCtx.nativeOpaqueDepth      = sf.DepthD32fResource();
+        lodCtx.nativeTranslucentDepth = sf.DepthD32fResource();
+        interop::InteropHost::Instance().RecordLodPasses(mDevice, cmdList, lodCtx, lodOut);
+    }
+
+    // Live Tier-2 Style Pack PSO hot-swap (vibrantpt_core vs dithertracer vs custom packs)
+    {
+        for (auto it = mRetiredStylePsos.begin(); it != mRetiredStylePsos.end(); ) {
+            if (it->second <= 1u) it = mRetiredStylePsos.erase(it);
+            else { --it->second; ++it; }
+        }
+        auto& spm = style::StylePackManager::Instance();
+        const uint64_t curGen = spm.ShaderGeneration();
+        if (curGen != mAppliedStyleShaderGen) {
+            mAppliedStyleShaderGen = curGen;
+            if (mActiveStyleFinalPostPso) {
+                mRetiredStylePsos.emplace_back(std::move(mActiveStyleFinalPostPso), 4u);
+            }
+            const auto bc = spm.GetShaderBytecode(style::StyleShaderSlot::FinalPost);
+            if (!bc.empty() && g_FinalPostPass.RootSignature() != nullptr) {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+                pd.pRootSignature = g_FinalPostPass.RootSignature();
+                pd.CS             = { bc.data(), bc.size() };
+                if (FAILED(mDevice->CreateComputePipelineState(&pd, IID_PPV_ARGS(&mActiveStyleFinalPostPso)))) {
+                    mActiveStyleFinalPostPso.Reset();
+                }
+            }
+            g_FinalPostPass.SetStyleOverridePso(mActiveStyleFinalPostPso.Get());
+        }
+    }
+
+    abi::VibrantPtFrameResources postRes = execRes;
+    postRes.colortex5 = mRdOutputLdr.Get();
+    g_FinalPostPass.Dispatch(
+        cmdList, postRes, execRes.colortex0, true, mSimplePtCam, postSettings,
+        core::SettingsStore::Instance().EyeMedium(), frameTimeSec,
+        ba[26], ba[27], mStateTracker->SpecAlbedoResource(), nullptr, nullptr, jitter,
+        execRes.colortex1, execRes.depthtex0,
+        lodOut.hasValidOutput ? &lodOut : nullptr,
+        mStateTracker->CurrVolumetricResource(),
+        nullptr
+    );
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostFinalPost);
+
+    // 8. Stage 5: Restore Simple G-buffers & Composite Final Path-Traced LDR + Converted Depth onto Mojang SimpleColor/Depth
+    sf.TransitionGbuffersForRayQuery(cmdList, false);
+    const bool compOk = sf.CompositeFinalLdrToSimple(
+        cmdList, slotIdx,
+        mRdOutputLdr.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        targets.simpleColor, targets.simpleColorFmt, curColorState,
+        targets.simpleDepth, curDepthState,
+        mSimplePtCam, camSnap.IsDepthInverted()
+    );
+    if (doTel) {
+        tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_BEnd);
+        tel.ResolveSlice(cmdList, telSlot, 0u, core::FrameTelemetry::kQueriesPerSlot);
+    }
+
+    mStateTracker->AdvanceRenderDragonPingPong();
+    mSimplePtCam.CommitExecutedFrame();
+
+    LARGE_INTEGER cpuEnd{};
+    QueryPerformanceCounter(&cpuEnd);
+    const double dxrCpuMs = (mQpcFreq.QuadPart > 0)
+        ? (static_cast<double>(cpuEnd.QuadPart - cpuStart.QuadPart) * 1000.0 / static_cast<double>(mQpcFreq.QuadPart))
+        : 0.0;
+    tel.RecordCpuTimings(preDxrMs, dxrCpuMs, 0.0);
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mLastCpuPreDxrMs = preDxrMs;
+        mLastCpuDxrMs    = dxrCpuMs;
+    }
+
+    static bool sLoggedSimplePt = false;
+    if (compOk && !sLoggedSimplePt) {
+        sLoggedSimplePt = true;
+        char ptb[256]{};
+        std::snprintf(
+            ptb, sizeof(ptb),
+            "[PHASE5C_SIMPLE_PT] Active! Simple-mode DXR Path Tracing + DLSS-RR (%ux%u -> %ux%u, msaa=%u, dlss=%d, lod=%d)",
+            scaledW, scaledH, outW, outH, targets.simpleSampleCount, dlssOk ? 1 : 0, lodOut.hasValidOutput ? 1 : 0
+        );
+        WriteCalibrationLine(ptb);
+        LogInfoLine(ptb);
+    }
+    return compOk;
 }
 
 

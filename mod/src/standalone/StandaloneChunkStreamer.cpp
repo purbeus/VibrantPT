@@ -3862,6 +3862,44 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
         }
     }
 
+    // Phase 5C: When Simple-Mode GPU Terrain Frontend is toggled ON mid-world, re-queue already-built
+    // nearby subchunks so GpuDrivenTerrain populates immediately without requiring a world reload.
+    {
+        static bool sWasSimpleFeEnabled = false;
+        const bool curSimpleFe = core::SettingsStore::Instance().Snapshot().enableSimpleFrontend;
+        if (curSimpleFe && !sWasSimpleFeEnabled) {
+            size_t requeuedSf = 0u;
+            {
+                std::lock_guard<std::mutex> qlk(g_QueueMutex);
+                std::vector<SubchunkKey> toFeed;
+                toFeed.reserve(g_BuiltSet.size());
+                for (const auto& sk : g_BuiltSet) {
+                    if (std::abs(sk.cx - camCx) <= 12 && std::abs(sk.cz - camCz) <= 12) {
+                        toFeed.push_back(sk);
+                    }
+                }
+                for (const auto& sk : toFeed) {
+                    g_BuiltSet.erase(sk);
+                    if (g_QueuedSet.find(sk) == g_QueuedSet.end() && g_DirtyQueue.size() < 8192u) {
+                        g_QueuedSet.insert(sk);
+                        g_DirtyQueue.push_front(sk);
+                        ++requeuedSf;
+                    }
+                }
+            }
+            if (mLogFn != nullptr && requeuedSf > 0u) {
+                char sfb[192]{};
+                std::snprintf(
+                    sfb, sizeof(sfb),
+                    "[STANDALONE_CHUNKS] Simple Frontend enabled mid-world: re-queued %zu nearby subchunks into GpuDrivenTerrain",
+                    requeuedSf
+                );
+                mLogFn(sfb);
+            }
+        }
+        sWasSimpleFeEnabled = curSimpleFe;
+    }
+
     // w39/w73: Reset stale subchunks from prior world/dimension immediately on menu exit, chunkSource change, or long teleport.
     const uint64_t hookResetEpoch = mBridge->WorldResetEpoch();
     const bool     epochReset     = (hookResetEpoch != mLastWorldResetEpoch);

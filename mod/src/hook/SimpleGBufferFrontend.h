@@ -95,8 +95,35 @@ public:
     ) noexcept;
 
     [[nodiscard]] terrain::GpuDrivenTerrain& GpuTerrain() noexcept { return mGpuTerrain; }
+    [[nodiscard]] ID3D12Resource* Colortex1Resource() const noexcept { return mColortex1.Get(); }
+    [[nodiscard]] ID3D12Resource* Colortex2Resource() const noexcept { return mColortex2.Get(); }
+    [[nodiscard]] ID3D12Resource* Colortex3Resource() const noexcept { return mColortex3.Get(); }
+    [[nodiscard]] ID3D12Resource* Colortex4Resource() const noexcept { return mColortex4.Get(); }
+    [[nodiscard]] ID3D12Resource* DepthD32fResource() const noexcept { return mDepthD32f.Get(); }
     [[nodiscard]] ID3D12Resource* SemanticMatResource() const noexcept { return mSemanticMat.Get(); }
     [[nodiscard]] ID3D12Resource* NativeHdrRgba16fResource() const noexcept { return mNativeHdrRgba16f.Get(); }
+    [[nodiscard]] uint32_t        Width() const noexcept { return mWidth; }
+    [[nodiscard]] uint32_t        Height() const noexcept { return mHeight; }
+
+    /// Transitions SimpleGBufferFrontend's 4 G-buffer MRTs + Reverse-Z D32F between
+    /// RENDER_TARGET/DEPTH_WRITE and NON_PIXEL_SHADER_RESOURCE for RayQuery + DLSS-RR + FinalPost.
+    void TransitionGbuffersForRayQuery(ID3D12GraphicsCommandList* cmdList, bool toSrv) noexcept;
+
+    /// Phase 5C: Hardware depth-tested composite of FinalPost's full-res LDR output + converted
+    /// Reverse-Z terrain depth onto Mojang's Simple-mode SceneColor + SceneDepth (1x..8x MSAA).
+    bool CompositeFinalLdrToSimple(
+        ID3D12GraphicsCommandList*          cmdList,
+        uint32_t                            frameSlot,
+        ID3D12Resource*                     finalLdrTex,
+        D3D12_RESOURCE_STATES               finalLdrState,
+        ID3D12Resource*                     mojangColorTarget,
+        DXGI_FORMAT                         mojangColorFmt,
+        D3D12_RESOURCE_STATES               mojangColorState,
+        ID3D12Resource*                     mojangDepthTarget,
+        D3D12_RESOURCE_STATES               mojangDepthState,
+        const camera::CameraHistoryTracker& ptCam,
+        bool                                mojangIsReverseZ
+    ) noexcept;
 
     // ========================================================================
     // core::IGBufferFrontend
@@ -116,7 +143,7 @@ private:
 
     bool CreateActorPipeline(ID3D12Device* device) noexcept;
     bool CreateSimpleCompPipeline(ID3D12Device* device) noexcept;
-    ID3D12PipelineState* GetOrCreateSimpleCompPso(DXGI_FORMAT rtvFmt, DXGI_FORMAT dsvFmt, uint32_t sampleCount, bool mojangIsReverseZ) noexcept;
+    ID3D12PipelineState* GetOrCreateSimpleCompPso(DXGI_FORMAT rtvFmt, DXGI_FORMAT dsvFmt, uint32_t sampleCount, bool mojangIsReverseZ, bool isPtLdr = false) noexcept;
     void DestroyRenderTargets() noexcept;
     void SyncHostTerrainSkipFlag(bool skipNativeTerrain) noexcept;
 

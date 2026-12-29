@@ -2195,8 +2195,19 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                             const D3D12_RESOURCE_STATES curColorState = rdFeSf.GetSimpleColorStateAfter(prevGcl);
                             const D3D12_RESOURCE_STATES curDepthState = rdFeSf.GetSimpleDepthStateAfter(prevGcl);
 
-                            // 1. Optional Phase 5 Simple-Mode GPU-Driven Terrain Frontend (depth-tested Color+Depth, 1x..8x MSAA)
-                            if (runSimpleFe &&
+                            // 1. Phase 5C Full DXR Path Tracing + DLSS-RR + FinalPost + BedrockLOD on Simple Mode!
+                            //    Falls back cleanly to lightweight lit-albedo GPU terrain + BedrockLOD if disabled or non-RTX.
+                            bool didSimplePt = false;
+                            if (runSimpleFe && curSfCfg.enableSimplePathTracing) {
+                                didSimplePt = hook.RecordSimplePtSplice(
+                                    slot.listA.Get(), targets, camSnap, sfFrameIdx, slotIdx,
+                                    completedFence, nextFenceVal, curColorState, curDepthState, runLod
+                                );
+                                if (didSimplePt) {
+                                    recordedAny = true;
+                                }
+                            }
+                            if (!didSimplePt && runSimpleFe &&
                                 SimpleGBufferFrontend::Instance().EnsureRenderTargets(targets.simpleWidth, targets.simpleHeight)) {
                                 abi::FrameConstants sfFc{};
                                 camSnap.FillFrameConstants(sfFc, camera::JitterSample{}, sfFrameIdx,
@@ -2224,10 +2235,10 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                                 }
                             }
 
-                            // 2. Co-Loaded BedrockLOD Distant Horizon in Simple/Fancy mode (1x..16x MSAA)
+                            // 2. Co-Loaded BedrockLOD Distant Horizon in Simple/Fancy mode (when not already composited inside Phase 5C FinalPost)
                             const auto depDesc = targets.simpleDepth->GetDesc();
                             const bool depthSrvOk = ((depDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0u);
-                            if (runLod && depthSrvOk) {
+                            if (!didSimplePt && runLod && depthSrvOk) {
                                 abi::FrameConstants lodFc{};
                                 camSnap.FillFrameConstants(lodFc, camera::JitterSample{}, sfFrameIdx,
                                                            targets.simpleWidth, targets.simpleHeight,
@@ -4178,6 +4189,7 @@ void D3D12Runtime::FinishSwapChainResize(IDXGISwapChain* self, UINT Width, UINT 
         mHdrReadbackC5.Reset();
         mHdrBytesC5            = 0ull;
         mCamera.InvalidateHistory();
+        mSimplePtCam.InvalidateHistory();
         if (mStateTracker != nullptr) {
             mStateTracker->RequestVolumetricReset();
         }
@@ -4339,6 +4351,7 @@ void D3D12Runtime::TriggerWorldReset(const char* reason) noexcept {
         SetResizeResetFramesRemaining(6u);
         if (mStateTracker != nullptr) mStateTracker->RequestVolumetricReset();
         mCamera.InvalidateHistory();
+        mSimplePtCam.InvalidateHistory();
         g_PendingCamQueue.clear();
         g_RdNeedsCamDrain.store(true, std::memory_order_release);
         g_HasLatchedGbufferCamera = false;

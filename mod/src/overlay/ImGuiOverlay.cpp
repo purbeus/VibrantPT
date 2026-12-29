@@ -625,10 +625,16 @@ void ImGuiOverlay::DrawSettingsWindow() {
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Passes Mojang's native Vibrant Visuals through untouched for same-camera 600-frame CSV A/B benchmarks.");
                 }
-                ImGui::SeparatorText("v2.0 Phase 5 — Simple-Mode GPU Terrain Frontend (Beta)");
+                ImGui::SeparatorText("v2.0 Phase 5 — Simple-Mode GPU Terrain & Path Tracing (Beta)");
                 changed |= ImGui::Checkbox("Enable Simple-Mode GPU Terrain Frontend (Phase 5)", &s.enableSimpleFrontend);
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("When running Minecraft in Simple/Fancy graphics mode, replaces vanilla chunk rasterization\nwith VibrantPT's 1-draw ExecuteIndirect Reverse-Z D32F + Hi-Z terrain frontend + live atlas capture.\n(Tip: Set Anti-Aliasing to 1x in Video Settings for full depth/color replacement.)");
+                    ImGui::SetTooltip("When running Minecraft in Simple/Fancy graphics mode, replaces vanilla chunk rasterization\nwith VibrantPT's 1-draw ExecuteIndirect Reverse-Z D32F + Hi-Z terrain frontend (works at 1x-8x MSAA).");
+                }
+                if (s.enableSimpleFrontend) {
+                    changed |= ImGui::Checkbox("Full DXR Path Tracing + DLSS-RR on Simple Mode (Phase 5C)", &s.enableSimplePathTracing);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Routes SimpleGBufferFrontend's clean 5-MRT G-buffers directly into VibrantPT's DXR 1.1\nPath Tracer + 2-Bounce SHaRC GI + ReSTIR DI + DLSS-RR + FinalPost + BedrockLOD with ZERO VV overhead!");
+                    }
                 }
                 {
                     auto& sf = hook::SimpleGBufferFrontend::Instance();

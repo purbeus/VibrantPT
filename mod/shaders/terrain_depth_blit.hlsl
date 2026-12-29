@@ -136,3 +136,49 @@ SimpleCompOut PSSimpleTerrainComposite(VSOut inp) {
     o.depth = saturate(outZ);
     return o;
 }
+
+// ============================================================================
+// Phase 5C — Full Path-Traced + DLSS-RR + FinalPost + BedrockLOD Composite
+// Writes full-res graded LDR (t1, SV_Target0) + converted Mojang D24S8 depth
+// (t0, SV_Depth) with hardware depth testing at 1x..8x MSAA.
+//   - Terrain pixels (revZ > 0): hardware depth-test lets closer Mojang mobs,
+//     entities, banners, beacon beams, and particles win cleanly in front!
+//   - Sky/LOD pixels (revZ == 0): outputs far-plane depth (1.0 Std-Z / 0.0 Rev-Z)
+//     so path-traced sky, volumetric clouds, and BedrockLOD replace vanilla sky
+//     while keeping all Mojang entities/blimps/beams in front!
+// ============================================================================
+SimpleCompOut PSSimplePtComposite(VSOut inp) {
+    int2 depPx = clamp(
+        int2(floor(inp.uv * float2(g_CompSizeAndFlags.x, g_CompSizeAndFlags.y))),
+        int2(0, 0),
+        int2((int)g_CompSizeAndFlags.x - 1, (int)g_CompSizeAndFlags.y - 1)
+    );
+    float revZ = g_ReverseZDepth.Load(int3(depPx, 0));
+
+    uint ldrW, ldrH;
+    g_TerrainAlbedo.GetDimensions(ldrW, ldrH);
+    int2 ldrPx = clamp(
+        int2(floor(inp.uv * float2(max(ldrW, 1u), max(ldrH, 1u)))),
+        int2(0, 0),
+        int2((int)max(ldrW, 1u) - 1, (int)max(ldrH, 1u) - 1)
+    );
+    float4 ldrCol = g_TerrainAlbedo.Load(int3(ldrPx, 0));
+
+    float outZ;
+    if (revZ <= 1e-7f) {
+        outZ = (g_CompSizeAndFlags.z != 0u) ? 0.0f : 1.0f;
+    } else {
+        float srcN = max(g_SkyAmbAndWidth.w, 1e-4f);
+        float srcF = max(asfloat(g_CompSizeAndFlags.w), srcN + 1.0f);
+        float eyeZ = (srcN * srcF) * rcp(max(srcN + revZ * (srcF - srcN), 1e-7f));
+        float denom = max(srcF - srcN, 1e-4f);
+        outZ = (g_CompSizeAndFlags.z != 0u)
+            ? ((srcN * (srcF - eyeZ)) * rcp(max(eyeZ * denom, 1e-7f)))
+            : ((srcF * (eyeZ - srcN)) * rcp(max(eyeZ * denom, 1e-7f)));
+    }
+
+    SimpleCompOut o;
+    o.color = float4(ldrCol.rgb, 1.0f);
+    o.depth = saturate(outZ);
+    return o;
+}

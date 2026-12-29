@@ -111,6 +111,7 @@ rule("vibrantpt.dxil")
             { "terrain_depth_blit.hlsl",         "VSMain",                   "vs_6_0", "TerrainDepthBlitVSDXIL.h",          "kTerrainDepthBlitVSDXIL" },
             { "terrain_depth_blit.hlsl",         "PSMain",                   "ps_6_0", "TerrainDepthBlitPSDXIL.h",          "kTerrainDepthBlitPSDXIL" },
             { "terrain_depth_blit.hlsl",         "PSSimpleTerrainComposite", "ps_6_0", "TerrainSimpleCompPSDXIL.h",         "kTerrainSimpleCompPSDXIL" },
+            { "terrain_depth_blit.hlsl",         "PSSimplePtComposite",      "ps_6_0", "TerrainSimplePtCompPSDXIL.h",       "kTerrainSimplePtCompPSDXIL" },
         }
 
         local compiled = 0
