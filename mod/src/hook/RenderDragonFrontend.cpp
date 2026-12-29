@@ -62,6 +62,7 @@ std::unordered_set<std::string>         g_FwdSignDigests;
 std::unordered_set<std::string>         g_FwdChunkDigests;
 std::unordered_set<std::string>         g_FwdActorDigests;
 std::unordered_set<std::string>         g_FwdParticleDigests;
+std::unordered_set<std::string>         g_SimpleTerrainChunkDigests;
 std::atomic<bool>                       g_SkipDigestsLoaded{ false };
 bool IsComputeDxbc(const uint8_t* b, size_t len) noexcept {
     if (b == nullptr || len < 36u) return false;
@@ -144,6 +145,7 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
         "ActorTintForwardPBR.material.bin"
     };
     std::unordered_set<std::string> skipCand, keepUsed, actorCand, nonActorUsed, waterCand, nonWaterUsed, selCand, nonSelUsed;
+    std::unordered_set<std::string> simpleChunkCand, nonSimpleChunkUsed;
     std::unordered_set<std::string> csSkipCand, csNeutVolCand, csNeutExpCand, csKeepUsed;
     for (const auto& ent : std::filesystem::directory_iterator(matDir, ec)) {
         if (!ent.is_regular_file()) continue;
@@ -168,6 +170,9 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                                    fn == "ActorPatternForwardPBR.material.bin" || fn == "ActorTintForwardPBR.material.bin" ||
                                    fn == "ActorGlintForwardPBR.material.bin" || fn == "ActorPatternGlintForwardPBR.material.bin");
         const bool isFwdPart    = (fn == "ParticleForwardPBR.material.bin");
+        const bool isSimpleChunk = (fn == "RenderChunk.material.bin" ||
+                                    fn == "RenderChunkBillboard.material.bin" ||
+                                    fn == "TextureShiftRenderChunk.material.bin");
         std::ifstream mf(ent.path(), std::ios::binary); if (!mf.is_open()) continue;
         std::vector<uint8_t> buf((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
         for (size_t o = 0u; o + 32u <= buf.size(); ++o) {
@@ -201,6 +206,7 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                         if (isSkip) skipCand.insert(d); else keepUsed.insert(d);
                         if (isWater) waterCand.insert(d); else nonWaterUsed.insert(d);
                         if (isSelMat) selCand.insert(d); else nonSelUsed.insert(d);
+                        if (isSimpleChunk) simpleChunkCand.insert(d); else nonSimpleChunkUsed.insert(d);
                         if (isActor) actorCand.insert(std::move(d)); else if (!isActorPartner) nonActorUsed.insert(std::move(d));
                     }
                     o += sz - 1u;
@@ -212,14 +218,16 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     for (const auto& d : actorCand)     { if (nonActorUsed.find(d) == nonActorUsed.end()) g_ActorPrepassDigests.insert(d); }
     for (const auto& d : waterCand)     { if (nonWaterUsed.find(d) == nonWaterUsed.end()) g_WaterPrepassDigests.insert(d); }
     for (const auto& d : selCand)       { if (nonSelUsed.find(d) == nonSelUsed.end()) g_SelOutlineDigests.insert(d); }
+    for (const auto& d : simpleChunkCand) { if (nonSimpleChunkUsed.find(d) == nonSimpleChunkUsed.end()) g_SimpleTerrainChunkDigests.insert(d); }
     for (const auto& d : csSkipCand)    { if (csKeepUsed.find(d) == csKeepUsed.end()) g_SkipComputeDigests.insert(d); }
     for (const auto& d : csNeutVolCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_NeutralVolumeDigests.insert(d); }
     for (const auto& d : csNeutExpCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_NeutralExposureDigests.insert(d); }
-    char mdbuf[224]{};
+    char mdbuf[256]{};
     std::snprintf(mdbuf, sizeof(mdbuf),
-        "[RD_PSO_DIGESTS] matDir=\"%s\" actor=%zu sel=%zu vol=%zu exp=%zu",
+        "[RD_PSO_DIGESTS] matDir=\"%s\" actor=%zu sel=%zu simpleChunk=%zu vol=%zu exp=%zu",
         matDir.string().c_str(),
-        g_ActorPrepassDigests.size(), g_SelOutlineDigests.size(), g_NeutralVolumeDigests.size(), g_NeutralExposureDigests.size());
+        g_ActorPrepassDigests.size(), g_SelOutlineDigests.size(), g_SimpleTerrainChunkDigests.size(),
+        g_NeutralVolumeDigests.size(), g_NeutralExposureDigests.size());
     D3D12Runtime::LogInfoLine(mdbuf);
 }
 bool IsUiKeepShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps) noexcept {
@@ -253,6 +261,12 @@ bool IsWaterPrepassShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BY
     if (g_WaterPrepassDigests.empty()) return false;
     if (ps.pShaderBytecode && ps.BytecodeLength >= 32u && g_WaterPrepassDigests.count(ExtractDxbcHex16(ps.pShaderBytecode, ps.BytecodeLength))) return true;
     if (vs.pShaderBytecode && vs.BytecodeLength >= 32u && g_WaterPrepassDigests.count(ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength))) return true;
+    return false;
+}
+bool IsSimpleTerrainChunkShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps) noexcept {
+    if (g_SimpleTerrainChunkDigests.empty()) return false;
+    if (ps.pShaderBytecode && ps.BytecodeLength >= 32u && g_SimpleTerrainChunkDigests.count(ExtractDxbcHex16(ps.pShaderBytecode, ps.BytecodeLength))) return true;
+    if (vs.pShaderBytecode && vs.BytecodeLength >= 32u && g_SimpleTerrainChunkDigests.count(ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength))) return true;
     return false;
 }
 bool IsSelectionOutlineShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps) noexcept {
@@ -481,6 +495,8 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
         cls = PsoClass::UiKeep;
     } else if (IsSelectionOutlineShader(desc->VS, desc->PS) || isLineWorldPso) {
         cls = PsoClass::SelectionOutline;
+    } else if (IsSimpleTerrainChunkShader(desc->VS, desc->PS)) {
+        cls = PsoClass::SimpleTerrainChunk;
     } else if (IsExactSkipShader(desc->VS, desc->PS)) {
         cls = PsoClass::ExactSkip;
     } else if (desc->NumRenderTargets == 0u &&
@@ -1511,12 +1527,24 @@ bool RenderDragonFrontend::ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) co
         mOpaquePrepassDraws.fetch_add(1u, std::memory_order_relaxed);
     }
     if (!mLastFrameSpliced.load(std::memory_order_relaxed)) {
+        bool inSimpleScene = false;
         if (tl_LastCmd == cmdList) {
             if (tl_IsSimpleScene != 0u && tl_SimpleDraws != nullptr) {
                 tl_SimpleDraws->fetch_add(1u, std::memory_order_relaxed);
+                inSimpleScene = true;
             }
         } else if (const auto* e = FindCmdEntry(cmdList); e != nullptr && e->isSimpleScene.load(std::memory_order_relaxed) != 0u) {
             const_cast<CmdSkipEntry*>(e)->simpleDraws.fetch_add(1u, std::memory_order_relaxed);
+            inSimpleScene = true;
+        }
+        // Phase 5C: When GPU-driven Simple Frontend is active with uploaded chunks, suppress ONLY exact
+        // RenderChunk/RenderChunkBillboard/TextureShiftRenderChunk draws (163 zero-collision retail digests).
+        // Mobs, banners, chests, shulkers, signs, beacon beams, particles, clouds, hand, and UI stay 100% intact!
+        if (inSimpleScene &&
+            pso == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk) &&
+            mSkipSimpleTerrainChunks.load(std::memory_order_relaxed)) {
+            mSkippedSimpleTerrainDraws.fetch_add(1u, std::memory_order_relaxed);
+            return true;
         }
         return false;
     }
@@ -1857,7 +1885,16 @@ void RenderDragonFrontend::OnPresent(uint32_t frameIndex) noexcept {
     const uint32_t vc  = mSkippedVvDispatches.exchange(0u, std::memory_order_relaxed);
     const uint32_t nvs = mNeutralVolumeSwaps.exchange(0u, std::memory_order_relaxed);
     const uint32_t nes = mNeutralExposureSwaps.exchange(0u, std::memory_order_relaxed);
+    const uint32_t scd = mSkippedSimpleTerrainDraws.exchange(0u, std::memory_order_relaxed);
     mOpaquePrepassDraws.store(0u, std::memory_order_relaxed);
+    static bool sLoggedSimpleChunkSkip = false;
+    if (!sLoggedSimpleChunkSkip && scd > 0u) {
+        sLoggedSimpleChunkSkip = true;
+        char scBuf[192]{};
+        std::snprintf(scBuf, sizeof(scBuf), "[RD_SIMPLE_CHUNK_SKIP] Suppressed %u native RenderChunk draws on Simple mode (zero-collision retail digests)", scd);
+        D3D12Runtime::LogCalibrationLine(scBuf);
+        D3D12Runtime::LogInfoLine(scBuf);
+    }
     static bool sLoggedDrawSkip = false;
     if (!sLoggedDrawSkip && (sd > 0u || vd > 0u || vc > 0u)) {
         sLoggedDrawSkip = true;

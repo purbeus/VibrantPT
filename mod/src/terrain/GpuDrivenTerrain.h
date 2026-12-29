@@ -18,17 +18,22 @@ namespace vibrantpt::terrain {
 // GPU Structs Matching terrain_cull.hlsl & terrain_render.hlsl 1:1
 // ============================================================================
 
-/// 24-byte vertex-pulled voxel face quad stored in the persistent GPU quad arena.
-/// Carries zero baked vertex AO, explicit 16-bit blockId, and full atlas/fallback PBR metadata.
+/// 40-byte vertex-pulled exact sub-block/diagonal voxel quad stored in the persistent GPU quad arena.
+/// Carries exact UNORM16 corner positions [-0.125..16.125], active-pack Texture2DArray tileId16,
+/// per-texel MERS support, exact biome/pack tint (0x00RRGGBB), and zero baked vertex AO.
 struct alignas(4) TerrainQuad {
-    uint32_t packedPosSize  = 0u; // [0..4]=lx, [5..9]=ly, [10..14]=lz, [15..18]=spanU-1, [19..22]=spanV-1, [23..25]=faceDir, [26..31]=matFlags6
-    uint32_t packedBlockPbr = 0u; // [0..15]=blockId16, [16..23]=rough8, [24..27]=emissive4, [28..31]=metal4
-    uint32_t packedTintSss  = 0u; // [0..7]=tintR, [8..15]=tintG, [16..23]=tintB, [24..27]=sss4, [28..31]=skyLight4
-    uint32_t packedUvOrigin = 0u; // [0..15]=u0(UNORM16), [16..31]=v0(UNORM16)
-    uint32_t packedUvExtent = 0u; // [0..15]=du(UNORM16), [16..31]=dv(UNORM16)
-    uint32_t subchunkSlot   = 0u; // Index into SubchunkGpuDesc StructuredBuffer
+    uint32_t p0xy            = 0u; // lo16=v0.x, hi16=v0.y
+    uint32_t p0z_p1x         = 0u; // lo16=v0.z, hi16=v1.x
+    uint32_t p1yz            = 0u; // lo16=v1.y, hi16=v1.z
+    uint32_t p2xy            = 0u; // lo16=v2.x, hi16=v2.y
+    uint32_t p2z_p3x         = 0u; // lo16=v2.z, hi16=v3.x
+    uint32_t p3yz            = 0u; // lo16=v3.y, hi16=v3.z
+    uint32_t packedNormFlags = 0u; // [0..7]=nx, [8..15]=ny, [16..23]=nz (snorm8), [24..31]=tquadFlags8
+    uint32_t packedTilePbr   = 0u; // [0..15]=tileId16, [16..23]=rough8, [24..27]=emissive4, [28..31]=metal4
+    uint32_t packedTintSss   = 0u; // [0..23]=tintRgb24 (0x00RRGGBB), [24..27]=sss4, [28..31]=skyLight4
+    uint32_t packedSemantic  = 0u; // [0..15]=blockId16, [16..23]=ipbrClass8, [24..31]=reserved
 };
-static_assert(sizeof(TerrainQuad) == 24u, "TerrainQuad must be 24 bytes (matches terrain_render.hlsl)");
+static_assert(sizeof(TerrainQuad) == 40u, "TerrainQuad must be 40 bytes (matches terrain_render.hlsl)");
 
 /// 32-byte per-subchunk descriptor consumed by CSCullChunks and VSTerrain.
 struct alignas(16) SubchunkGpuDesc {
@@ -46,59 +51,57 @@ inline constexpr uint32_t kSubchunkFlagHasCutout      = 1u << 1;
 inline constexpr uint32_t kSubchunkFlagHasWater       = 1u << 2;
 inline constexpr uint32_t kSubchunkFlagCustomFallback = 1u << 3; // Custom Marketplace minecraft:geometry blocks present
 
-/// TerrainQuad::packedPosSize[26..31] bit flags (matches terrain_render.hlsl TQUAD_FLAG_*).
-inline constexpr uint32_t kTerrainQuadFlagCutout     = 1u << 0;
-inline constexpr uint32_t kTerrainQuadFlagWater      = 1u << 1;
-inline constexpr uint32_t kTerrainQuadFlagFoliage    = 1u << 2;
-inline constexpr uint32_t kTerrainQuadFlagBiomeTint  = 1u << 3;
-inline constexpr uint32_t kTerrainQuadFlagMetallic   = 1u << 4;
-inline constexpr uint32_t kTerrainQuadFlagSubsurface = 1u << 5;
+/// TerrainQuad::packedNormFlags[24..31] bit flags (matches terrain_render.hlsl TQUAD_FLAG_*).
+inline constexpr uint32_t kTerrainQuadFlagCutout    = 1u << 0;
+inline constexpr uint32_t kTerrainQuadFlagWater     = 1u << 1;
+inline constexpr uint32_t kTerrainQuadFlagFoliage   = 1u << 2;
+inline constexpr uint32_t kTerrainQuadFlagBiomeTint = 1u << 3;
+inline constexpr uint32_t kTerrainQuadFlagHasMers   = 1u << 4;
+inline constexpr uint32_t kTerrainQuadFlagGlass     = 1u << 5;
+inline constexpr uint32_t kTerrainQuadFlagCrossUv   = 1u << 6;
+inline constexpr uint32_t kTerrainQuadFlagHasTile   = 1u << 7;
 
-/// Helper to pack a single axis-aligned voxel face into a 24-byte TerrainQuad.
-[[nodiscard]] inline TerrainQuad PackTerrainQuad(
-    uint32_t lx,
-    uint32_t ly,
-    uint32_t lz,
-    uint32_t spanU,
-    uint32_t spanV,
-    uint32_t faceDir,
-    uint32_t matFlags6,
-    uint16_t blockId16,
-    uint8_t  roughness8,
-    uint8_t  emissive4,
-    uint8_t  metalness4,
-    uint32_t tintRgb24,
-    uint8_t  subsurface4,
-    uint8_t  skyLight4,
-    uint16_t u0Unorm16,
-    uint16_t v0Unorm16,
-    uint16_t duUnorm16,
-    uint16_t dvUnorm16,
-    uint32_t subchunkSlot = 0u
+[[nodiscard]] inline uint16_t EncodeQuadPos16(float coord) noexcept {
+    const float norm = (coord + 0.125f) * (65535.0f / 16.25f);
+    if (norm <= 0.0f) return 0u;
+    if (norm >= 65535.0f) return 65535u;
+    return static_cast<uint16_t>(norm + 0.5f);
+}
+
+/// Helper to pack an exact 4-corner quad into a 40-byte TerrainQuad.
+[[nodiscard]] inline TerrainQuad PackExactTerrainQuad(
+    const float p0[3],
+    const float p1[3],
+    const float p2[3],
+    const float p3[3],
+    uint32_t    packedNorm24,
+    uint8_t     tquadFlags8,
+    uint16_t    tileId16,
+    uint8_t     roughness8,
+    uint8_t     emissive4,
+    uint8_t     metalness4,
+    uint32_t    tintRgb24,
+    uint8_t     subsurface4,
+    uint8_t     skyLight4,
+    uint16_t    blockId16,
+    uint8_t     ipbrClass8
 ) noexcept {
     TerrainQuad q{};
-    const uint32_t su = (spanU > 0u ? (spanU - 1u) : 0u) & 15u;
-    const uint32_t sv = (spanV > 0u ? (spanV - 1u) : 0u) & 15u;
-    q.packedPosSize =
-        (lx & 31u) |
-        ((ly & 31u) << 5u) |
-        ((lz & 31u) << 10u) |
-        (su << 15u) |
-        (sv << 19u) |
-        ((faceDir & 7u) << 23u) |
-        ((matFlags6 & 63u) << 26u);
-    q.packedBlockPbr =
-        static_cast<uint32_t>(blockId16) |
-        (static_cast<uint32_t>(roughness8) << 16u) |
-        (static_cast<uint32_t>(emissive4 & 15u) << 24u) |
-        (static_cast<uint32_t>(metalness4 & 15u) << 28u);
-    q.packedTintSss =
-        (tintRgb24 & 0x00FFFFFFu) |
-        (static_cast<uint32_t>(subsurface4 & 15u) << 24u) |
-        (static_cast<uint32_t>(skyLight4 & 15u) << 28u);
-    q.packedUvOrigin = static_cast<uint32_t>(u0Unorm16) | (static_cast<uint32_t>(v0Unorm16) << 16u);
-    q.packedUvExtent = static_cast<uint32_t>(duUnorm16) | (static_cast<uint32_t>(dvUnorm16) << 16u);
-    q.subchunkSlot   = subchunkSlot;
+    q.p0xy            = static_cast<uint32_t>(EncodeQuadPos16(p0[0])) | (static_cast<uint32_t>(EncodeQuadPos16(p0[1])) << 16u);
+    q.p0z_p1x         = static_cast<uint32_t>(EncodeQuadPos16(p0[2])) | (static_cast<uint32_t>(EncodeQuadPos16(p1[0])) << 16u);
+    q.p1yz            = static_cast<uint32_t>(EncodeQuadPos16(p1[1])) | (static_cast<uint32_t>(EncodeQuadPos16(p1[2])) << 16u);
+    q.p2xy            = static_cast<uint32_t>(EncodeQuadPos16(p2[0])) | (static_cast<uint32_t>(EncodeQuadPos16(p2[1])) << 16u);
+    q.p2z_p3x         = static_cast<uint32_t>(EncodeQuadPos16(p2[2])) | (static_cast<uint32_t>(EncodeQuadPos16(p3[0])) << 16u);
+    q.p3yz            = static_cast<uint32_t>(EncodeQuadPos16(p3[1])) | (static_cast<uint32_t>(EncodeQuadPos16(p3[2])) << 16u);
+    q.packedNormFlags = (packedNorm24 & 0x00FFFFFFu) | (static_cast<uint32_t>(tquadFlags8) << 24u);
+    q.packedTilePbr   = static_cast<uint32_t>(tileId16) |
+                        (static_cast<uint32_t>(roughness8) << 16u) |
+                        (static_cast<uint32_t>(emissive4 & 15u) << 24u) |
+                        (static_cast<uint32_t>(metalness4 & 15u) << 28u);
+    q.packedTintSss   = (tintRgb24 & 0x00FFFFFFu) |
+                        (static_cast<uint32_t>(subsurface4 & 15u) << 24u) |
+                        (static_cast<uint32_t>(skyLight4 & 15u) << 28u);
+    q.packedSemantic  = static_cast<uint32_t>(blockId16) | (static_cast<uint32_t>(ipbrClass8) << 16u);
     return q;
 }
 
@@ -114,12 +117,12 @@ struct TerrainShaderBytecodes {
 
 /// Configuration for GpuDrivenTerrain (default budget fits comfortably inside LowVram4GB limits).
 struct GpuDrivenTerrainConfig {
-    uint32_t maxQuads          = 2u * 1024u * 1024u; // 2M quads = 48 MB persistent GPU arena
-    uint32_t maxSubchunkSlots  = 32768u;             // 32K subchunk slots (1 MB desc + 512 KB indirect args)
-    uint32_t stagingRingBytes  = 8u * 1024u * 1024u; // 8 MB total (2 MB per async frame slot)
-    float    maxDrawDistBlocks = 0.0f;               // 0 = unlimited (frustum + Hi-Z only)
+    uint32_t maxQuads          = 2u * 1024u * 1024u; // 2M exact quads = 80 MB persistent GPU arena
+    uint32_t maxSubchunkSlots  = 32768u;             // 32K subchunk slots (1 MB desc + 640 KB indirect args)
+    uint32_t stagingRingBytes  = 16u * 1024u * 1024u; // 16 MB total (4 MB per async frame slot)
+    float    maxDrawDistBlocks = 0.0f;               // 0 = unlimited (frustum culling only)
     float    hizDepthBias      = 0.0005f;            // Conservative Reverse-Z occlusion bias
-    bool     enableHiZCulling  = true;
+    bool     enableHiZCulling  = false;              // Disabled by default to prevent fast-turn 1-frame pop-in holes
 };
 
 /// Render target bindings for GpuDrivenTerrain::CullAndRender (5 semantic G-buffer MRTs + Reverse-Z D32F).
@@ -385,6 +388,8 @@ private:
 
     uint32_t AcquireSubchunkSlotLocked() noexcept;
     void     ReleaseHiZResources() noexcept;
+    void     SyncBlockTextureArrays(ID3D12GraphicsCommandList* cmdList) noexcept;
+    bool     CreateDummyBlockTextureArrays() noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12Device>           mDevice;
     GpuDrivenTerrainConfig                         mConfig{};
@@ -429,6 +434,13 @@ private:
     uint32_t mCurrHiZIdx      = 0u;
     bool     mHasPrevHiZValid = false;
     std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Resource>, uint32_t>> mDeferredHiZReleases;
+
+    // Active resource-pack 16x16 RGBA8 Albedo + MERS Texture2DArray (loaded from BedrockHostApiV3)
+    Microsoft::WRL::ComPtr<ID3D12Resource>         mBlockAlbedoArray;
+    Microsoft::WRL::ComPtr<ID3D12Resource>         mBlockMersArray;
+    Microsoft::WRL::ComPtr<ID3D12Resource>         mDummyBlockArray;
+    uint32_t                                       mBlockTileCount          = 0u;
+    uint32_t                                       mUploadedBlockAtlasEpoch = 0u;
 
     // Shader-visible CBV/SRV/UAV descriptor heap + transient DSV heap for D24S8 depth blit
     // Layout per frame slot (kDescriptorsPerSlot = 36):

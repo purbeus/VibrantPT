@@ -164,7 +164,11 @@ float4 CompositeSimplePtCommon(VSOut inp, float mojangZ) {
             discard;
         }
     } else {
-        float revBiased = saturate(revZ * 1.012f + 1.5e-5f);
+        // Native RenderChunk PSOs are suppressed on Simple mode, so mojangZ < 1.0 only occurs on
+        // real Mojang mobs, chests, shulkers, banners, signs, beacon beams, and particles.
+        // Keep a tight 0.3% bias so entities flush with walls/floors stay cleanly in front while
+        // entities behind walls are cleanly occluded by our path-traced terrain!
+        float revBiased = saturate(revZ * 1.003f + 2.0e-6f);
         float ourZ      = dstRevZ ? revBiased : (1.0f - revBiased);
         bool mojangCloser = dstRevZ ? (mojangZ > ourZ) : (mojangZ < ourZ);
         if (mojangCloser) {

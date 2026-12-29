@@ -221,14 +221,24 @@ void RuntimeBridge::SubmitSubchunkMesh(BridgeSubchunkMesh&& mesh) {
         }
     };
 
+    auto copyMeta = [](const std::vector<BridgeSimpleQuadMeta>& src, std::vector<dxr::SimpleQuadMeta>& out) {
+        if (!src.empty()) {
+            out.resize(src.size());
+            std::memcpy(out.data(), src.data(), src.size() * sizeof(dxr::SimpleQuadMeta));
+        }
+    };
+
     copyVerts(mesh.opaqueVerts, dst.opaque.vertices);
     dst.opaque.indices = std::move(mesh.opaqueIdx);
+    copyMeta(mesh.opaqueMeta, dst.opaque.quadMeta);
 
     copyVerts(mesh.cutoutVerts, dst.cutout.vertices);
     dst.cutout.indices = std::move(mesh.cutoutIdx);
+    copyMeta(mesh.cutoutMeta, dst.cutout.quadMeta);
 
     copyVerts(mesh.waterVerts, dst.water.vertices);
     dst.water.indices = std::move(mesh.waterIdx);
+    copyMeta(mesh.waterMeta, dst.water.quadMeta);
 
     if (!mesh.emissiveLights.empty()) {
         dst.emissiveLights.resize(mesh.emissiveLights.size());

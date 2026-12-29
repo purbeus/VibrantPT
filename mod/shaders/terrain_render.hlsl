@@ -15,23 +15,28 @@ static const uint MAT_FLAG_WATER_TRANSMISSIVE = 0x20u;
 static const uint MAT_FLAG_FIRST_PERSON_HAND  = 0x40u;
 static const uint MAT_FLAG_SKY_UNLIT          = 0x80u;
 
-// TerrainQuad::packedPosSize[26..31] flags
-static const uint TQUAD_FLAG_CUTOUT    = 1u << 0;
-static const uint TQUAD_FLAG_WATER     = 1u << 1;
-static const uint TQUAD_FLAG_FOLIAGE   = 1u << 2;
+// TerrainQuad::packedNormFlags[24..31] flags
+static const uint TQUAD_FLAG_CUTOUT     = 1u << 0;
+static const uint TQUAD_FLAG_WATER      = 1u << 1;
+static const uint TQUAD_FLAG_FOLIAGE    = 1u << 2;
 static const uint TQUAD_FLAG_BIOME_TINT = 1u << 3;
-static const uint TQUAD_FLAG_METALLIC  = 1u << 4;
-static const uint TQUAD_FLAG_SUBSURFACE = 1u << 5;
+static const uint TQUAD_FLAG_HAS_MERS   = 1u << 4;
+static const uint TQUAD_FLAG_GLASS      = 1u << 5;
+static const uint TQUAD_FLAG_CROSS_UV   = 1u << 6;
+static const uint TQUAD_FLAG_HAS_TILE   = 1u << 7;
 
+// 40-byte exact sub-block/diagonal quad (matches GpuDrivenTerrain.h 1:1)
 struct TerrainQuad {
-    uint packedPosSize;   // [0..4]=lx(0..16), [5..9]=ly(0..16), [10..14]=lz(0..16),
-                          // [15..18]=spanU-1(0..15), [19..22]=spanV-1(0..15),
-                          // [23..25]=faceDir(0..5: +Y,-Y,+X,-X,+Z,-Z), [26..31]=matFlags6
-    uint packedBlockPbr;  // [0..15]=blockId16, [16..23]=roughness8, [24..27]=emissive4, [28..31]=metal4
-    uint packedTintSss;   // [0..7]=tintR, [8..15]=tintG, [16..23]=tintB, [24..27]=sss4, [28..31]=skyLight4
-    uint packedUvOrigin;  // [0..15]=u0 (UNORM16), [16..31]=v0 (UNORM16)
-    uint packedUvExtent;  // [0..15]=du (UNORM16), [16..31]=dv (UNORM16)
-    uint subchunkSlot;    // Index into g_Subchunks
+    uint p0xy;            // lo16=v0.x, hi16=v0.y (UNORM16 mapped to [-0.125..16.125])
+    uint p0z_p1x;         // lo16=v0.z, hi16=v1.x
+    uint p1yz;            // lo16=v1.y, hi16=v1.z
+    uint p2xy;            // lo16=v2.x, hi16=v2.y
+    uint p2z_p3x;         // lo16=v2.z, hi16=v3.x
+    uint p3yz;            // lo16=v3.y, hi16=v3.z
+    uint packedNormFlags; // [0..7]=nx, [8..15]=ny, [16..23]=nz (snorm8), [24..31]=tquadFlags8
+    uint packedTilePbr;   // [0..15]=tileId16, [16..23]=roughness8, [24..27]=emissive4, [28..31]=metal4
+    uint packedTintSss;   // [0..7]=tintB, [8..15]=tintG, [16..23]=tintR (0x00RRGGBB), [24..27]=sss4, [28..31]=skyLight4
+    uint packedSemantic;  // [0..15]=blockId16, [16..23]=ipbrClass8, [24..31]=reserved
 };
 
 struct SubchunkGpuDesc {
@@ -62,9 +67,9 @@ cbuffer TerrainFrameCB : register(b0, space0) {
     float4             g_CameraPos;        // xyz = world camera pos, w = nearPlane
     float4             g_PrevCameraPos;    // xyz = prev world camera pos, w = farPlane
     uint2              g_RenderSize;       // Internal G-buffer width, height
-    uint               g_HasAlbedoAtlas;   // 1 if live atlas.terrain SRV is bound at t2
-    uint               g_HasMersAtlas;     // 1 if live MERS atlas SRV is bound at t3
-    uint               g_HasNormalAtlas;   // 1 if live Normal atlas SRV is bound at t4
+    uint               g_HasAlbedoAtlas;   // 1 if active-pack BlockAlbedoArray is bound at t2
+    uint               g_HasMersAtlas;     // 1 if active-pack BlockMersArray is bound at t3
+    uint               g_HasNormalAtlas;   // Reserved (0 when using BlockVisualRegistry tile arrays)
     uint               g_FrameIndex;
     float              g_NormalMapStrength;
     float              g_CutoutAlphaRef;
@@ -75,11 +80,11 @@ cbuffer TerrainDrawCB : register(b1, space0) {
 };
 
 // Terrain resources (space0)
-StructuredBuffer<TerrainQuad>     g_QuadArena    : register(t0, space0);
-StructuredBuffer<SubchunkGpuDesc> g_Subchunks    : register(t1, space0);
-Texture2D<float4>                 g_TerrainAtlas : register(t2, space0);
-Texture2D<float4>                 g_MersAtlas    : register(t3, space0);
-Texture2D<float4>                 g_NormalAtlas  : register(t4, space0);
+StructuredBuffer<TerrainQuad>     g_QuadArena        : register(t0, space0);
+StructuredBuffer<SubchunkGpuDesc> g_Subchunks        : register(t1, space0);
+Texture2DArray<float4>            g_BlockAlbedoArray : register(t2, space0);
+Texture2DArray<float4>            g_BlockMersArray   : register(t3, space0);
+Texture2D<float4>                 g_NormalAtlas      : register(t4, space0);
 
 // Actor G-buffer vertex pool (space1)
 StructuredBuffer<ActorGbufVertex> g_ActorVerts   : register(t0, space1);
@@ -95,6 +100,16 @@ float3 SrgbToLinear(float3 c) {
     float3 lo    = safeC / 12.92f;
     float3 hi    = pow((safeC + 0.055f) / 1.055f, 2.4f);
     return select((safeC <= 0.04045f), lo, hi);
+}
+
+float DecPos16(uint u) {
+    return -0.125f + float(u & 0xFFFFu) * (16.25f / 65535.0f);
+}
+
+float DecSnorm8(uint byteVal) {
+    int s = (int)(byteVal & 0xFFu);
+    if (s >= 128) s -= 256;
+    return clamp(float(s) * (1.0f / 127.0f), -1.0f, 1.0f);
 }
 
 // Octahedral unit normal encoding -> [0, 1] x [0, 1]
@@ -143,210 +158,146 @@ struct GBufferOut {
 };
 
 // ============================================================================
-// Terrain Vertex Pulling (VSTerrain / PSTerrain)
+// Terrain Vertex Pulling (VSTerrain / PSTerrain) — Exact Sub-Block + Texture2DArray
 // ============================================================================
 struct VSTerrainOut {
     float4                  svPos        : SV_Position;
     float4                  currUnjClip  : TEXCOORD0;
     float4                  prevClip     : TEXCOORD1;
-    float2                  tileLocalUv  : TEXCOORD2; // [0..spanU, 0..spanV] for greedy-quad tiling
-    nointerpolation float4  uvRect       : TEXCOORD3; // xy = atlas u0,v0; zw = du,dv
-    nointerpolation float3  worldNormal  : TEXCOORD4;
-    nointerpolation float3  worldTangent : TEXCOORD5;
-    nointerpolation float3  worldBitang  : TEXCOORD6;
-    nointerpolation float3  tintLinear   : TEXCOORD7;
-    nointerpolation uint    packedPbr    : TEXCOORD8; // blockId16 | rough8 | emissive4 | metal4
-    nointerpolation uint    packedFlags  : TEXCOORD9; // [0..5]=tquadFlags, [8..11]=sss4, [12..15]=sky4
+    float2                  tileUv       : TEXCOORD2; // Exact [0..1] tile UV (sub-block accurate!)
+    nointerpolation float3  worldNormal  : TEXCOORD3;
+    nointerpolation float3  tintLinear   : TEXCOORD4;
+    nointerpolation uint    packedTilePbr: TEXCOORD5; // tileId16 | rough8 | emissive4 | metal4
+    nointerpolation uint    packedFlags  : TEXCOORD6; // [0..7]=tquadFlags8, [8..11]=sss4, [12..15]=sky4, [16..31]=blockId16
 };
-
-// 6 face directions: 0=+Y, 1=-Y, 2=+X, 3=-X, 4=+Z, 5=-Z
-// All faces anchor at their exact min corner (lx, ly, lz) + faceOffset and expand strictly in
-// positive +axisU (spanU) and +axisV (spanV) so greedy quads of any 1..16 size match [min, max] 1:1.
-// flipWinding selects CW screen-space front-facing triangles (D3D12 FrontCounterClockwise = FALSE).
-void DecodeFaceBasis(
-    uint faceDir,
-    out float3 normal,
-    out float3 axisU,
-    out float3 axisV,
-    out float3 faceOffset,
-    out bool   flipWinding
-) {
-    if (faceDir == 0u) {        // +Y (top): spanU=dX, spanV=dZ; axisU x axisV = -Y = -N -> CW
-        normal      = float3(0.0f, 1.0f, 0.0f);
-        axisU       = float3(1.0f, 0.0f, 0.0f);
-        axisV       = float3(0.0f, 0.0f, 1.0f);
-        faceOffset  = float3(0.0f, 1.0f, 0.0f);
-        flipWinding = false;
-    } else if (faceDir == 1u) { // -Y (bottom): spanU=dX, spanV=dZ; axisU x axisV = -Y = +N -> flip to CW
-        normal      = float3(0.0f, -1.0f, 0.0f);
-        axisU       = float3(1.0f, 0.0f, 0.0f);
-        axisV       = float3(0.0f, 0.0f, 1.0f);
-        faceOffset  = float3(0.0f, 0.0f, 0.0f);
-        flipWinding = true;
-    } else if (faceDir == 2u) { // +X (east): spanU=dZ, spanV=dY; axisU x axisV = -X = -N -> CW
-        normal      = float3(1.0f, 0.0f, 0.0f);
-        axisU       = float3(0.0f, 0.0f, 1.0f);
-        axisV       = float3(0.0f, 1.0f, 0.0f);
-        faceOffset  = float3(1.0f, 0.0f, 0.0f);
-        flipWinding = false;
-    } else if (faceDir == 3u) { // -X (west): spanU=dZ, spanV=dY; axisU x axisV = -X = +N -> flip to CW
-        normal      = float3(-1.0f, 0.0f, 0.0f);
-        axisU       = float3(0.0f, 0.0f, 1.0f);
-        axisV       = float3(0.0f, 1.0f, 0.0f);
-        faceOffset  = float3(0.0f, 0.0f, 0.0f);
-        flipWinding = true;
-    } else if (faceDir == 4u) { // +Z (south): spanU=dX, spanV=dY; axisU x axisV = +Z = +N -> flip to CW
-        normal      = float3(0.0f, 0.0f, 1.0f);
-        axisU       = float3(1.0f, 0.0f, 0.0f);
-        axisV       = float3(0.0f, 1.0f, 0.0f);
-        faceOffset  = float3(0.0f, 0.0f, 1.0f);
-        flipWinding = true;
-    } else {                    // -Z (north): spanU=dX, spanV=dY; axisU x axisV = +Z = -N -> CW
-        normal      = float3(0.0f, 0.0f, -1.0f);
-        axisU       = float3(1.0f, 0.0f, 0.0f);
-        axisV       = float3(0.0f, 1.0f, 0.0f);
-        faceOffset  = float3(0.0f, 0.0f, 0.0f);
-        flipWinding = false;
-    }
-}
 
 VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     SubchunkGpuDesc sc = g_Subchunks[g_DrawSubchunkSlot];
     uint localQuad = vertexId / 6u;
     uint cornerIdx = vertexId - localQuad * 6u;
 
-    // Two CW screen-space front-facing triangles per quad (flipped when axisU x axisV == +normal)
-    static const float2 kCornersA[6] = {
-        float2(0.0f, 0.0f),
-        float2(1.0f, 0.0f),
-        float2(1.0f, 1.0f),
-        float2(0.0f, 0.0f),
-        float2(1.0f, 1.0f),
-        float2(0.0f, 1.0f)
-    };
-    static const float2 kCornersB[6] = {
-        float2(0.0f, 0.0f),
-        float2(1.0f, 1.0f),
-        float2(1.0f, 0.0f),
-        float2(0.0f, 0.0f),
-        float2(0.0f, 1.0f),
-        float2(1.0f, 1.0f)
-    };
+    // Two CW screen-space front-facing triangles from exact packed corners (p0, p1, p2, p3)
+    static const uint kTriVert[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
+    uint vIdx = kTriVert[cornerIdx];
 
     TerrainQuad q = g_QuadArena[sc.quadOffset + localQuad];
 
-    uint lx       = q.packedPosSize & 31u;
-    uint ly       = (q.packedPosSize >> 5u) & 31u;
-    uint lz       = (q.packedPosSize >> 10u) & 31u;
-    float spanU   = float(((q.packedPosSize >> 15u) & 15u) + 1u);
-    float spanV   = float(((q.packedPosSize >> 19u) & 15u) + 1u);
-    uint faceDir  = (q.packedPosSize >> 23u) & 7u;
-    uint matBits6 = (q.packedPosSize >> 26u) & 63u;
+    float3 p0 = float3(DecPos16(q.p0xy),        DecPos16(q.p0xy >> 16u),    DecPos16(q.p0z_p1x));
+    float3 p1 = float3(DecPos16(q.p0z_p1x >> 16u), DecPos16(q.p1yz),        DecPos16(q.p1yz >> 16u));
+    float3 p2 = float3(DecPos16(q.p2xy),        DecPos16(q.p2xy >> 16u),    DecPos16(q.p2z_p3x));
+    float3 p3 = float3(DecPos16(q.p2z_p3x >> 16u), DecPos16(q.p3yz),        DecPos16(q.p3yz >> 16u));
 
-    float3 faceN, axisU, axisV, faceOff;
-    bool flipWinding = false;
-    DecodeFaceBasis(faceDir, faceN, axisU, axisV, faceOff, flipWinding);
-    float2 cUv = flipWinding ? kCornersB[cornerIdx] : kCornersA[cornerIdx];
+    float3 localPos = (vIdx == 0u) ? p0 : ((vIdx == 1u) ? p1 : ((vIdx == 2u) ? p2 : p3));
 
-    float3 localCorner = float3((float)lx, (float)ly, (float)lz) + faceOff
-                       + axisU * (cUv.x * spanU)
-                       + axisV * (cUv.y * spanV);
-    float3 worldPos    = sc.origin + localCorner;
+    float3 faceN = float3(
+        DecSnorm8(q.packedNormFlags),
+        DecSnorm8(q.packedNormFlags >> 8u),
+        DecSnorm8(q.packedNormFlags >> 16u)
+    );
+    float nLenSq = dot(faceN, faceN);
+    faceN = (nLenSq > 1e-6f) ? (faceN * rsqrt(nLenSq)) : float3(0.0f, 1.0f, 0.0f);
+    uint tquadFlags8 = (q.packedNormFlags >> 24u) & 0xFFu;
 
-    float3 currRel = worldPos - g_CameraPos.xyz;
-    float3 prevRel = worldPos - g_PrevCameraPos.xyz;
+    // Exact block-local UV projection (works 1:1 on full cubes, stairs, slabs, fences, walls, paths, doors, water, and cross-quad flora!)
+    float3 qCenter  = 0.25f * (p0 + p1 + p2 + p3);
+    float3 blkOrig  = floor(qCenter);
+    float2 uv;
+    if ((tquadFlags8 & TQUAD_FLAG_CROSS_UV) != 0u) {
+        // Horizontal span along XZ diagonal + upright vertical V
+        float2 minXZ = min(min(p0.xz, p1.xz), min(p2.xz, p3.xz));
+        float2 maxXZ = max(max(p0.xz, p1.xz), max(p2.xz, p3.xz));
+        float  uSpan = max(maxXZ.x - minXZ.x, 1e-4f);
+        float  uCoord = saturate((localPos.x - minXZ.x) / uSpan);
+        float  minY = min(min(p0.y, p1.y), min(p2.y, p3.y));
+        float  maxY = max(max(p0.y, p1.y), max(p2.y, p3.y));
+        float  vCoord = 1.0f - saturate((localPos.y - minY) / max(maxY - minY, 1e-4f));
+        uv = float2(uCoord, vCoord);
+    } else {
+        float3 loc = localPos - blkOrig;
+        float  ax  = abs(faceN.x);
+        float  ay  = abs(faceN.y);
+        float  az  = abs(faceN.z);
+        if (ay >= ax && ay >= az) {
+            uv = float2(loc.x, loc.z);
+        } else if (ax >= az) {
+            uv = float2(loc.z, 1.0f - loc.y);
+        } else {
+            uv = float2(loc.x, 1.0f - loc.y);
+        }
+    }
 
+    float3 worldPos = sc.origin + localPos;
+    float3 currRel  = worldPos - g_CameraPos.xyz;
+    float3 prevRel  = worldPos - g_PrevCameraPos.xyz;
+
+    // 0x00RRGGBB unpacking (R at [16..23], G at [8..15], B at [0..7]) — exact match to BlockVisualRegistry & kMat64Rgb!
     float3 tintSrgb = float3(
-        float(q.packedTintSss & 0xFFu),
-        float((q.packedTintSss >> 8u) & 0xFFu),
-        float((q.packedTintSss >> 16u) & 0xFFu)
+        float((q.packedTintSss >> 16u) & 0xFFu),
+        float((q.packedTintSss >> 8u)  & 0xFFu),
+        float( q.packedTintSss         & 0xFFu)
     ) * (1.0f / 255.0f);
 
-    uint sss4 = (q.packedTintSss >> 24u) & 0xFu;
-    uint sky4 = (q.packedTintSss >> 28u) & 0xFu;
-
-    float2 uv0 = float2(
-        float(q.packedUvOrigin & 0xFFFFu),
-        float((q.packedUvOrigin >> 16u) & 0xFFFFu)
-    ) * (1.0f / 65535.0f);
-    float2 uvExt = float2(
-        float(q.packedUvExtent & 0xFFFFu),
-        float((q.packedUvExtent >> 16u) & 0xFFFFu)
-    ) * (1.0f / 65535.0f);
+    uint sss4      = (q.packedTintSss >> 24u) & 0xFu;
+    uint sky4      = (q.packedTintSss >> 28u) & 0xFu;
+    uint blockId16 = q.packedSemantic & 0xFFFFu;
 
     VSTerrainOut o;
-    o.svPos        = mul(float4(currRel, 1.0f), g_JitteredViewProj);
-    o.currUnjClip  = mul(float4(currRel, 1.0f), g_UnjitteredViewProj);
-    o.prevClip     = mul(float4(prevRel, 1.0f), g_PrevViewProj);
-    // Keep vertical wall textures upright (v=0 at top, v=spanV at bottom)
-    o.tileLocalUv  = float2(cUv.x * spanU, (faceDir >= 2u ? (1.0f - cUv.y) : cUv.y) * spanV);
-    o.uvRect       = float4(uv0, uvExt);
-    o.worldNormal  = faceN;
-    o.worldTangent = axisU;
-    o.worldBitang  = (faceDir >= 2u) ? -axisV : axisV;
-    o.tintLinear   = SrgbToLinear(tintSrgb);
-    o.packedPbr    = q.packedBlockPbr;
-    o.packedFlags  = matBits6 | (sss4 << 8u) | (sky4 << 12u);
+    o.svPos         = mul(float4(currRel, 1.0f), g_JitteredViewProj);
+    o.currUnjClip   = mul(float4(currRel, 1.0f), g_UnjitteredViewProj);
+    o.prevClip      = mul(float4(prevRel, 1.0f), g_PrevViewProj);
+    o.tileUv        = uv;
+    o.worldNormal   = faceN;
+    o.tintLinear    = SrgbToLinear(tintSrgb);
+    o.packedTilePbr = q.packedTilePbr;
+    o.packedFlags   = tquadFlags8 | (sss4 << 8u) | (sky4 << 12u) | (blockId16 << 16u);
     return o;
 }
 
 GBufferOut PSTerrain(VSTerrainOut inp) {
-    uint  blockId16   = inp.packedPbr & 0xFFFFu;
-    float baseRough   = clamp(float((inp.packedPbr >> 16u) & 0xFFu) * (1.0f / 255.0f), 0.04f, 1.0f);
-    float baseEmis    = float((inp.packedPbr >> 24u) & 0xFu) * (1.0f / 15.0f);
-    float baseMetal   = float((inp.packedPbr >> 28u) & 0xFu) * (1.0f / 15.0f);
+    uint  tileId16    = inp.packedTilePbr & 0xFFFFu;
+    float baseRough   = clamp(float((inp.packedTilePbr >> 16u) & 0xFFu) * (1.0f / 255.0f), 0.04f, 1.0f);
+    float baseEmis    = float((inp.packedTilePbr >> 24u) & 0xFu) * (1.0f / 15.0f);
+    float baseMetal   = float((inp.packedTilePbr >> 28u) & 0xFu) * (1.0f / 15.0f);
 
-    uint  tquadFlags  = inp.packedFlags & 63u;
+    uint  tquadFlags  = inp.packedFlags & 0xFFu;
     float baseSss     = float((inp.packedFlags >> 8u) & 0xFu) * (1.0f / 15.0f);
     float skyLight    = float((inp.packedFlags >> 12u) & 0xFu) * (1.0f / 15.0f);
+    uint  blockId16   = (inp.packedFlags >> 16u) & 0xFFFFu;
 
-    bool hasTileUv = (inp.uvRect.z > 1e-6f) && (inp.uvRect.w > 1e-6f);
-    float2 tileFrac = frac(inp.tileLocalUv);
-    // Clamp slightly inside tile edges to prevent atlas bleeding across neighboring tiles
-    float2 safeFrac = clamp(tileFrac, float2(0.002f, 0.002f), float2(0.998f, 0.998f));
-    float2 atlasUv  = inp.uvRect.xy + safeFrac * inp.uvRect.zw;
+    float2 safeUv     = clamp(inp.tileUv, float2(0.001f, 0.001f), float2(0.999f, 0.999f));
+    bool   hasTile    = (g_HasAlbedoAtlas != 0u) && ((tquadFlags & TQUAD_FLAG_HAS_TILE) != 0u) && (tileId16 > 0u);
 
-    // 1. Unpolluted linear albedo (zero baked vertex AO!)
+    // 1. Unpolluted linear albedo from active resource-pack 16x16 Texture2DArray (zero baked vertex AO!)
     float3 linearAlbedo = inp.tintLinear;
-    float  alpha        = 1.0f;
-    if (g_HasAlbedoAtlas != 0u && hasTileUv) {
-        float4 texSample = g_TerrainAtlas.Sample(g_PointClamp, atlasUv);
-        alpha = texSample.a;
-        if ((tquadFlags & TQUAD_FLAG_CUTOUT) != 0u) {
-            clip(alpha - max(g_CutoutAlphaRef, 0.1f));
+    if (hasTile) {
+        float4 texSample = g_BlockAlbedoArray.Sample(g_PointClamp, float3(safeUv, float(tileId16)));
+        if ((tquadFlags & (TQUAD_FLAG_CUTOUT | TQUAD_FLAG_GLASS)) != 0u) {
+            float cutRef = ((tquadFlags & TQUAD_FLAG_GLASS) != 0u) ? 0.15f : max(g_CutoutAlphaRef, 0.45f);
+            clip(texSample.a - cutRef);
         }
         float3 texLinear = SrgbToLinear(texSample.rgb);
-        // Apply pure biome tint only when flagged (grass/foliage/water); never multiply baked AO!
+        // Apply pure biome tint ONLY when flagged (grayscale grass_top / leaves / water); preserve pre-colored packs!
         linearAlbedo = ((tquadFlags & TQUAD_FLAG_BIOME_TINT) != 0u)
             ? (texLinear * inp.tintLinear)
             : texLinear;
     }
 
-    // 2. Separate MERS PBR channels (live MERS atlas when present, else quad/BlockVisualRegistry PBR)
+    // 2. Per-texel PBR MERS from active pack (vanilla 1,322 _mer/_mers maps + user packs) or iPBR fallback
     float metalness  = baseMetal;
     float emissive   = baseEmis;
     float roughness  = baseRough;
     float subsurface = baseSss;
 
-    if (g_HasMersAtlas != 0u && hasTileUv) {
-        float4 mers = g_MersAtlas.Sample(g_PointClamp, atlasUv);
+    if (hasTile && g_HasMersAtlas != 0u && ((tquadFlags & TQUAD_FLAG_HAS_MERS) != 0u)) {
+        float4 mers = g_BlockMersArray.Sample(g_PointClamp, float3(safeUv, float(tileId16)));
         metalness  = mers.r;
         emissive   = max(mers.g, baseEmis);
         roughness  = clamp(mers.b, 0.04f, 1.0f);
         subsurface = max(mers.a, baseSss);
     }
 
-    // 3. World normal (perturbed by live Normal atlas when bound, else exact geometric normal)
+    // 3. Exact geometric world normal
     float3 worldN = normalize(inp.worldNormal);
-    if (g_HasNormalAtlas != 0u && hasTileUv && g_NormalMapStrength > 1e-3f) {
-        float3 nSample = g_NormalAtlas.Sample(g_LinearClamp, atlasUv).xyz * 2.0f - 1.0f;
-        float  nzSq    = saturate(1.0f - dot(nSample.xy, nSample.xy));
-        float3 tsN     = float3(nSample.xy * g_NormalMapStrength, sqrt(max(nzSq, 1e-4f)));
-        float3 perturbed = tsN.x * inp.worldTangent + tsN.y * inp.worldBitang + tsN.z * worldN;
-        if (dot(perturbed, perturbed) > 1e-6f) {
-            worldN = normalize(perturbed);
-        }
-    }
 
     // 4. ContractABI material bitflags
     uint matFlags = 0u;

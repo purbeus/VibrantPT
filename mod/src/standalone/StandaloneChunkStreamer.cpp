@@ -61,6 +61,11 @@ struct CachedBlockInfo {
     uint32_t packTopRgb24 = 0u; // Active resource-pack RGB24 from BedrockHostApiV2 (0 = fallback to matId)
     uint32_t packSideRgb24 = 0u;
     uint8_t  packTintMode = 0u; // 0=none, 1=grass, 2=foliage, 3=water, 4=spruce, 5=birch
+    uint16_t topTileId    = 0u; // 1-based active-pack Texture2DArray slice ID (BedrockHostApiV3)
+    uint16_t sideTileId   = 0u;
+    uint16_t bottomTileId = 0u;
+    uint8_t  tileFlags    = 0u; // BEDROCK_TILE_FLAG_*
+    uint8_t  skipSimpleRaster = 0u; // 1 for native animated block entities (chests/shulkers/pots/beds)
     float   radiance[3]{};
     float   radius        = 14.0f;
     uint32_t blockTypeId  = 0u;
@@ -85,6 +90,21 @@ const BedrockHostApiV2* QueryHostApiV2Streamer() noexcept {
     if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
         if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV2>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV2"))) {
             if (const BedrockHostApiV2* api = fn(BEDROCK_HOST_API_ABI_V2)) {
+                sCached.store(api, std::memory_order_release);
+                return api;
+            }
+        }
+    }
+    return nullptr;
+}
+
+const BedrockHostApiV3* QueryHostApiV3Streamer() noexcept {
+    static std::atomic<const BedrockHostApiV3*> sCached{ nullptr };
+    if (const auto* p = sCached.load(std::memory_order_acquire)) return p;
+    if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+        if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV3>(::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV3"))) {
+            const BedrockHostApiV3* api = fn(BEDROCK_HOST_API_ABI_V3);
+            if (api != nullptr && api->structSize >= sizeof(BedrockHostApiV3) && api->abiVersion == BEDROCK_HOST_API_ABI_V3) {
                 sCached.store(api, std::memory_order_release);
                 return api;
             }
@@ -1644,14 +1664,34 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         return (info.voxelClass != 0u) ? 51u : 0u;
     };
     info.ipbrClass = classifyIpbr();
-    // Query active resource-pack RGB24 once per unique Block* so DXR TLAS GI bounces & reflections match custom packs 1:1!
-    if (info.voxelClass != 0u && info.voxelClass != 3u && info.voxelClass != 5u &&
-        hostV2 != nullptr && hostV2->QueryBlockVisualByName != nullptr && nameLen > 0u) {
-        BedrockHostBlockVisualV2 packVis{};
-        if (hostV2->QueryBlockVisualByName(nameBuf, &packVis) != 0 && packVis.valid != 0u) {
-            info.packTopRgb24  = packVis.topRgb24;
-            info.packSideRgb24 = packVis.sideRgb24 ? packVis.sideRgb24 : packVis.topRgb24;
-            info.packTintMode  = packVis.tintMode;
+    // Query active resource-pack RGB24 & per-face Texture2DArray tile IDs once per unique Block*
+    if (info.voxelClass != 0u && nameLen > 0u) {
+        if (info.voxelClass != 3u && info.voxelClass != 5u &&
+            hostV2 != nullptr && hostV2->QueryBlockVisualByName != nullptr) {
+            BedrockHostBlockVisualV2 packVis{};
+            if (hostV2->QueryBlockVisualByName(nameBuf, &packVis) != 0 && packVis.valid != 0u) {
+                info.packTopRgb24  = packVis.topRgb24;
+                info.packSideRgb24 = packVis.sideRgb24 ? packVis.sideRgb24 : packVis.topRgb24;
+                info.packTintMode  = packVis.tintMode;
+            }
+        }
+        if (const BedrockHostApiV3* hostV3 = QueryHostApiV3Streamer();
+            hostV3 != nullptr && hostV3->QueryBlockTileIdsByNameV3 != nullptr) {
+            BedrockHostBlockTileV3 tile{};
+            if (hostV3->QueryBlockTileIdsByNameV3(nameBuf, &tile) != 0) {
+                info.topTileId    = tile.topTileId;
+                info.sideTileId   = tile.sideTileId ? tile.sideTileId : tile.topTileId;
+                info.bottomTileId = tile.bottomTileId ? tile.bottomTileId : info.sideTileId;
+                info.tileFlags    = tile.flags;
+                if (info.packTintMode == 0u && tile.tintMode != 0u) {
+                    info.packTintMode = tile.tintMode;
+                }
+            }
+        }
+        // Keep Mojang's native animated block entities (chests/shulkers/pots/beds) unoccluded in Simple mode
+        // while still keeping their proxy geometry in DXR TLAS for accurate shadows & GI bounces!
+        if (isChestPropBlk || isDecoratedPotBlk || isBedPropBlk || has("shulker_box")) {
+            info.skipSimpleRaster = 1u;
         }
     }
     if (has("egg")) {
@@ -1941,11 +1981,86 @@ bool BuildSubchunkMeshFromChunks(
                 const float packSidePref = (c.voxelClass != 3u && c.voxelClass != 5u)
                     ? EncodePackRgb15UvPrefix(c.packSideRgb24, (c.packTintMode == 1u) ? 0u : c.packTintMode, bPal)
                     : 0.0f;
-                const size_t opqStart = outMesh.opaqueVerts.size();
-                const size_t cutStart = outMesh.cutoutVerts.size();
+                const size_t opqStart    = outMesh.opaqueVerts.size();
+                const size_t cutStart    = outMesh.cutoutVerts.size();
+                const size_t opqIdxStart = outMesh.opaqueIdx.size();
+                const size_t cutIdxStart = outMesh.cutoutIdx.size();
+                const size_t watIdxStart = outMesh.waterIdx.size();
+                auto resolveBiomeTintRgb = [&](uint8_t mode) noexcept -> uint32_t {
+                    if (mode == 1u) return (static_cast<uint32_t>(bPal.gr) << 16u) | (static_cast<uint32_t>(bPal.gg) << 8u) | bPal.gb;
+                    if (mode == 2u) return (static_cast<uint32_t>(bPal.fr) << 16u) | (static_cast<uint32_t>(bPal.fg) << 8u) | bPal.fb;
+                    if (mode == 4u) return 0x619961u; // spruce
+                    if (mode == 5u) return 0x80A755u; // birch
+                    return 0xFFFFFFu;
+                };
+                auto appendSliceMeta = [&](
+                    const std::vector<BridgeChunkVertex>& verts,
+                    const std::vector<uint32_t>&          indices,
+                    size_t                                idxStart,
+                    std::vector<BridgeSimpleQuadMeta>&    metaOut,
+                    uint8_t                               sliceKind // 0=opaque, 1=cutout, 2=water
+                ) noexcept {
+                    for (size_t qi = idxStart; qi + 5u < indices.size(); qi += 6u) {
+                        const uint32_t vi0 = indices[qi];
+                        const int8_t ny = (vi0 < verts.size())
+                            ? static_cast<int8_t>((verts[vi0].packedNormalFlags >> 8u) & 0xFFu)
+                            : 0;
+                        const float u0 = (vi0 < verts.size()) ? verts[vi0].uv[0] : 0.0f;
+
+                        BridgeSimpleQuadMeta m{};
+                        m.ipbrClass = c.ipbrClass;
+                        uint8_t flags = 0u;
+                        if (c.skipSimpleRaster != 0u) flags |= (1u << 6); // kSimpleMetaFlagSkipSimpleRaster
+
+                        if (sliceKind == 2u) {
+                            const bool isGlass = (u0 < -0.5f);
+                            if (isGlass) {
+                                flags |= (1u << 4); // kSimpleMetaFlagGlass
+                                m.tileId = (ny > 64) ? c.topTileId : ((ny < -64) ? c.bottomTileId : c.sideTileId);
+                                if ((c.tileFlags & ((ny > 64) ? BEDROCK_TILE_FLAG_TOP_MERS : ((ny < -64) ? BEDROCK_TILE_FLAG_BOTTOM_MERS : BEDROCK_TILE_FLAG_SIDE_MERS))) != 0u) {
+                                    flags |= (1u << 0);
+                                }
+                                m.tintRgb24 = (m.tileId > 0u) ? 0xFFFFFFu : 0xA8D8EAu;
+                            } else {
+                                flags |= (1u << 3); // kSimpleMetaFlagWater
+                                m.tileId    = 0u;
+                                m.tintRgb24 = 0x2D73D2u;
+                            }
+                        } else {
+                            if (sliceKind == 1u) {
+                                flags |= (1u << 2); // kSimpleMetaFlagCutout
+                                if (c.voxelClass == 6u) flags |= (1u << 5); // kSimpleMetaFlagCrossQuad
+                                if (c.voxelClass == 2u || c.voxelClass == 6u) flags |= (1u << 7); // kSimpleMetaFlagFoliage
+                            }
+                            const bool isTop    = (ny > 64);
+                            const bool isBottom = (ny < -64);
+                            m.tileId = isTop ? c.topTileId : (isBottom ? c.bottomTileId : c.sideTileId);
+                            const uint8_t merBit = isTop ? BEDROCK_TILE_FLAG_TOP_MERS : (isBottom ? BEDROCK_TILE_FLAG_BOTTOM_MERS : BEDROCK_TILE_FLAG_SIDE_MERS);
+                            if ((c.tileFlags & merBit) != 0u) flags |= (1u << 0); // kSimpleMetaFlagHasMers
+
+                            const bool wantTint = isTop
+                                ? ((c.tileFlags & BEDROCK_TILE_FLAG_TINT_TOP) != 0u)
+                                : (!isBottom && ((c.tileFlags & BEDROCK_TILE_FLAG_TINT_SIDE) != 0u));
+                            if (wantTint && c.packTintMode != 0u) {
+                                flags |= (1u << 1); // kSimpleMetaFlagBiomeTint
+                                m.tintRgb24 = resolveBiomeTintRgb(c.packTintMode);
+                            } else if (m.tileId > 0u) {
+                                m.tintRgb24 = 0xFFFFFFu;
+                            } else {
+                                const uint32_t pRgb = isTop ? c.packTopRgb24 : c.packSideRgb24;
+                                m.tintRgb24 = pRgb;
+                            }
+                        }
+                        m.tileFlags = flags;
+                        metaOut.push_back(m);
+                    }
+                };
                 auto tagBlockVerts = [&]() noexcept {
                     if (outMesh.opaqueVerts.size() > opqStart) TagVertsPackRgb(outMesh.opaqueVerts, opqStart, packTopPref, packSidePref);
                     if (outMesh.cutoutVerts.size() > cutStart) TagVertsPackRgb(outMesh.cutoutVerts, cutStart, packTopPref, packSidePref);
+                    if (outMesh.opaqueIdx.size() > opqIdxStart) appendSliceMeta(outMesh.opaqueVerts, outMesh.opaqueIdx, opqIdxStart, outMesh.opaqueMeta, 0u);
+                    if (outMesh.cutoutIdx.size() > cutIdxStart) appendSliceMeta(outMesh.cutoutVerts, outMesh.cutoutIdx, cutIdxStart, outMesh.cutoutMeta, 1u);
+                    if (outMesh.waterIdx.size()  > watIdxStart) appendSliceMeta(outMesh.waterVerts,  outMesh.waterIdx,  watIdxStart, outMesh.waterMeta,  2u);
                 };
                 if (c.voxelClass == 7u) {
                     if (c.shapeKind == 3u) {
@@ -2273,6 +2388,7 @@ bool BuildSubchunkMeshFromChunks(
                     if (pConn(x-1,y,z)) EmitSubBoxUv(outMesh.waterVerts, outMesh.waterIdx, x, y, z, 0.0f, 0.0f, 0.4375f, 0.4375f, 1.0f, 0.5625f, c.matIdTop, c.matIdSide, pCull, uT);
                     if (pConn(x,y,z+1)) EmitSubBoxUv(outMesh.waterVerts, outMesh.waterIdx, x, y, z, 0.4375f, 0.0f, 0.5625f, 0.5625f, 1.0f, 1.0f, c.matIdTop, c.matIdSide, pCull, uT);
                     if (pConn(x,y,z-1)) EmitSubBoxUv(outMesh.waterVerts, outMesh.waterIdx, x, y, z, 0.4375f, 0.0f, 0.0f, 0.5625f, 1.0f, 0.4375f, c.matIdTop, c.matIdSide, pCull, uT);
+                    tagBlockVerts();
                     continue;
                 }
                 auto& verts   = (c.voxelClass == 1u) ? outMesh.opaqueVerts : ((c.voxelClass == 2u) ? outMesh.cutoutVerts : outMesh.waterVerts);

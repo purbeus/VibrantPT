@@ -32,18 +32,29 @@ struct alignas(16) BridgeEntityMotionBox {
 };
 static_assert(sizeof(BridgeEntityMotionBox) == 48u, "BridgeEntityMotionBox must match abi::EntityMotionBox");
 
+struct BridgeSimpleQuadMeta {
+    uint16_t tileId    = 0u;
+    uint8_t  tileFlags = 0u;
+    uint8_t  ipbrClass = 0u;
+    uint32_t tintRgb24 = 0u;
+};
+static_assert(sizeof(BridgeSimpleQuadMeta) == 8u, "BridgeSimpleQuadMeta must match dxr::SimpleQuadMeta (8 bytes)");
+
 struct BridgeSubchunkMesh {
-    int32_t                          cx = 0;
-    int32_t                          cy = 0;
-    int32_t                          cz = 0;
-    float                            origin[3]{};
-    std::vector<BridgeChunkVertex>   opaqueVerts;
-    std::vector<uint32_t>            opaqueIdx;
-    std::vector<BridgeChunkVertex>   cutoutVerts;
-    std::vector<uint32_t>            cutoutIdx;
-    std::vector<BridgeChunkVertex>   waterVerts;
-    std::vector<uint32_t>            waterIdx;
-    std::vector<BridgeEmissiveLight> emissiveLights;
+    int32_t                           cx = 0;
+    int32_t                           cy = 0;
+    int32_t                           cz = 0;
+    float                             origin[3]{};
+    std::vector<BridgeChunkVertex>    opaqueVerts;
+    std::vector<uint32_t>             opaqueIdx;
+    std::vector<BridgeSimpleQuadMeta> opaqueMeta;
+    std::vector<BridgeChunkVertex>    cutoutVerts;
+    std::vector<uint32_t>             cutoutIdx;
+    std::vector<BridgeSimpleQuadMeta> cutoutMeta;
+    std::vector<BridgeChunkVertex>    waterVerts;
+    std::vector<uint32_t>             waterIdx;
+    std::vector<BridgeSimpleQuadMeta> waterMeta;
+    std::vector<BridgeEmissiveLight>  emissiveLights;
     bool urgent        = false;
     bool fromBlockEdit = false;
 };

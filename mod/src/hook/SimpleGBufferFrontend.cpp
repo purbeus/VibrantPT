@@ -1,4 +1,5 @@
 #include "hook/SimpleGBufferFrontend.h"
+#include "hook/RenderDragonFrontend.h"
 #include "core/AsyncLogger.h"
 #include "core/SettingsStore.h"
 
@@ -544,6 +545,7 @@ void SimpleGBufferFrontend::DestroyRenderTargets() noexcept {
 }
 
 void SimpleGBufferFrontend::SyncHostTerrainSkipFlag(bool skipNativeTerrain) noexcept {
+    RenderDragonFrontend::Instance().SetSkipSimpleTerrainChunks(skipNativeTerrain);
     const BedrockHostApiV3* v3 = QueryHostApiV3();
     if (v3 == nullptr || v3->SetPassSkipFlags == nullptr || v3->GetPassSkipFlags == nullptr) {
         return;
@@ -562,7 +564,7 @@ void SimpleGBufferFrontend::SetEnabled(bool enabled, bool allowSkipNativeTerrain
     const bool readyToSkip = enabled && allowSkipNativeTerrain &&
                              mGpuTerrain.ArePipelinesReady() &&
                              (mSimpleCompRootSig != nullptr) &&
-                             (mGpuTerrain.Stats().activeSubchunks > 0u);
+                             (mGpuTerrain.Stats().activeSubchunks >= 8u);
     SyncHostTerrainSkipFlag(readyToSkip);
 }
 

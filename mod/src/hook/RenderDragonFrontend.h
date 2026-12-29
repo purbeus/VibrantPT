@@ -115,6 +115,9 @@ public:
     [[nodiscard]] bool IsShadowOnlyCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsDeadVvOnlyCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     void SetLastFrameSpliced(bool spliced, bool skipShadows, bool skipVv, bool forwardSplice = false) noexcept;
+    void SetSkipSimpleTerrainChunks(bool skip) noexcept { mSkipSimpleTerrainChunks.store(skip, std::memory_order_relaxed); }
+    [[nodiscard]] bool SkipSimpleTerrainChunks() const noexcept { return mSkipSimpleTerrainChunks.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint32_t SkippedSimpleTerrainDraws() const noexcept { return mSkippedSimpleTerrainDraws.load(std::memory_order_relaxed); }
     [[nodiscard]] bool LastFrameWasSpliced() const noexcept { return mLastFrameSpliced.load(std::memory_order_relaxed); }
     void SetCurrentFrameHasForwardSplice(bool active) noexcept { mCurrentFrameHasForwardSplice.store(active, std::memory_order_relaxed); }
     [[nodiscard]] bool CurrentFrameHasForwardSplice() const noexcept { return mCurrentFrameHasForwardSplice.load(std::memory_order_relaxed); }
@@ -169,6 +172,7 @@ private:
         VvNeutralVolume       = 9u,  // VolumeScattering output pass -> swapped to deterministic (0,0,0,1) Neutral PSO on spliced frames
         VvNeutralExposure     = 10u, // LuminanceHistogram output pass -> swapped to deterministic 0.18f Neutral PSO on spliced frames
         SelectionOutline      = 11u, // w89: BlockSelectionOutline.material.bin -> companion HDR sentinel PS for dynamic-contrast outlines
+        SimpleTerrainChunk    = 12u, // Phase 5C: Exact zero-collision RenderChunk/RenderChunkBillboard/TextureShiftRenderChunk digests
     };
 
     static constexpr uint32_t kCmdSkipTableSize = 512u;
@@ -238,6 +242,8 @@ private:
     std::atomic<bool>                              mTranslucentGbufReadyThisFrame{ false };
     std::atomic<bool>                              mForwardSpliceActive{ false };
     std::atomic<bool>                              mCurrentFrameHasForwardSplice{ false };
+    std::atomic<bool>                              mSkipSimpleTerrainChunks{ false };
+    mutable std::atomic<uint32_t>                  mSkippedSimpleTerrainDraws{ 0u };
     mutable std::atomic<uint32_t>                  mSkippedShadowDraws{ 0u };
     mutable std::atomic<uint32_t>                  mSkippedVvDraws{ 0u };
     mutable std::atomic<uint32_t>                  mSkippedVvDispatches{ 0u };
