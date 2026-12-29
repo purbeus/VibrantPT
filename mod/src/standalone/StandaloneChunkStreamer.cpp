@@ -1,6 +1,7 @@
 #include "standalone/StandaloneChunkStreamer.h"
 #include "core/SettingsStore.h"
 #include "interop/BedrockHostApiV1.h"
+#include "interop/BedrockHostApiV3.h"
 #include "interop/InteropHost.h"
 #include "dxr/CutoutAlphaAtlas.h"
 #include "EmissivePalette.h"
@@ -17,12 +18,14 @@ extern "C" void VibrantPtEndSehProbe() noexcept;
 #include "core/LogDir.h"
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace vibrantpt::standalone {
 
@@ -176,10 +179,11 @@ std::deque<NearResetRetryItem>                             g_NearResetRetryQueue
 uint32_t                                                   g_TicksSinceWorldReset = 0u;
 uint32_t                                                   g_EmptyRetryTick = 0u;
 
-// w54: Toroidal-safe 256^3 voxel-ID cache + SubChunk storage-pointer tracker + camera block pos
+// w54/v2-1A: Thread-safe toroidal 256^3 voxel-ID cache + SubChunk storage-pointer tracker + camera block pos
 struct VoxelSlice4K { uint8_t data[4096]; };
 struct VoxelSlotOwner { int32_t cx = 0x7FFFFFFF, cy = 0x7FFFFFFF, cz = 0x7FFFFFFF; };
-std::unordered_map<SubchunkKey, VoxelSlice4K, SubchunkKeyHash> g_VoxelSliceCache;
+std::mutex                                                      g_VoxelCacheMutex;
+std::unordered_map<SubchunkKey, VoxelSlice4K, SubchunkKeyHash>  g_VoxelSliceCache;
 VoxelSlotOwner                                                  g_VoxelSlotOwners[16][16][16]{};
 std::unordered_map<SubchunkKey, const void*, SubchunkKeyHash>   g_BuiltStorPtr;
 std::atomic<int32_t> g_CamSubX{ 0 }, g_CamSubY{ 4 }, g_CamSubZ{ 0 };
@@ -188,7 +192,31 @@ std::atomic<float>   g_BuildWindowMaxChunks{ 0.0f };
 uint32_t             g_NatDistProbeTicks = 0u;
 std::atomic<int32_t> g_CamBlkX{ 0 }, g_CamBlkZ{ 0 };
 
-void TrySubmitLocalVoxelSlice(const SubchunkKey& k, const uint8_t ids4096[4096], bool forceUpload = false) noexcept {
+// v2 Phase 1A: Off-thread subchunk meshing worker (keeps Bedrock render-thread Tick() <= 0.25 ms)
+struct PendingMeshJob {
+    SubchunkKey           key{};
+    bool                  isBlockEdit = false;
+    int32_t               camCx = 0;
+    int32_t               camCz = 0;
+    uint64_t              worldEpoch = 0ull;
+    std::shared_ptr<void> lcC;
+    std::shared_ptr<void> lcPX;
+    std::shared_ptr<void> lcNX;
+    std::shared_ptr<void> lcPZ;
+    std::shared_ptr<void> lcNZ;
+};
+std::mutex                 g_MeshJobMutex;
+std::condition_variable    g_MeshJobCv;
+std::deque<PendingMeshJob> g_MeshJobs;
+std::thread                g_MeshWorker;
+bool                       g_MeshWorkerRunning = false;
+bool                       g_MeshWorkerStop    = false;
+std::atomic<uint64_t>      g_MeshWorkerEpoch{ 1ull };
+std::atomic<RuntimeBridge*> g_MeshWorkerBridge{ nullptr };
+std::atomic<uint32_t>*     g_MeshWorkerStreamedCount = nullptr;
+std::atomic<bool>*         g_MeshWorkerLoggedFirst   = nullptr;
+
+void TrySubmitLocalVoxelSliceLocked(const SubchunkKey& k, const uint8_t ids4096[4096], bool forceUpload = false) noexcept {
     const int32_t ccx = g_CamSubX.load(std::memory_order_relaxed);
     const int32_t ccy = g_CamSubY.load(std::memory_order_relaxed);
     const int32_t ccz = g_CamSubZ.load(std::memory_order_relaxed);
@@ -203,7 +231,7 @@ void TrySubmitLocalVoxelSlice(const SubchunkKey& k, const uint8_t ids4096[4096],
     dxr::RenderDragonUnpackPass::SubmitVoxelBlockIdSubchunk(k.cx, k.cy, k.cz, ids4096);
 }
 
-void ResetVoxelOwnershipTable() noexcept {
+void ResetVoxelOwnershipTableLocked() noexcept {
     for (int x = 0; x < 16; ++x)
         for (int y = 0; y < 16; ++y)
             for (int z = 0; z < 16; ++z)
@@ -354,7 +382,24 @@ void __fastcall DetourRenderChunkBuilderBuild(
 void __fastcall DetourRenderChunkBuilderBuildAo(
     void* self, void* renderChunkGeometry, uint8_t transparentLeaves, int32_t lightingType, uint8_t forExport, const void* lightingModelCapabilities
 ) {
-    const bool stripAo = core::SettingsStore::Instance().StripVanillaVertexAO();
+    bool stripAo = core::SettingsStore::Instance().StripVanillaVertexAO();
+    if (!stripAo) {
+        static const BedrockHostApiV3* sHostV3 = []() noexcept -> const BedrockHostApiV3* {
+            if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+                if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV3>(
+                        ::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV3"))) {
+                    const auto* api = fn(BEDROCK_HOST_API_ABI_V3);
+                    if (api != nullptr && api->structSize >= sizeof(BedrockHostApiV3) && api->abiVersion == BEDROCK_HOST_API_ABI_V3) {
+                        return api;
+                    }
+                }
+            }
+            return nullptr;
+        }();
+        if (sHostV3 != nullptr && sHostV3->GetPassSkipFlags != nullptr) {
+            stripAo = (sHostV3->GetPassSkipFlags() & HOST_DISABLE_BAKED_VERTEX_AO) != 0u;
+        }
+    }
     // BakedBlockLightType: 0=None, 1=Flat (no corner AO, keeps biome tint + UV1 lightmap), 2=Smooth
     const int32_t effectiveLighting = (stripAo && lightingType == 2) ? 1 : lightingType;
     static std::atomic<uint32_t> sAoLogCount{ 0u };
@@ -1702,24 +1747,22 @@ const void* SafeGetElement(const void* storage, uint16_t idx, uint32_t vidx) noe
     }
 }
 
-bool BuildSubchunkMesh(
-    void*                       chunkSrc,
-    const SubchunkKey&          key,
-    const BedrockStructOffsets& st,
-    BridgeSubchunkMesh&         outMesh
+bool BuildSubchunkMeshFromChunks(
+    const std::shared_ptr<void>& lcC,
+    const std::shared_ptr<void>& lcPX,
+    const std::shared_ptr<void>& lcNX,
+    const std::shared_ptr<void>& lcPZ,
+    const std::shared_ptr<void>& lcNZ,
+    const SubchunkKey&           key,
+    const BedrockStructOffsets&  st,
+    BridgeSubchunkMesh&          outMesh
 ) noexcept {
-    std::shared_ptr<void> lcC  = SafeGetExistingChunk(chunkSrc, key.cx, key.cz, st.csGetExistingChunkVidx);
     if (!lcC) return false;
 
     int32_t minY = -64;
     const void* storC       = ResolveSubChunkStorage(lcC.get(), key.cy, st, minY, 0u);
     const void* storCExtra  = ResolveSubChunkStorage(lcC.get(), key.cy, st, minY, 1u);
     if (storC == nullptr && storCExtra == nullptr) return true;
-
-    std::shared_ptr<void> lcPX = SafeGetExistingChunk(chunkSrc, key.cx + 1, key.cz, st.csGetExistingChunkVidx);
-    std::shared_ptr<void> lcNX = SafeGetExistingChunk(chunkSrc, key.cx - 1, key.cz, st.csGetExistingChunkVidx);
-    std::shared_ptr<void> lcPZ = SafeGetExistingChunk(chunkSrc, key.cx, key.cz + 1, st.csGetExistingChunkVidx);
-    std::shared_ptr<void> lcNZ = SafeGetExistingChunk(chunkSrc, key.cx, key.cz - 1, st.csGetExistingChunkVidx);
 
     int32_t dummyMin = 0;
     const void* storPY = ResolveSubChunkStorage(lcC.get(),  key.cy + 1, st, dummyMin);
@@ -1778,10 +1821,11 @@ bool BuildSubchunkMesh(
     }
 
     {
-        // w54: Cache slice on CPU and only upload to 256^3 GPU texture if within strict +/-7 local window
+        // w54/v2-1A: Thread-safe CPU slice cache & +/-7 local toroidal upload
+        std::lock_guard<std::mutex> vlk(g_VoxelCacheMutex);
         VoxelSlice4K& vs = g_VoxelSliceCache[key];
         std::memcpy(vs.data, ipbrSlice, 4096u);
-        TrySubmitLocalVoxelSlice(key, vs.data, true);
+        TrySubmitLocalVoxelSliceLocked(key, vs.data, true);
         g_BuiltStorPtr[key] = storC;
     }
 
@@ -2268,6 +2312,119 @@ bool BuildSubchunkMesh(
     return true;
 }
 
+void MeshWorkerLoop() noexcept {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        PendingMeshJob job{};
+        {
+            std::unique_lock<std::mutex> lk(g_MeshJobMutex);
+            g_MeshJobCv.wait(lk, [] { return g_MeshWorkerStop || !g_MeshJobs.empty(); });
+            if (g_MeshWorkerStop) break;
+            job = std::move(g_MeshJobs.front());
+            g_MeshJobs.pop_front();
+        }
+        if (job.worldEpoch != g_MeshWorkerEpoch.load(std::memory_order_acquire)) continue;
+        RuntimeBridge* bridge = g_MeshWorkerBridge.load(std::memory_order_acquire);
+        if (bridge == nullptr) continue;
+
+        VibrantPtBeginSehProbe();
+        BridgeSubchunkMesh mesh{};
+        const bool ok = BuildSubchunkMeshFromChunks(
+            job.lcC, job.lcPX, job.lcNX, job.lcPZ, job.lcNZ,
+            job.key, g_Structs, mesh
+        );
+        VibrantPtEndSehProbe();
+
+        if (job.worldEpoch != g_MeshWorkerEpoch.load(std::memory_order_acquire)) continue;
+        if (ok) {
+            mesh.fromBlockEdit = job.isBlockEdit;
+            const bool hasData = !mesh.opaqueVerts.empty() || !mesh.cutoutVerts.empty() ||
+                                 !mesh.waterVerts.empty() || !mesh.emissiveLights.empty();
+            {
+                std::lock_guard<std::mutex> lk(g_QueueMutex);
+                if (hasData) {
+                    g_BuiltSet.insert(job.key);
+                    g_EmptyBuildCounts.erase(job.key);
+                    g_EmptyRetryFrame.erase(job.key);
+                } else {
+                    const bool nearCam = (std::abs(job.key.cx - job.camCx) <= 2 && std::abs(job.key.cz - job.camCz) <= 2);
+                    if (nearCam && g_TicksSinceWorldReset <= 120u && g_NearResetRetriedSet.insert(job.key).second) {
+                        g_NearResetRetryQueue.push_back(NearResetRetryItem{ job.key, g_TicksSinceWorldReset + 15u });
+                    } else {
+                        uint8_t& cnt = g_EmptyBuildCounts[job.key];
+                        if (cnt < 250u) ++cnt;
+                        if (cnt >= 4u) g_SettledEmptySet.insert(job.key);
+                        const uint32_t jitter = (static_cast<uint32_t>(job.key.cx * 73856093 ^ job.key.cy * 19349663 ^ job.key.cz * 83492791)) & 63u;
+                        g_EmptyRetryFrame[job.key] = g_EmptyRetryTick + std::min<uint32_t>(600u, 30u << std::min<uint8_t>(cnt, 4u)) + jitter;
+                    }
+                }
+            }
+            if (hasData) {
+                if (g_MeshWorkerLoggedFirst != nullptr &&
+                    !g_MeshWorkerLoggedFirst->load(std::memory_order_relaxed) &&
+                    !g_MeshWorkerLoggedFirst->exchange(true, std::memory_order_acq_rel) && g_LogFn != nullptr) {
+                    char buf[224]{};
+                    std::snprintf(
+                        buf, sizeof(buf),
+                        "[STANDALONE_CHUNKS] First subchunk streamed (off-thread)! (%d,%d,%d) opqV=%zu cutV=%zu watV=%zu emit=%zu",
+                        mesh.cx, mesh.cy, mesh.cz,
+                        mesh.opaqueVerts.size(), mesh.cutoutVerts.size(),
+                        mesh.waterVerts.size(), mesh.emissiveLights.size()
+                    );
+                    g_LogFn(buf);
+                }
+                bridge->SubmitSubchunkMesh(std::move(mesh));
+                if (g_MeshWorkerStreamedCount != nullptr) {
+                    g_MeshWorkerStreamedCount->fetch_add(1u, std::memory_order_relaxed);
+                }
+                EnqueueLiveLodChunk(job.key.cx, job.key.cz, job.isBlockEdit, job.key.cy);
+            } else if (job.isBlockEdit) {
+                bridge->RemoveSubchunk(job.key.cx, job.key.cy, job.key.cz, true);
+            }
+        } else {
+            g_LastBuildErr.store(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(g_QueueMutex);
+            uint8_t& cnt = g_EmptyBuildCounts[job.key];
+            if (cnt < 250u) ++cnt;
+            const uint32_t jitter = (static_cast<uint32_t>(job.key.cx * 73856093 ^ job.key.cy * 19349663 ^ job.key.cz * 83492791)) & 63u;
+            g_EmptyRetryFrame[job.key] = g_EmptyRetryTick + std::min<uint32_t>(600u, 30u << std::min<uint8_t>(cnt, 4u)) + jitter;
+        }
+    }
+}
+
+void StartMeshWorker(RuntimeBridge* bridge, std::atomic<uint32_t>* streamedCnt, std::atomic<bool>* loggedFirst) noexcept {
+    std::lock_guard<std::mutex> lk(g_MeshJobMutex);
+    g_MeshWorkerBridge.store(bridge, std::memory_order_release);
+    g_MeshWorkerStreamedCount = streamedCnt;
+    g_MeshWorkerLoggedFirst   = loggedFirst;
+    if (!g_MeshWorkerRunning) {
+        g_MeshWorkerStop    = false;
+        g_MeshWorkerRunning = true;
+        g_MeshWorker = std::thread(&MeshWorkerLoop);
+    }
+}
+
+void StopMeshWorker() noexcept {
+    using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)();
+    static RtlDllShutdownInProgressFn sShutFn = []() noexcept -> RtlDllShutdownInProgressFn {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<RtlDllShutdownInProgressFn>(GetProcAddress(ntdll, "RtlDllShutdownInProgress")) : nullptr;
+    }();
+    const bool terminating = (sShutFn != nullptr && sShutFn() != 0);
+    {
+        std::lock_guard<std::mutex> lk(g_MeshJobMutex);
+        g_MeshWorkerStop = true;
+        g_MeshJobs.clear();
+        g_MeshWorkerBridge.store(nullptr, std::memory_order_release);
+    }
+    g_MeshJobCv.notify_all();
+    if (g_MeshWorker.joinable()) {
+        if (terminating) g_MeshWorker.detach();
+        else g_MeshWorker.join();
+    }
+    g_MeshWorkerRunning = false;
+}
+
 } // namespace
 
 StandaloneChunkStreamer& StandaloneChunkStreamer::Instance() noexcept {
@@ -2320,6 +2477,7 @@ bool StandaloneChunkStreamer::Install(
         logFn(buf);
     }
     dxr::CutoutAlphaAtlas::Instance().InitializeFromHostExe(logFn);
+    StartMeshWorker(bridge, &mStreamedCount, &mLoggedFirstMesh);
 
     // w66-ao: Install verified Smooth Lighting AO strip detour on RenderChunkBuilder::build_ao (RVA 0x77BB600)
     if (void* aoTarget = reinterpret_cast<void*>(offsets.ResolveVA("RenderChunkBuilder::build_ao")); aoTarget != nullptr) {
@@ -2339,6 +2497,7 @@ bool StandaloneChunkStreamer::Install(
 
 void StandaloneChunkStreamer::Uninstall() noexcept {
     if (!mInstalled.exchange(false, std::memory_order_acq_rel)) return;
+    StopMeshWorker();
     if (g_BuildHookTarget != nullptr) {
         MH_DisableHook(g_BuildHookTarget);
         MH_RemoveHook(g_BuildHookTarget);
@@ -3692,10 +3851,18 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
             g_LiveLodUrgentSet.clear();
             g_LiveLodSubchunkMask.clear();
         }
+        g_MeshWorkerEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> jlk(g_MeshJobMutex);
+            g_MeshJobs.clear();
+        }
         g_BlockCacheEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-        g_VoxelSliceCache.clear();
-        g_BuiltStorPtr.clear();
-        ResetVoxelOwnershipTable();
+        {
+            std::lock_guard<std::mutex> vlk(g_VoxelCacheMutex);
+            g_VoxelSliceCache.clear();
+            g_BuiltStorPtr.clear();
+            ResetVoxelOwnershipTableLocked();
+        }
         dxr::RenderDragonUnpackPass::ClearVoxelBlockIdVolume();
         for (const auto& sk : stale) {
             mBridge->RemoveSubchunk(sk.cx, sk.cy, sk.cz);
@@ -3842,26 +4009,34 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                     }
                 }
             }
+            {
+                std::lock_guard<std::mutex> vlk(g_VoxelCacheMutex);
+                for (const auto& sk : farEvict) {
+                    g_VoxelSliceCache.erase(sk);
+                    g_BuiltStorPtr.erase(sk);
+                }
+            }
             for (const auto& sk : farEvict) {
-                g_VoxelSliceCache.erase(sk);
-                g_BuiltStorPtr.erase(sk);
                 mBridge->RemoveSubchunk(sk.cx, sk.cy, sk.cz);
             }
             // w56: O(1) slot-owner check over local +/-7 (only hashes on actual toroidal slot miss, zero full-cache scan!)
-            for (int vx = -7; vx <= 7; ++vx) {
-                const int32_t cx = camCx + vx;
-                const uint32_t sx = static_cast<uint32_t>(cx) & 15u;
-                for (int vz = -7; vz <= 7; ++vz) {
-                    const int32_t cz = camCz + vz;
-                    const uint32_t sz = static_cast<uint32_t>(cz) & 15u;
-                    for (int vy = -3; vy <= 3; ++vy) {
-                        const int32_t cy = camCy + vy;
-                        if (cy < -4 || cy > 19) continue;
-                        const auto& own = g_VoxelSlotOwners[sx][static_cast<uint32_t>(cy) & 15u][sz];
-                        if (own.cx == cx && own.cy == cy && own.cz == cz) continue;
-                        auto vit = g_VoxelSliceCache.find(SubchunkKey{ cx, cy, cz });
-                        if (vit != g_VoxelSliceCache.end()) {
-                            TrySubmitLocalVoxelSlice(vit->first, vit->second.data, false);
+            {
+                std::lock_guard<std::mutex> vlk(g_VoxelCacheMutex);
+                for (int vx = -7; vx <= 7; ++vx) {
+                    const int32_t cx = camCx + vx;
+                    const uint32_t sx = static_cast<uint32_t>(cx) & 15u;
+                    for (int vz = -7; vz <= 7; ++vz) {
+                        const int32_t cz = camCz + vz;
+                        const uint32_t sz = static_cast<uint32_t>(cz) & 15u;
+                        for (int vy = -3; vy <= 3; ++vy) {
+                            const int32_t cy = camCy + vy;
+                            if (cy < -4 || cy > 19) continue;
+                            const auto& own = g_VoxelSlotOwners[sx][static_cast<uint32_t>(cy) & 15u][sz];
+                            if (own.cx == cx && own.cy == cy && own.cz == cz) continue;
+                            auto vit = g_VoxelSliceCache.find(SubchunkKey{ cx, cy, cz });
+                            if (vit != g_VoxelSliceCache.end()) {
+                                TrySubmitLocalVoxelSliceLocked(vit->first, vit->second.data, false);
+                            }
                         }
                     }
                 }
@@ -3909,10 +4084,15 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                         const int32_t sy = camCy + dy;
                         if (sy < -4 || sy > 19) continue;
                         const SubchunkKey ck{ camCx + dx, sy, camCz + dz };
-                        auto sit = g_BuiltStorPtr.find(ck);
-                        if (sit == g_BuiltStorPtr.end()) continue;
+                        const void* prevStor = nullptr;
+                        {
+                            std::lock_guard<std::mutex> vlk(g_VoxelCacheMutex);
+                            auto sit = g_BuiltStorPtr.find(ck);
+                            if (sit == g_BuiltStorPtr.end()) continue;
+                            prevStor = sit->second;
+                        }
                         const void* liveStor = ResolveSubChunkStorage(lcChk.get(), sy, mStructs, dummyMinY, 0u);
-                        if (liveStor != nullptr && liveStor != sit->second) {
+                        if (liveStor != nullptr && liveStor != prevStor) {
                             EnqueueSubchunk(ck.cx, ck.cy, ck.cz, true);
                         }
                     }
@@ -4024,15 +4204,16 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
     LARGE_INTEGER t0{};
     QueryPerformanceCounter(&t0);
 
-    size_t pendingDirty = 0u;
+    // v2 Phase 1A: Render-thread Tick() ONLY acquires ref-counted LevelChunk handles and dispatches
+    // PendingMeshJobs to the BELOW_NORMAL background worker thread, keeping render-thread Tick() <= 0.25 ms!
+    size_t inFlightJobs = 0u;
     {
-        std::lock_guard<std::mutex> lk(g_QueueMutex);
-        pendingDirty = g_DirtyQueue.size();
+        std::lock_guard<std::mutex> jlk(g_MeshJobMutex);
+        inFlightJobs = g_MeshJobs.size();
     }
-    const uint32_t maxPerTick = (pendingDirty > 48u) ? 96u : 24u;
-    uint32_t processed = 0u;
-
-    while (processed < maxPerTick) {
+    const uint64_t curWorkerEp = g_MeshWorkerEpoch.load(std::memory_order_acquire);
+    uint32_t dispatched = 0u;
+    while (dispatched < 48u && (inFlightJobs + dispatched) < 128u) {
         SubchunkKey key{};
         bool        isBlockEdit = false;
         {
@@ -4044,67 +4225,40 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
             isBlockEdit = (g_BlockEditKeys.erase(key) > 0u);
         }
 
-        BridgeSubchunkMesh mesh{};
-        if (BuildSubchunkMesh(chunkSrc, key, mStructs, mesh)) {
-            mesh.fromBlockEdit = isBlockEdit;
-            const bool hasData = !mesh.opaqueVerts.empty() || !mesh.cutoutVerts.empty() ||
-                                 !mesh.waterVerts.empty() || !mesh.emissiveLights.empty();
-            {
-                std::lock_guard<std::mutex> lk(g_QueueMutex);
-                if (hasData) {
-                    g_BuiltSet.insert(key);
-                    g_EmptyBuildCounts.erase(key);
-                    g_EmptyRetryFrame.erase(key);
-                } else {
-                    const bool nearCam = (std::abs(key.cx - camCx) <= 2 && std::abs(key.cz - camCz) <= 2);
-                    if (nearCam && g_TicksSinceWorldReset <= 120u && g_NearResetRetriedSet.insert(key).second) {
-                        // w84: Allow one deferred retry (~15 ticks later) for near-camera subchunks during initial world load
-                        g_NearResetRetryQueue.push_back(NearResetRetryItem{ key, g_TicksSinceWorldReset + 15u });
-                    } else {
-                        // w47/w64: Exponential cooldown for empty subchunks (prevents 3.6ms idle CPU burn while keeping flight streaming instant).
-                        uint8_t& cnt = g_EmptyBuildCounts[key];
-                        if (cnt < 250u) ++cnt;
-                        if (cnt >= 4u) g_SettledEmptySet.insert(key);
-                        const uint32_t jitter = (static_cast<uint32_t>(key.cx * 73856093 ^ key.cy * 19349663 ^ key.cz * 83492791)) & 63u;
-                        g_EmptyRetryFrame[key] = g_EmptyRetryTick + std::min<uint32_t>(600u, 30u << std::min<uint8_t>(cnt, 4u)) + jitter;
-                    }
-                }
-            }
-            if (hasData) {
-                if (!mLoggedFirstMesh.load(std::memory_order_relaxed) &&
-                    !mLoggedFirstMesh.exchange(true, std::memory_order_acq_rel) && mLogFn != nullptr) {
-                    char buf[224]{};
-                    std::snprintf(
-                        buf, sizeof(buf),
-                        "[STANDALONE_CHUNKS] First subchunk streamed! (%d,%d,%d) opqV=%zu cutV=%zu watV=%zu emit=%zu",
-                        mesh.cx, mesh.cy, mesh.cz,
-                        mesh.opaqueVerts.size(), mesh.cutoutVerts.size(),
-                        mesh.waterVerts.size(), mesh.emissiveLights.size()
-                    );
-                    mLogFn(buf);
-                }
-                mBridge->SubmitSubchunkMesh(std::move(mesh));
-                mStreamedCount.fetch_add(1u, std::memory_order_relaxed);
-                // Notify live-LOD subchunk-bitmask tracker so newly streamed upper airship/tree subchunks trigger re-capture!
-                EnqueueLiveLodChunk(key.cx, key.cz, isBlockEdit, key.cy);
-            } else if (isBlockEdit) {
-                mBridge->RemoveSubchunk(key.cx, key.cy, key.cz, true);
-            }
-        } else {
+        std::shared_ptr<void> lcC = SafeGetExistingChunk(chunkSrc, key.cx, key.cz, mStructs.csGetExistingChunkVidx);
+        if (!lcC) {
             g_LastBuildErr.store(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(g_QueueMutex);
             uint8_t& cnt = g_EmptyBuildCounts[key];
             if (cnt < 250u) ++cnt;
             const uint32_t jitter = (static_cast<uint32_t>(key.cx * 73856093 ^ key.cy * 19349663 ^ key.cz * 83492791)) & 63u;
             g_EmptyRetryFrame[key] = g_EmptyRetryTick + std::min<uint32_t>(600u, 30u << std::min<uint8_t>(cnt, 4u)) + jitter;
+        } else {
+            PendingMeshJob job{};
+            job.key         = key;
+            job.isBlockEdit = isBlockEdit;
+            job.camCx       = camCx;
+            job.camCz       = camCz;
+            job.worldEpoch  = curWorkerEp;
+            job.lcC         = std::move(lcC);
+            job.lcPX        = SafeGetExistingChunk(chunkSrc, key.cx + 1, key.cz, mStructs.csGetExistingChunkVidx);
+            job.lcNX        = SafeGetExistingChunk(chunkSrc, key.cx - 1, key.cz, mStructs.csGetExistingChunkVidx);
+            job.lcPZ        = SafeGetExistingChunk(chunkSrc, key.cx, key.cz + 1, mStructs.csGetExistingChunkVidx);
+            job.lcNZ        = SafeGetExistingChunk(chunkSrc, key.cx, key.cz - 1, mStructs.csGetExistingChunkVidx);
+            {
+                std::lock_guard<std::mutex> jlk(g_MeshJobMutex);
+                if (isBlockEdit) g_MeshJobs.push_front(std::move(job));
+                else             g_MeshJobs.push_back(std::move(job));
+            }
+            ++dispatched;
         }
 
-        ++processed;
         LARGE_INTEGER tNow{};
         QueryPerformanceCounter(&tNow);
-        const double elapsedMs = static_cast<double>(tNow.QuadPart - t0.QuadPart) * mQpcToMs;
-        // w65: Tighter steady-state CPU budget (1.2ms) with 3.6ms initial-load burst
-        if (elapsedMs >= ((pendingDirty > 96u) ? 3.6 : 1.2)) break;
+        if (static_cast<double>(tNow.QuadPart - t0.QuadPart) * mQpcToMs >= 0.16) break;
+    }
+    if (dispatched > 0u) {
+        g_MeshJobCv.notify_one();
     }
 
     // A1: Throttled live client LevelChunk RAM capture for BedrockLOD (Realms + local, <=6 chunks, <0.25ms/tick)
@@ -4191,7 +4345,7 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
             }
             LARGE_INTEGER tLodNow{};
             QueryPerformanceCounter(&tLodNow);
-            if (static_cast<double>(tLodNow.QuadPart - tLod0.QuadPart) * mQpcToMs >= 0.45) break;
+            if (static_cast<double>(tLodNow.QuadPart - tLod0.QuadPart) * mQpcToMs >= 0.08) break;
         }
     }
 

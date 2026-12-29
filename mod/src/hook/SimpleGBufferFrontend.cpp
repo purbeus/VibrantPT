@@ -1,0 +1,592 @@
+#include "hook/SimpleGBufferFrontend.h"
+#include "core/AsyncLogger.h"
+
+#include <Windows.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+#if __has_include("dxr/ActorGbufVSDXIL.h")
+#include "dxr/ActorGbufVSDXIL.h"
+#define VPT_HAS_ACTOR_GBUF_VS_DXIL 1
+#else
+#define VPT_HAS_ACTOR_GBUF_VS_DXIL 0
+#endif
+
+#if __has_include("dxr/ActorGbufPSDXIL.h")
+#include "dxr/ActorGbufPSDXIL.h"
+#define VPT_HAS_ACTOR_GBUF_PS_DXIL 1
+#else
+#define VPT_HAS_ACTOR_GBUF_PS_DXIL 0
+#endif
+
+namespace vibrantpt::hook {
+namespace {
+
+struct alignas(16) ActorFrameCBData {
+    float    jitteredViewProj[16];
+    float    unjitteredViewProj[16];
+    float    prevViewProj[16];
+    float    cameraPos[4];
+    float    prevCameraPos[4];
+    uint32_t renderSize[2];
+    uint32_t hasAlbedoAtlas;
+    uint32_t hasMersAtlas;
+    uint32_t hasNormalAtlas;
+    uint32_t frameIndex;
+    float    normalMapStrength;
+    float    cutoutAlphaRef;
+};
+static_assert(sizeof(ActorFrameCBData) == 256u, "ActorFrameCBData must match terrain_render.hlsl (256 B)");
+
+bool CreateTex2D(
+    ID3D12Device*                           device,
+    uint32_t                                width,
+    uint32_t                                height,
+    DXGI_FORMAT                             format,
+    D3D12_RESOURCE_FLAGS                    flags,
+    D3D12_RESOURCE_STATES                   initState,
+    const D3D12_CLEAR_VALUE*                clearVal,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outRes
+) noexcept {
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width            = width;
+    rd.Height           = height;
+    rd.DepthOrArraySize = 1u;
+    rd.MipLevels        = 1u;
+    rd.Format           = format;
+    rd.SampleDesc.Count = 1u;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags            = flags;
+
+    return SUCCEEDED(device->CreateCommittedResource(
+        &hp, D3D12_HEAP_FLAG_NONE, &rd, initState, clearVal,
+        IID_PPV_ARGS(outRes.ReleaseAndGetAddressOf())
+    ));
+}
+
+bool CreateUploadBuf(
+    ID3D12Device*                           device,
+    uint64_t                                sizeBytes,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outBuf,
+    uint8_t**                               outMapped
+) noexcept {
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width            = sizeBytes;
+    rd.Height           = 1u;
+    rd.DepthOrArraySize = 1u;
+    rd.MipLevels        = 1u;
+    rd.SampleDesc.Count = 1u;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    if (FAILED(device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr, IID_PPV_ARGS(outBuf.ReleaseAndGetAddressOf())))) {
+        return false;
+    }
+    D3D12_RANGE noRead{ 0u, 0u };
+    void* ptr = nullptr;
+    if (FAILED(outBuf->Map(0u, &noRead, &ptr)) || ptr == nullptr) {
+        outBuf.Reset();
+        return false;
+    }
+    *outMapped = static_cast<uint8_t*>(ptr);
+    return true;
+}
+
+void ApplyJitterToProjRowMajor(const float src[16], float jitterX, float jitterY, uint32_t w, uint32_t h, float dst[16]) noexcept {
+    std::memcpy(dst, src, sizeof(float) * 16u);
+    if (w > 0u && h > 0u) {
+        const float jx = (2.0f * jitterX) / static_cast<float>(w);
+        const float jy = (-2.0f * jitterY) / static_cast<float>(h);
+        dst[0]  += src[3]  * jx; dst[1]  += src[3]  * jy;
+        dst[4]  += src[7]  * jx; dst[5]  += src[7]  * jy;
+        dst[8]  += src[11] * jx; dst[9]  += src[11] * jy;
+        dst[12] += src[15] * jx; dst[13] += src[15] * jy;
+    }
+}
+
+const BedrockHostApiV3* QueryHostApiV3() noexcept {
+    if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+        if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV3>(
+                ::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV3"))) {
+            const auto* api = fn(BEDROCK_HOST_API_ABI_V3);
+            if (api != nullptr && api->structSize >= sizeof(BedrockHostApiV3) && api->abiVersion == BEDROCK_HOST_API_ABI_V3) {
+                return api;
+            }
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+SimpleGBufferFrontend& SimpleGBufferFrontend::Instance() noexcept {
+    static SimpleGBufferFrontend sInstance;
+    return sInstance;
+}
+
+bool SimpleGBufferFrontend::IsEnvOptInEnabled() noexcept {
+    static const bool sOptIn = []() noexcept {
+        char buf[16]{};
+        const DWORD n = ::GetEnvironmentVariableA("VIBRANTPT_SIMPLE_FRONTEND", buf, sizeof(buf));
+        return (n > 0u && buf[0] == '1');
+    }();
+    return sOptIn;
+}
+
+bool SimpleGBufferFrontend::Initialize(ID3D12Device* device, uint32_t initialWidth, uint32_t initialHeight) noexcept {
+    if (device == nullptr) return false;
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (mInitialized.load(std::memory_order_acquire) && mDevice.Get() == device) {
+        if (initialWidth > 0u && initialHeight > 0u && (initialWidth != mWidth || initialHeight != mHeight)) {
+            EnsureRenderTargets(initialWidth, initialHeight);
+        }
+        return true;
+    }
+
+    mDevice    = device;
+    mRtvInc    = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    mCbvSrvInc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{};
+    rtvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtvDesc.NumDescriptors = 6u;
+    if (FAILED(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(mRtvHeap.ReleaseAndGetAddressOf())))) {
+        return false;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC dsvDesc{};
+    dsvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dsvDesc.NumDescriptors = 1u;
+    if (FAILED(device->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(mDsvHeap.ReleaseAndGetAddressOf())))) {
+        return false;
+    }
+
+    D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
+    srvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srvDesc.NumDescriptors = kFrameSlots;
+    srvDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(mActorSrvHeap.ReleaseAndGetAddressOf())))) {
+        return false;
+    }
+
+    if (!terrain::TerrainAtlasCapture::Instance().Initialize(device)) {
+        core::AsyncLogger::Instance().LogCalibration("[SimpleFrontend] WARN: TerrainAtlasCapture init failed");
+    }
+
+    if (!mGpuTerrain.Initialize(device)) {
+        core::AsyncLogger::Instance().LogCalibration("[SimpleFrontend] ERROR: GpuDrivenTerrain init failed");
+        return false;
+    }
+
+    if (!CreateActorPipeline(device)) {
+        core::AsyncLogger::Instance().LogCalibration("[SimpleFrontend] WARN: Actor G-buffer PSO unavailable; terrain-only mode");
+    }
+
+    if (initialWidth > 0u && initialHeight > 0u) {
+        EnsureRenderTargets(initialWidth, initialHeight);
+    }
+
+    mInitialized.store(true, std::memory_order_release);
+    if (IsEnvOptInEnabled()) {
+        mEnabled.store(true, std::memory_order_release);
+        SyncHostTerrainSkipFlag(true);
+    }
+
+    char msg[224]{};
+    std::snprintf(
+        msg, sizeof(msg),
+        "[SimpleFrontend] Initialized (pipelinesReady=%d actorPso=%d optIn=%d)",
+        mGpuTerrain.ArePipelinesReady() ? 1 : 0,
+        (mActorPso != nullptr) ? 1 : 0,
+        mEnabled.load(std::memory_order_relaxed) ? 1 : 0
+    );
+    core::AsyncLogger::Instance().LogCalibration(msg);
+    return true;
+}
+
+void SimpleGBufferFrontend::Shutdown() noexcept {
+    std::lock_guard<std::mutex> lk(mMutex);
+    SyncHostTerrainSkipFlag(false);
+    mEnabled.store(false, std::memory_order_release);
+    mInitialized.store(false, std::memory_order_release);
+
+    DestroyRenderTargets();
+    for (uint32_t i = 0u; i < kFrameSlots; ++i) {
+        if (mActorVbUpload[i] != nullptr) { mActorVbUpload[i]->Unmap(0u, nullptr); mActorVbUpload[i].Reset(); }
+        if (mActorCbUpload[i] != nullptr) { mActorCbUpload[i]->Unmap(0u, nullptr); mActorCbUpload[i].Reset(); }
+        mActorVbMapped[i] = nullptr;
+        mActorCbMapped[i] = nullptr;
+    }
+    mActorPso.Reset();
+    mActorRootSig.Reset();
+    mActorSrvHeap.Reset();
+    mDsvHeap.Reset();
+    mRtvHeap.Reset();
+    mGpuTerrain.Shutdown();
+    mDevice.Reset();
+    std::memset(&mFrameRes, 0, sizeof(mFrameRes));
+}
+
+bool SimpleGBufferFrontend::CreateActorPipeline(ID3D12Device* device) noexcept {
+#if VPT_HAS_ACTOR_GBUF_VS_DXIL && VPT_HAS_ACTOR_GBUF_PS_DXIL
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors                    = 1u;
+    srvRange.BaseShaderRegister                = 0u;
+    srvRange.RegisterSpace                     = 1u; // t0, space1 (g_ActorVerts)
+    srvRange.OffsetInDescriptorsFromTableStart = 0u;
+
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor.ShaderRegister = 0u;
+    params[0].Descriptor.RegisterSpace  = 0u; // b0, space0 (TerrainFrameCB)
+    params[0].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1u;
+    params[1].DescriptorTable.pDescriptorRanges   = &srvRange;
+    params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_VERTEX;
+
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.NumParameters = 2u;
+    rsDesc.pParameters   = params;
+    rsDesc.Flags         = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    Microsoft::WRL::ComPtr<ID3DBlob> sigBlob, errBlob;
+    if (FAILED(::D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob))) {
+        return false;
+    }
+    if (FAILED(device->CreateRootSignature(0u, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                                           IID_PPV_ARGS(mActorRootSig.ReleaseAndGetAddressOf())))) {
+        return false;
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature        = mActorRootSig.Get();
+    pso.VS                    = D3D12_SHADER_BYTECODE{ kActorGbufVSDXIL, sizeof(kActorGbufVSDXIL) };
+    pso.PS                    = D3D12_SHADER_BYTECODE{ kActorGbufPSDXIL, sizeof(kActorGbufPSDXIL) };
+    pso.SampleMask            = UINT_MAX;
+    pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.SampleDesc.Count      = 1u;
+
+    pso.RasterizerState.FillMode        = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode        = D3D12_CULL_MODE_NONE; // Entities/banners may be two-sided
+    pso.RasterizerState.DepthClipEnable = TRUE;
+
+    pso.DepthStencilState.DepthEnable    = TRUE;
+    pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pso.DepthStencilState.DepthFunc      = D3D12_COMPARISON_FUNC_GREATER_EQUAL; // Reverse-Z
+
+    for (UINT i = 0u; i < 5u; ++i) {
+        pso.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    }
+    pso.NumRenderTargets = 5u;
+    pso.RTVFormats[0]    = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pso.RTVFormats[1]    = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pso.RTVFormats[2]    = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    pso.RTVFormats[3]    = DXGI_FORMAT_R16G16_FLOAT;
+    pso.RTVFormats[4]    = DXGI_FORMAT_R16G16B16A16_UINT;
+    pso.DSVFormat        = DXGI_FORMAT_D32_FLOAT;
+
+    if (FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(mActorPso.ReleaseAndGetAddressOf())))) {
+        mActorRootSig.Reset();
+        return false;
+    }
+
+    const uint64_t vbBytes = static_cast<uint64_t>(kMaxActorVertices) * sizeof(ActorGbufVertexCpu);
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = mActorSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (uint32_t i = 0u; i < kFrameSlots; ++i) {
+        if (!CreateUploadBuf(device, vbBytes, mActorVbUpload[i], &mActorVbMapped[i]) ||
+            !CreateUploadBuf(device, sizeof(ActorFrameCBData), mActorCbUpload[i], &mActorCbMapped[i])) {
+            return false;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.ViewDimension              = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping    = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Format                     = DXGI_FORMAT_UNKNOWN;
+        srv.Buffer.NumElements         = kMaxActorVertices;
+        srv.Buffer.StructureByteStride = sizeof(ActorGbufVertexCpu);
+        D3D12_CPU_DESCRIPTOR_HANDLE h  = srvCpu;
+        h.ptr += static_cast<SIZE_T>(i) * mCbvSrvInc;
+        device->CreateShaderResourceView(mActorVbUpload[i].Get(), &srv, h);
+    }
+    return true;
+#else
+    (void)device;
+    return false;
+#endif
+}
+
+bool SimpleGBufferFrontend::EnsureRenderTargets(uint32_t width, uint32_t height) noexcept {
+    if (mDevice == nullptr || width == 0u || height == 0u) return false;
+    if (mWidth == width && mHeight == height && mColortex1 != nullptr && mDepthD32f != nullptr) {
+        return true;
+    }
+
+    DestroyRenderTargets();
+
+    D3D12_CLEAR_VALUE cZero{};
+    cZero.Color[0] = 0.0f; cZero.Color[1] = 0.0f; cZero.Color[2] = 0.0f; cZero.Color[3] = 0.0f;
+
+    const D3D12_RESOURCE_FLAGS rtUav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    cZero.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mColortex1)) return false;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mColortex2)) return false;
+
+    cZero.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mColortex3)) return false;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mNativeHdrRgba16f)) return false;
+
+    cZero.Format = DXGI_FORMAT_R16G16_FLOAT;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R16G16_FLOAT, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mColortex4)) return false;
+
+    cZero.Format = DXGI_FORMAT_R16G16B16A16_UINT;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R16G16B16A16_UINT, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mSemanticMat)) return false;
+
+    D3D12_CLEAR_VALUE dZero{};
+    dZero.Format               = DXGI_FORMAT_D32_FLOAT;
+    dZero.DepthStencil.Depth   = 0.0f; // Reverse-Z sky clear
+    dZero.DepthStencil.Stencil = 0u;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R32_TYPELESS,
+                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dZero, mDepthD32f)) {
+        return false;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvBase = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    ID3D12Resource* rts[6] = {
+        mColortex1.Get(), mColortex2.Get(), mColortex3.Get(),
+        mColortex4.Get(), mSemanticMat.Get(), mNativeHdrRgba16f.Get()
+    };
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = rtvBase;
+        h.ptr += static_cast<SIZE_T>(i) * mRtvInc;
+        mDevice->CreateRenderTargetView(rts[i], nullptr, h);
+    }
+
+    D3D12_DEPTH_STENCIL_VIEW_DESC dsv{};
+    dsv.Format        = DXGI_FORMAT_D32_FLOAT;
+    dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    mDevice->CreateDepthStencilView(mDepthD32f.Get(), &dsv, mDsvHeap->GetCPUDescriptorHandleForHeapStart());
+
+    mGpuTerrain.EnsureHiZResources(width, height);
+
+    mWidth  = width;
+    mHeight = height;
+
+    // Populate IGBufferFrontend VibrantPtFrameResources contract (native RGBA16F + Reverse-Z D32F + 4 semantic G-buffers)
+    std::memset(&mFrameRes, 0, sizeof(mFrameRes));
+    mFrameRes.colortex0    = mNativeHdrRgba16f.Get();
+    mFrameRes.colortex1    = mColortex1.Get();
+    mFrameRes.colortex2    = mColortex2.Get();
+    mFrameRes.colortex3    = mColortex3.Get();
+    mFrameRes.colortex4    = mColortex4.Get();
+    mFrameRes.colortex5    = mNativeHdrRgba16f.Get();
+    mFrameRes.depthtex0    = mDepthD32f.Get();
+    mFrameRes.renderWidth  = width;
+    mFrameRes.renderHeight = height;
+    mFrameRes.outputWidth  = width;
+    mFrameRes.outputHeight = height;
+    return true;
+}
+
+void SimpleGBufferFrontend::DestroyRenderTargets() noexcept {
+    mColortex1.Reset();
+    mColortex2.Reset();
+    mColortex3.Reset();
+    mColortex4.Reset();
+    mSemanticMat.Reset();
+    mDepthD32f.Reset();
+    mNativeHdrRgba16f.Reset();
+    mWidth  = 0u;
+    mHeight = 0u;
+}
+
+void SimpleGBufferFrontend::SyncHostTerrainSkipFlag(bool skipNativeTerrain) noexcept {
+    const BedrockHostApiV3* v3 = QueryHostApiV3();
+    if (v3 == nullptr || v3->SetPassSkipFlags == nullptr || v3->GetPassSkipFlags == nullptr) {
+        return;
+    }
+    const uint32_t cur = v3->GetPassSkipFlags();
+    const uint32_t next = skipNativeTerrain
+        ? (cur | HOST_SKIP_NATIVE_TERRAIN)
+        : (cur & ~HOST_SKIP_NATIVE_TERRAIN);
+    if (next != cur) {
+        v3->SetPassSkipFlags(next);
+    }
+}
+
+void SimpleGBufferFrontend::SetEnabled(bool enabled) noexcept {
+    const bool prev = mEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (prev != enabled) {
+        SyncHostTerrainSkipFlag(enabled);
+    }
+}
+
+bool SimpleGBufferFrontend::QueueSubchunkFromMesh(
+    const dxr::SubchunkKey&      key,
+    const dxr::SubchunkMeshData& mesh,
+    uint64_t                     currentFenceValue
+) noexcept {
+    if (!mInitialized.load(std::memory_order_acquire) || !mEnabled.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return mGpuTerrain.QueueSubchunkFromMesh(key, mesh, currentFenceValue);
+}
+
+void SimpleGBufferFrontend::RemoveSubchunk(const dxr::SubchunkKey& key, uint64_t retireFenceValue) noexcept {
+    if (!mInitialized.load(std::memory_order_acquire)) return;
+    mGpuTerrain.RemoveSubchunk(key, retireFenceValue);
+}
+
+void SimpleGBufferFrontend::OnWorldReset(uint64_t retireFenceValue) noexcept {
+    if (mInitialized.load(std::memory_order_acquire)) {
+        mGpuTerrain.ClearAllSubchunks(retireFenceValue);
+    }
+    terrain::TerrainAtlasCapture::Instance().OnWorldReset();
+}
+
+void SimpleGBufferFrontend::OnBeforeResize() noexcept {
+    terrain::TerrainAtlasCapture::Instance().OnBeforeResize();
+}
+
+void SimpleGBufferFrontend::SetFrameActorVertices(const std::vector<ActorGbufVertexCpu>& verts) noexcept {
+    std::lock_guard<std::mutex> lk(mMutex);
+    mPendingActorVerts = verts;
+}
+
+bool SimpleGBufferFrontend::ExecuteFrame(
+    ID3D12GraphicsCommandList*          cmdList,
+    const camera::CameraHistoryTracker& camera,
+    const camera::JitterSample&         jitter,
+    uint32_t                            frameIndex,
+    uint32_t                            frameSlot,
+    uint64_t                            completedFenceValue,
+    uint64_t                            submitFenceValue,
+    ID3D12Resource*                     mojangD24S8,
+    D3D12_RESOURCE_STATES               mojangDepthState,
+    uint32_t                            mojangDepthW,
+    uint32_t                            mojangDepthH,
+    bool                                mojangIsReverseZ
+) noexcept {
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (cmdList == nullptr || !mInitialized.load(std::memory_order_acquire) || !mEnabled.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (mWidth == 0u || mHeight == 0u || mColortex1 == nullptr || mDepthD32f == nullptr) {
+        return false;
+    }
+
+    mFrameIndex.store(frameIndex, std::memory_order_relaxed);
+    mGpuTerrain.ReclaimRetired(completedFenceValue);
+    mGpuTerrain.FlushUploads(cmdList, frameSlot, submitFenceValue);
+
+    const float clearZero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvBase = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    terrain::TerrainRenderTargets rt{};
+    rt.width         = mWidth;
+    rt.height        = mHeight;
+    rt.depthResource = mDepthD32f.Get();
+    rt.dsvHandle     = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
+
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        rt.rtvHandles[i] = rtvBase;
+        rt.rtvHandles[i].ptr += static_cast<SIZE_T>(i) * mRtvInc;
+        cmdList->ClearRenderTargetView(rt.rtvHandles[i], clearZero, 0u, nullptr);
+    }
+    cmdList->ClearDepthStencilView(rt.dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0u, 0u, nullptr);
+
+    // 1. GPU-driven frustum + Hi-Z cull & single-draw ExecuteIndirect terrain rasterization
+    const bool terrainOk = mGpuTerrain.CullAndRender(
+        cmdList, rt, camera, jitter,
+        terrain::TerrainAtlasCapture::Instance(),
+        frameIndex, frameSlot
+    );
+
+    // 2. GPU-skinned Actor G-buffer rasterization into the same 5 MRTs + exact per-bone MVs
+    const uint32_t slot = frameSlot % kFrameSlots;
+    const uint32_t actorVertCount = static_cast<uint32_t>(
+        std::min<size_t>(mPendingActorVerts.size(), kMaxActorVertices)
+    );
+    if (actorVertCount >= 3u && mActorPso != nullptr && mActorVbMapped[slot] != nullptr && mActorCbMapped[slot] != nullptr) {
+        std::memcpy(mActorVbMapped[slot], mPendingActorVerts.data(),
+                    static_cast<size_t>(actorVertCount) * sizeof(ActorGbufVertexCpu));
+
+        const float* curVp   = camera.ViewProj();
+        const float* prevVp  = camera.HasPrevFrame() ? camera.PrevViewProj() : camera.ViewProj();
+        const float* curPos  = camera.CameraPos();
+        const float* prevPos = camera.HasPrevFrame() ? camera.PrevCameraPos() : camera.CameraPos();
+
+        ActorFrameCBData cb{};
+        terrain::GpuDrivenTerrain::ConvertToReverseZViewProj(curVp, camera.IsDepthInverted(), cb.unjitteredViewProj);
+        ApplyJitterToProjRowMajor(cb.unjitteredViewProj, jitter.xPx, jitter.yPx, mWidth, mHeight, cb.jitteredViewProj);
+        terrain::GpuDrivenTerrain::ConvertToReverseZViewProj(prevVp, camera.IsDepthInverted(), cb.prevViewProj);
+        cb.cameraPos[0]       = curPos[0];
+        cb.cameraPos[1]       = curPos[1];
+        cb.cameraPos[2]       = curPos[2];
+        cb.cameraPos[3]       = camera.NearPlane();
+        cb.prevCameraPos[0]   = prevPos[0];
+        cb.prevCameraPos[1]   = prevPos[1];
+        cb.prevCameraPos[2]   = prevPos[2];
+        cb.prevCameraPos[3]   = camera.FarPlane();
+        cb.renderSize[0]      = mWidth;
+        cb.renderSize[1]      = mHeight;
+        cb.frameIndex         = frameIndex;
+        cb.normalMapStrength  = 0.75f;
+        cb.cutoutAlphaRef     = 0.5f;
+        std::memcpy(mActorCbMapped[slot], &cb, sizeof(cb));
+
+        D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(mWidth), static_cast<float>(mHeight), 0.0f, 1.0f };
+        D3D12_RECT sc{ 0, 0, static_cast<LONG>(mWidth), static_cast<LONG>(mHeight) };
+        cmdList->RSSetViewports(1u, &vp);
+        cmdList->RSSetScissorRects(1u, &sc);
+        cmdList->OMSetRenderTargets(5u, rt.rtvHandles, FALSE, &rt.dsvHandle);
+        cmdList->SetGraphicsRootSignature(mActorRootSig.Get());
+        cmdList->SetPipelineState(mActorPso.Get());
+
+        ID3D12DescriptorHeap* heaps[1] = { mActorSrvHeap.Get() };
+        cmdList->SetDescriptorHeaps(1u, heaps);
+        cmdList->SetGraphicsRootConstantBufferView(0u, mActorCbUpload[slot]->GetGPUVirtualAddress());
+        D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = mActorSrvHeap->GetGPUDescriptorHandleForHeapStart();
+        srvGpu.ptr += static_cast<UINT64>(slot) * mCbvSrvInc;
+        cmdList->SetGraphicsRootDescriptorTable(1u, srvGpu);
+        cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmdList->DrawInstanced(actorVertCount, 1u, 0u, 0u);
+    }
+
+    // 3. Build conservative min-depth Reverse-Z Hi-Z mip pyramid for next frame's occlusion culling
+    mGpuTerrain.BuildHiZ(
+        cmdList, mDepthD32f.Get(),
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        mWidth, mHeight, frameSlot
+    );
+
+    // 4. Optional ~0.05 ms Reverse-Z D32_FLOAT -> Mojang D24S8 depth blit for native entity/particle/HUD occlusion
+    if (mojangD24S8 != nullptr && mojangDepthW > 0u && mojangDepthH > 0u) {
+        mGpuTerrain.BlitReverseZToD24S8(
+            cmdList,
+            mDepthD32f.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            mWidth, mHeight,
+            mojangD24S8, mojangDepthState, mojangDepthState,
+            mojangDepthW, mojangDepthH,
+            camera.NearPlane(), camera.FarPlane(),
+            camera.NearPlane(), camera.FarPlane(),
+            mojangIsReverseZ,
+            frameSlot
+        );
+    }
+
+    return terrainOk;
+}
+
+} // namespace vibrantpt::hook

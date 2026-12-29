@@ -364,7 +364,7 @@ bool StylePackManager::ActivatePack(const std::string& packId, core::VibrantPtSe
     std::strncpy(settings.activeStylePack, target->id.c_str(), sizeof(settings.activeStylePack) - 1u);
     settings.activeStylePack[sizeof(settings.activeStylePack) - 1u] = '\0';
 
-    // Step 1: Reset stylization knobs to Pure VibrantPT Core baseline
+    // Step 1: Reset stylization & grading knobs to Pure VibrantPT Core (1:1 Retail Vibrant Visuals Color Palette)
     settings.renderType             = 1; // Smooth PT
     settings.bayerCrush             = false;
     settings.preDlssShadowSnap      = false;
@@ -372,11 +372,76 @@ bool StylePackManager::ActivatePack(const std::string& packId, core::VibrantPtSe
     settings.enableGeneratedNormals = false;
     settings.skySteps               = 0.0f;
     settings.skyDitherSize          = 0.0f;
+    settings.skyDitherMode          = 2;     // Off (smooth continuous sky)
+    settings.postAaMode             = 2;     // Smooth FXAA
+    // Disable DitherTracer painterly art-pass overrides so vibrantpt_core matches vanilla VV 1:1
+    settings.enableHueShift         = false;
+    settings.enableHyperChromaGi    = false;
+    settings.giBounceChroma         = 1.00f;
+    settings.enableCompShadowTint   = false;
+    settings.enableShadowTerm       = false;
+    settings.enableDualToneSpec     = false;
+    settings.enableTodColorScript   = false;
+    settings.enableBiomeSplitTone   = false;
+    settings.enableShadowHueRamp    = false;
+    settings.enableAerialPersp      = false;
+    settings.enableCausticLattice   = false;
+    settings.enableCrystalArtStyle  = false;
+    settings.enableMatAwareBevels   = false;
+    settings.enablePixelHeatShimmer = false;
+    settings.enableHybridBloom      = false;
+    // Retail 1.26.7101.0 color_grading.json neutral curve (contrast=1.12, sat=1.05, 6500K, zero tint/vignette)
+    settings.toneMapMode            = 0;     // Khronos PBR-Neutral (closest to VV generic tonemap)
+    settings.exposurePct            = 1.00f;
+    settings.contrastPct            = 1.12f;
+    settings.saturationPct          = 1.05f;
+    settings.vibrance               = 0.00f;
+    settings.lowerCurve             = 1.00f;
+    settings.upperCurve             = 1.00f;
+    settings.shadowLift             = 0.00f;
+    settings.highlightDesat         = 0.20f;
+    settings.colorTemp              = 0.00f;
+    settings.colorTint              = 0.00f;
+    settings.vignetteStrength       = 0.00f;
+    settings.sunsetWarmth           = 1.00f;
+    settings.bloomStrength          = 0.90f;
+    settings.purkinjeStrength       = 0.00f;
+    settings.starGlareStrength      = 0.00f;
+    settings.blocklightR            = 1.00f;
+    settings.blocklightG            = 1.00f;
+    settings.blocklightB            = 1.00f;
+    settings.waterClarity           = 1.00f;
+    settings.waterReflectivity      = 1.00f;
 
     // Step 2: Apply pack stylization if not builtin core
     if (!target->isBuiltinCore) {
         const auto& st = target->stylization;
         settings.renderType               = st.texelLocked ? 0 : 1;
+        settings.skyDitherMode            = st.texelLocked ? 0 : 2;
+        settings.postAaMode               = st.texelLocked ? 1 : 2;
+        if (st.texelLocked) {
+            settings.enableHueShift         = true;
+            settings.enableHyperChromaGi    = true;
+            settings.giBounceChroma         = 1.35f;
+            settings.enableCompShadowTint   = true;
+            settings.enableShadowTerm       = true;
+            settings.enableDualToneSpec     = true;
+            settings.enableTodColorScript   = true;
+            settings.enableBiomeSplitTone   = true;
+            settings.enableShadowHueRamp    = true;
+            settings.enableAerialPersp      = true;
+            settings.enableCausticLattice   = true;
+            settings.enableCrystalArtStyle  = true;
+            settings.enableMatAwareBevels   = true;
+            settings.enablePixelHeatShimmer = true;
+            settings.enableHybridBloom      = true;
+            settings.toneMapMode            = 1;
+            settings.vibrance               = 0.20f;
+            settings.contrastPct            = 1.00f;
+            settings.saturationPct          = 1.04f;
+            settings.sunsetWarmth           = 1.60f;
+            settings.bloomStrength          = 1.25f;
+        }
         settings.preDlssShadowSnap        = st.preDlssShadowSnap;
         settings.enablePostDlssSnap       = st.postDlssTexelSnap;
         settings.enableGeneratedNormals   = st.generatedNormals;

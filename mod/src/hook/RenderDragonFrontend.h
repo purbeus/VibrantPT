@@ -159,9 +159,18 @@ private:
         std::atomic<uint8_t>   psoSkip{ 0u };     // 0=unknown, 1=shadow, 2=deadVv, 3=forceAllow, 4=vvCompute, 9/10=neutral
         std::atomic<uint8_t>   isOpaqueMrt{ 0u }; // 1=main 3-MRT G-buffer + opaqueDepth bound on this cmdList
         std::atomic<uint8_t>   hasBarrierOrDispatch{ 0u };
+        std::atomic<uint8_t>   isMeshFallback{ 0u }; // 1=MeshFallbackPrepass (0x80) recorded on this cmdList
     };
+    struct CachedResDesc {
+        uint64_t    width  = 0ull;
+        uint32_t    height = 0u;
+        uint16_t    depthOrArraySize = 1u;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    };
+    [[nodiscard]] const CachedResDesc& GetCachedResDescLocked(ID3D12Resource* res) const noexcept;
+    mutable std::unordered_map<ID3D12Resource*, CachedResDesc> mResDescCache;
 
-    [[nodiscard]] CmdSkipEntry* FindOrInsertCmdEntry(ID3D12GraphicsCommandList* cmdList) noexcept;
+    [[nodiscard]] CmdSkipEntry* FindOrInsertCmdEntry(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] const CmdSkipEntry* FindCmdEntry(ID3D12GraphicsCommandList* cmdList) const noexcept;
     void ClearCmdSkipTable() noexcept;
 
@@ -226,7 +235,7 @@ private:
     std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mNeutralPsoMap;
     std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mSelectionPsoMap;
     std::unordered_map<ID3D12PipelineState*, CompanionPsoEntry>                   mCompanionPsoMap;
-    std::array<CmdSkipEntry, kCmdSkipTableSize>    mCmdSkipTable{};
+    mutable std::array<CmdSkipEntry, kCmdSkipTableSize> mCmdSkipTable{};
 };
 
 } // namespace vibrantpt::hook

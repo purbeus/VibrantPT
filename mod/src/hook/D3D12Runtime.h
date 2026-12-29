@@ -308,6 +308,12 @@ private:
         REFIID                       riidResource,
         void**                       ppvResource
     );
+    static void STDMETHODCALLTYPE HookCreateShaderResourceView(
+        ID3D12Device*                          self,
+        ID3D12Resource*                        pResource,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
+        D3D12_CPU_DESCRIPTOR_HANDLE            DestDescriptor
+    );
     static void STDMETHODCALLTYPE HookCreateRenderTargetView(
         ID3D12Device*                        self,
         ID3D12Resource*                      pResource,
@@ -322,6 +328,15 @@ private:
     );
 
     // CommandList & SwapChain detours
+    static void STDMETHODCALLTYPE HookCopyTextureRegion(
+        ID3D12GraphicsCommandList*         self,
+        const D3D12_TEXTURE_COPY_LOCATION* pDst,
+        UINT                               DstX,
+        UINT                               DstY,
+        UINT                               DstZ,
+        const D3D12_TEXTURE_COPY_LOCATION* pSrc,
+        const D3D12_BOX*                   pSrcBox
+    );
     static void STDMETHODCALLTYPE HookSetPipelineState(
         ID3D12GraphicsCommandList* self,
         ID3D12PipelineState*       pPipelineState
@@ -407,8 +422,10 @@ private:
     using FnCreateSwapChainForCoreWnd = decltype(&HookCreateSwapChainForCoreWindow);
     using FnCreateCommandList         = decltype(&HookCreateCommandList);
     using FnCreateCommittedResource   = decltype(&HookCreateCommittedResource);
+    using FnCreateShaderResourceView         = decltype(&HookCreateShaderResourceView);
     using FnCreateRenderTargetView           = decltype(&HookCreateRenderTargetView);
     using FnCreateDepthStencilView           = decltype(&HookCreateDepthStencilView);
+    using FnCopyTextureRegion                = decltype(&HookCopyTextureRegion);
     using FnSetPipelineState                 = decltype(&HookSetPipelineState);
     using FnResourceBarrier                  = decltype(&HookResourceBarrier);
     using FnSetDescriptorHeaps               = decltype(&HookSetDescriptorHeaps);
@@ -431,8 +448,10 @@ private:
     FnCreateSwapChainForCoreWnd         mOrigCreateSwapChainForCoreWnd         = nullptr;
     FnCreateCommandList                 mOrigCreateCommandList                 = nullptr;
     FnCreateCommittedResource           mOrigCreateCommittedResource           = nullptr;
+    FnCreateShaderResourceView          mOrigCreateShaderResourceView          = nullptr;
     FnCreateRenderTargetView            mOrigCreateRenderTargetView            = nullptr;
     FnCreateDepthStencilView            mOrigCreateDepthStencilView            = nullptr;
+    FnCopyTextureRegion                 mOrigCopyTextureRegion                 = nullptr;
     FnSetPipelineState                  mOrigSetPipelineState                  = nullptr;
     FnResourceBarrier                   mOrigResourceBarrier                   = nullptr;
     FnSetDescriptorHeaps                mOrigSetDescriptorHeaps                = nullptr;
@@ -479,13 +498,17 @@ private:
     std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES>       mTrackedResourceStates;
     struct CmdListShard {
         std::mutex mutex;
-        std::unordered_map<ID3D12GraphicsCommandList*, CommandListState> map;
+        std::unordered_map<ID3D12GraphicsCommandList*, std::unique_ptr<CommandListState>> map;
     };
     static constexpr size_t kCmdListShardCount = 16u;
     std::array<CmdListShard, kCmdListShardCount> mCmdListShards;
+    std::atomic<uint64_t>                        mCmdListEpoch{ 1ull };
     [[nodiscard]] CmdListShard& GetCmdListShard(ID3D12GraphicsCommandList* cmdList) noexcept {
         return mCmdListShards[(reinterpret_cast<uintptr_t>(cmdList) >> 6u) & (kCmdListShardCount - 1u)];
     }
+    [[nodiscard]] CommandListState& GetCmdListStateFast(ID3D12GraphicsCommandList* cmdList) noexcept;
+    [[nodiscard]] CommandListState* FindCmdListStateFast(ID3D12GraphicsCommandList* cmdList) noexcept;
+    void ResetCmdListStateFast(ID3D12GraphicsCommandList* cmdList) noexcept;
     void ClearAllCmdListShards() noexcept;
     void PurgeTrackedResourceMapsLocked() noexcept;
     std::vector<ID3D12Resource*>                                     mSwapchainBackbuffers;

@@ -1,5 +1,6 @@
 #include "standalone/StandaloneWorldAdapter.h"
 #include "interop/BedrockHostApiV1.h"
+#include "interop/BedrockHostApiV3.h"
 #include "standalone/StandaloneChunkStreamer.h"
 #include "interop/InteropHost.h"
 #include "core/BiomeAtmosphere.h"
@@ -792,15 +793,21 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
     float skyZen[3]{};
     float skyHor[3]{};
 
+    const auto envCfg = core::SettingsStore::Instance().Snapshot();
+    const bool isVibrantCore = (std::strcmp(envCfg.activeStylePack, "vibrantpt_core") == 0);
+
     const float dayT = smoothstepf(-0.04f, 0.32f, sy);
     const float twiT = smoothstepf(-0.18f, 0.02f, sy) * (1.0f - smoothstepf(0.02f, 0.26f, sy));
 
-    constexpr float kNightZen[3]{ 0.0010f, 0.0028f, 0.0155f };
-    constexpr float kNightHor[3]{ 0.0085f, 0.0185f, 0.0480f };
-    constexpr float kTwiZen[3]{ 0.036f, 0.032f, 0.300f };
-    constexpr float kTwiHor[3]{ 1.420f, 0.440f, 0.140f };
-    constexpr float kDayZen[3]{ 0.012f, 0.068f, 0.540f };
-    constexpr float kDayHor[3]{ 0.220f, 0.500f, 0.960f };
+    // v2 Phase 1B: When vibrantpt_core is active, match Mojang's retail 1.26.7101.0 atmospherics.json & lighting/global.json 1:1
+    // (zenith [103,130,170]->lin(0.136,0.223,0.402), horizon [183,189,198]->lin(0.474,0.509,0.565),
+    //  sunset horizon [255,187,163], midday sun [255,227,215], golden sun [255,173,81], moon [163,182,255]).
+    const float kNightZen[3] = { isVibrantCore ? 0.0028f : 0.0010f, isVibrantCore ? 0.0034f : 0.0028f, isVibrantCore ? 0.0068f : 0.0155f };
+    const float kNightHor[3] = { isVibrantCore ? 0.0160f : 0.0085f, isVibrantCore ? 0.0280f : 0.0185f, isVibrantCore ? 0.0520f : 0.0480f };
+    const float kTwiZen[3]   = { isVibrantCore ? 0.055f  : 0.036f,  isVibrantCore ? 0.068f  : 0.032f,  isVibrantCore ? 0.210f  : 0.300f  };
+    const float kTwiHor[3]   = { isVibrantCore ? 1.150f  : 1.420f,  isVibrantCore ? 0.580f  : 0.440f,  isVibrantCore ? 0.410f  : 0.140f  };
+    const float kDayZen[3]   = { isVibrantCore ? 0.136f  : 0.012f,  isVibrantCore ? 0.223f  : 0.068f,  isVibrantCore ? 0.402f  : 0.540f  };
+    const float kDayHor[3]   = { isVibrantCore ? 0.474f  : 0.220f,  isVibrantCore ? 0.509f  : 0.500f,  isVibrantCore ? 0.565f  : 0.960f  };
 
     for (int i = 0; i < 3; ++i) {
         skyZen[i] = lerpf(lerpf(kNightZen[i], kDayZen[i], dayT), kTwiZen[i], twiT);
@@ -811,22 +818,40 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
         const float sunT = smoothstepf(-0.06f, 0.28f, sy);
         const float riseFade = smoothstepf(-0.06f, 0.10f, sy);
         const float noonTrim = lerpf(1.0f, 0.82f, smoothstepf(0.32f, 0.72f, sy));
-        sunRad[0] = lerpf(5.2f, 5.1f, sunT) * riseFade * noonTrim;
-        sunRad[1] = lerpf(2.4f, 4.25f, sunT) * riseFade * noonTrim;
-        sunRad[2] = lerpf(0.95f, 3.25f, sunT) * riseFade * noonTrim;
+        if (isVibrantCore) {
+            // Retail lighting/global.json: sunset [255,127,0] -> golden [255,173,81] -> midday [255,227,215]
+            const float goldT = smoothstepf(-0.02f, 0.20f, sy);
+            const float midT  = smoothstepf(0.18f, 0.52f, sy);
+            const float rC = 5.10f;
+            const float gC = lerpf(lerpf(1.18f, 2.25f, goldT), 3.93f, midT);
+            const float bC = lerpf(lerpf(0.12f, 0.48f, goldT), 3.47f, midT);
+            sunRad[0] = rC * riseFade * noonTrim;
+            sunRad[1] = gC * riseFade * noonTrim;
+            sunRad[2] = bC * riseFade * noonTrim;
+        } else {
+            sunRad[0] = lerpf(5.2f, 5.1f, sunT) * riseFade * noonTrim;
+            sunRad[1] = lerpf(2.4f, 4.25f, sunT) * riseFade * noonTrim;
+            sunRad[2] = lerpf(0.95f, 3.25f, sunT) * riseFade * noonTrim;
+        }
     } else {
         sunDir[0] = -sx;
         sunDir[1] = -sy;
         sunDir[2] = -sz;
-        const auto mSnap = core::SettingsStore::Instance().Snapshot();
-        const uint32_t mPh = (mSnap.moonPhaseOverride >= 0)
-            ? static_cast<uint32_t>(mSnap.moonPhaseOverride & 7)
+        const uint32_t mPh = (envCfg.moonPhaseOverride >= 0)
+            ? static_cast<uint32_t>(envCfg.moonPhaseOverride & 7)
             : (static_cast<uint32_t>(std::lround(std::clamp(moonPhaseNorm, 0.0f, 1.0f) * 8.0f)) & 7u);
         static constexpr float kPhaseBright[8] = { 1.00f, 0.88f, 0.72f, 0.58f, 0.48f, 0.58f, 0.72f, 0.88f };
         const float moonFade = smoothstepf(-0.06f, -0.20f, sy) * kPhaseBright[mPh];
-        sunRad[0] = 0.09f * moonFade;
-        sunRad[1] = 0.11f * moonFade;
-        sunRad[2] = 0.18f * moonFade;
+        if (isVibrantCore) {
+            // Retail lighting/global.json moon color: [163, 182, 255] -> linear ratio (0.366, 0.468, 1.000)
+            sunRad[0] = 0.088f * moonFade;
+            sunRad[1] = 0.112f * moonFade;
+            sunRad[2] = 0.220f * moonFade;
+        } else {
+            sunRad[0] = 0.09f * moonFade;
+            sunRad[1] = 0.11f * moonFade;
+            sunRad[2] = 0.18f * moonFade;
+        }
     }
 
     const float rainAtten = lerpf(1.0f, 0.32f, rain);
@@ -834,11 +859,12 @@ void PushEnvironmentToBridge(int dimId, float rain, float thunder, float timeOfD
 
     const float zenLum = 0.2126f * skyZen[0] + 0.7152f * skyZen[1] + 0.0722f * skyZen[2];
     const float horLum = 0.2126f * skyHor[0] + 0.7152f * skyHor[1] + 0.0722f * skyHor[2];
-    const float skyDesat = rain * 0.65f;
-    const float skyDark = lerpf(1.0f, 0.58f, rain);
+    // Retail atmospheric_weather.json: rain_sky_color = [103,103,103] (neutral overcast), thunder = [51,51,51]
+    const float skyDesat = rain * (isVibrantCore ? 0.82f : 0.65f);
+    const float skyDark  = lerpf(1.0f, isVibrantCore ? 0.52f : 0.58f, rain);
     for (int i = 0; i < 3; ++i) {
-        skyZen[i] = lerpf(skyZen[i], zenLum * 1.05f, skyDesat) * skyDark;
-        skyHor[i] = lerpf(skyHor[i], horLum * 0.95f, skyDesat) * skyDark;
+        skyZen[i] = lerpf(skyZen[i], zenLum * 1.00f, skyDesat) * skyDark;
+        skyHor[i] = lerpf(skyHor[i], horLum * 0.96f, skyDesat) * skyDark;
     }
 
     float envSunEl = sy;
@@ -1457,12 +1483,59 @@ void OnRenderCameraEnd(void* lrcSelf, const void* renderObj, const CamExtract& p
     }
 }
 
+const BedrockHostApiV3* GetHostApiV3Cached() noexcept {
+    static std::atomic<const BedrockHostApiV3*> sCached{ nullptr };
+    static std::atomic<bool>                    sQueried{ false };
+    if (sQueried.load(std::memory_order_acquire)) {
+        return sCached.load(std::memory_order_acquire);
+    }
+    const BedrockHostApiV3* api = nullptr;
+    if (HMODULE hHost = ::GetModuleHandleW(L"BedrockInjector.dll")) {
+        if (auto fn = reinterpret_cast<PFN_BedrockInjector_QueryHostApiV3>(
+                ::GetProcAddress(hHost, "BedrockInjector_QueryHostApiV3"))) {
+            api = fn(BEDROCK_HOST_API_ABI_V3);
+            if (api != nullptr && (api->structSize < sizeof(BedrockHostApiV3) || api->abiVersion != BEDROCK_HOST_API_ABI_V3)) {
+                api = nullptr;
+            }
+        }
+    }
+    sCached.store(api, std::memory_order_release);
+    sQueried.store(true, std::memory_order_release);
+    return api;
+}
+
+uint32_t TryReadViewIsShadowPassSafe(const BedrockHostApiV3* hostV3, const void* renderObj) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(renderObj);
+    if (addr < 0x10000ull || addr >= 0x00007FFFFFFFFFFFull) return 0u;
+    const BedrockHostApiV1* v1 = (hostV3 != nullptr && hostV3->v2 != nullptr) ? hostV3->v2->v1 : nullptr;
+    uint32_t isShadow = 0u;
+    __try {
+        if (v1 != nullptr && v1->BeginSehProbe != nullptr) v1->BeginSehProbe();
+        isShadow = (*reinterpret_cast<const uint8_t*>(addr + 0x87u) != 0u) ? 1u : 0u;
+        if (v1 != nullptr && v1->EndSehProbe != nullptr) v1->EndSehProbe();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (v1 != nullptr && v1->EndSehProbe != nullptr) v1->EndSehProbe();
+        isShadow = 0u;
+    }
+    return isShadow;
+}
+
 void __fastcall DetourRenderCamera(void* self, void* actorCtx, const void* renderObj, void* ci) {
+    const BedrockHostApiV3* hostV3 = GetHostApiV3Cached();
+    const uint32_t isShadow = (hostV3 != nullptr && hostV3->NotifyShadowPassState != nullptr)
+        ? TryReadViewIsShadowPassSafe(hostV3, renderObj)
+        : 0u;
+    if (hostV3 != nullptr && hostV3->NotifyShadowPassState != nullptr) {
+        hostV3->NotifyShadowPassState(isShadow);
+    }
     CamExtract preCe{};
     bool hasPre = false;
     OnRenderCameraBegin(self, renderObj, preCe, hasPre);
     g_OrigRenderCamera(self, actorCtx, renderObj, ci);
     OnRenderCameraEnd(self, renderObj, preCe, hasPre);
+    if (hostV3 != nullptr && hostV3->NotifyShadowPassState != nullptr) {
+        hostV3->NotifyShadowPassState(0u);
+    }
 }
 
 bool InstallDetour(void* target, void* detour, void** orig, const char* name, void (*logFn)(const char*)) {

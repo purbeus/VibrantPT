@@ -59,7 +59,72 @@ void WriteCalibrationLine(const char* line) noexcept {
     }
 }
 
+namespace {
+thread_local ID3D12GraphicsCommandList* tl_FastCmdList   = nullptr;
+thread_local void*                      tl_FastCmdState  = nullptr;
+thread_local uint64_t                   tl_FastCmdEpoch  = 0ull;
+} // namespace
+
+D3D12Runtime::CommandListState& D3D12Runtime::GetCmdListStateFast(ID3D12GraphicsCommandList* cmdList) noexcept {
+    const uint64_t ep = mCmdListEpoch.load(std::memory_order_acquire);
+    if (tl_FastCmdEpoch == ep && tl_FastCmdList == cmdList && tl_FastCmdState != nullptr) {
+        return *static_cast<CommandListState*>(tl_FastCmdState);
+    }
+    auto& shard = GetCmdListShard(cmdList);
+    CommandListState* ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto& up = shard.map[cmdList];
+        if (!up) up = std::make_unique<CommandListState>();
+        ptr = up.get();
+    }
+    tl_FastCmdList  = cmdList;
+    tl_FastCmdState = ptr;
+    tl_FastCmdEpoch = ep;
+    return *ptr;
+}
+
+D3D12Runtime::CommandListState* D3D12Runtime::FindCmdListStateFast(ID3D12GraphicsCommandList* cmdList) noexcept {
+    const uint64_t ep = mCmdListEpoch.load(std::memory_order_acquire);
+    if (tl_FastCmdEpoch == ep && tl_FastCmdList == cmdList && tl_FastCmdState != nullptr) {
+        return static_cast<CommandListState*>(tl_FastCmdState);
+    }
+    auto& shard = GetCmdListShard(cmdList);
+    CommandListState* ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        auto it = shard.map.find(cmdList);
+        if (it != shard.map.end() && it->second) ptr = it->second.get();
+    }
+    if (ptr != nullptr) {
+        tl_FastCmdList  = cmdList;
+        tl_FastCmdState = ptr;
+        tl_FastCmdEpoch = ep;
+    }
+    return ptr;
+}
+
+void D3D12Runtime::ResetCmdListStateFast(ID3D12GraphicsCommandList* cmdList) noexcept {
+    auto& st = GetCmdListStateFast(cmdList);
+    st.descriptorHeapCount  = 0u;
+    st.cbvSrvUavHeap        = nullptr;
+    st.graphicsRootSig      = nullptr;
+    st.pipelineState        = nullptr;
+    st.ibValid              = false;
+    st.vbValidMask          = 0u;
+    st.origStencilRef       = 0u;
+    st.stencilRefOverridden = false;
+    std::memset(st.rootCbvs, 0, sizeof(st.rootCbvs));
+    std::memset(st.rootTables, 0, sizeof(st.rootTables));
+    if (!st.graphicsRootTables.empty()) st.graphicsRootTables.clear();
+    if (!st.graphicsRootCbvs.empty())   st.graphicsRootCbvs.clear();
+}
+
 void D3D12Runtime::ClearAllCmdListShards() noexcept {
+    mCmdListEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    tl_FastCmdList  = nullptr;
+    tl_FastCmdState = nullptr;
+    tl_FastCmdEpoch = 0ull;
     for (auto& shard : mCmdListShards) {
         std::lock_guard<std::mutex> slock(shard.mutex);
         shard.map.clear();

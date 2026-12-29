@@ -407,7 +407,7 @@ void RenderDragonFrontend::InitializeOnce() noexcept {
     }
 }
 
-RenderDragonFrontend::CmdSkipEntry* RenderDragonFrontend::FindOrInsertCmdEntry(ID3D12GraphicsCommandList* cmdList) noexcept {
+RenderDragonFrontend::CmdSkipEntry* RenderDragonFrontend::FindOrInsertCmdEntry(ID3D12GraphicsCommandList* cmdList) const noexcept {
     const uintptr_t key = reinterpret_cast<uintptr_t>(cmdList);
     if (key == 0u) return nullptr;
     const uint32_t base = HashPtr(key) & kCmdSkipTableMask;
@@ -444,6 +444,8 @@ void RenderDragonFrontend::ClearCmdSkipTable() noexcept {
         slot.omSkip.store(0u, std::memory_order_relaxed);
         slot.psoSkip.store(0u, std::memory_order_relaxed);
         slot.isOpaqueMrt.store(0u, std::memory_order_relaxed);
+        slot.hasBarrierOrDispatch.store(0u, std::memory_order_relaxed);
+        slot.isMeshFallback.store(0u, std::memory_order_relaxed);
         slot.origPso.store(0u, std::memory_order_relaxed);
         slot.cmdPtr.store(0u, std::memory_order_release);
     }
@@ -840,6 +842,7 @@ void RenderDragonFrontend::OnCommandListReset(ID3D12GraphicsCommandList* cmdList
         e->omSkip.store(0u, std::memory_order_relaxed);
         e->psoSkip.store(0u, std::memory_order_relaxed);
         e->isOpaqueMrt.store(0u, std::memory_order_relaxed); e->hasBarrierOrDispatch.store(0u, std::memory_order_relaxed);
+        e->isMeshFallback.store(0u, std::memory_order_relaxed);
         e->origPso.store(0u, std::memory_order_relaxed);
     }
 }
@@ -889,6 +892,21 @@ void RenderDragonFrontend::OnSetPipelineState(ID3D12GraphicsCommandList* cmdList
     }
 }
 
+const RenderDragonFrontend::CachedResDesc& RenderDragonFrontend::GetCachedResDescLocked(ID3D12Resource* res) const noexcept {
+    static const CachedResDesc kEmpty{};
+    if (res == nullptr) return kEmpty;
+    auto it = mResDescCache.find(res);
+    if (it != mResDescCache.end()) return it->second;
+    const D3D12_RESOURCE_DESC d = res->GetDesc();
+    CachedResDesc c{};
+    c.width            = d.Width;
+    c.height           = d.Height;
+    c.depthOrArraySize = d.DepthOrArraySize;
+    c.format           = d.Format;
+    auto [ins, _] = mResDescCache.emplace(res, c);
+    return ins->second;
+}
+
 void RenderDragonFrontend::OnOMSetRenderTargets(
     ID3D12GraphicsCommandList* cmdList,
     uint32_t                   numRTVs,
@@ -907,9 +925,9 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
     bool isShadowDsv = false;
     if (cmdList != nullptr) {
         if (numRTVs == 0u && dsv != nullptr) {
-            const D3D12_RESOURCE_DESC dd = dsv->GetDesc();
-            isShadowDsv = (dd.Width >= 1024u && dd.Height >= 1024u &&
-                (dd.Format == DXGI_FORMAT_R16_TYPELESS || dd.Format == DXGI_FORMAT_D16_UNORM));
+            const CachedResDesc& dd = GetCachedResDescLocked(dsv);
+            isShadowDsv = (dd.width >= 1024u && dd.height >= 1024u &&
+                (dd.format == DXGI_FORMAT_R16_TYPELESS || dd.format == DXGI_FORMAT_D16_UNORM));
             if (isShadowDsv) {
                 if (mDisqualifiedShadowCmdLists.find(cmdList) == mDisqualifiedShadowCmdLists.end()) {
                     mShadowCandidateCmdLists.insert(cmdList);
@@ -934,7 +952,7 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
             }
         } else if (mSkipVvActive.load(std::memory_order_relaxed) && !firstRtvIsBackbuffer && numRTVs >= 1u && rtvs != nullptr) {
             const bool isGbufMrt = (numRTVs == 3u && rtvs[0] != nullptr &&
-                                    rtvs[0]->GetDesc().Format == DXGI_FORMAT_R16G16B16A16_UINT);
+                                    GetCachedResDescLocked(rtvs[0]).format == DXGI_FORMAT_R16G16B16A16_UINT);
             if (!isGbufMrt) {
                 const bool fwdActive = mForwardSpliceActive.load(std::memory_order_relaxed);
                 const bool isForwardGeomPass = fwdActive && (dsv != nullptr) && (rtvs[0] == mTargets.deferredHdr);
@@ -944,8 +962,8 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                 for (uint32_t ri = 0u; ri < numRTVs; ++ri) {
                     ID3D12Resource* r = rtvs[ri];
                     if (r == nullptr) { allDeadVv = false; continue; }
-                    const D3D12_RESOURCE_DESC rd = r->GetDesc();
-                    const bool isSquareProbe = ((rd.Width == rd.Height && rd.Width <= 256u) || (rd.DepthOrArraySize >= 6u));
+                    const CachedResDesc& rd = GetCachedResDescLocked(r);
+                    const bool isSquareProbe = ((rd.width == rd.height && rd.width <= 256u) || (rd.depthOrArraySize >= 6u));
                     if (isSquareProbe) {
                         // Spare square/cubemap SkyProbe & IBL targets (128x128), while reclaiming 240x135 R16G16F & bloom mips!
                         hasSmallProbeRt = true;
@@ -964,11 +982,11 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                         (!fwdActive && r == mTargets.deferredHdr) ||
                         (!fwdActive && r == mTargets.linearDepthR32) ||
                         (r == mTargets.preHudLdr && dsv == nullptr) ||
-                        (rd.Format == DXGI_FORMAT_R11G11B10_FLOAT && r != mTargets.deferredHdr) ||
-                        (rd.Format == DXGI_FORMAT_R16_FLOAT) ||
-                        (rd.Format == DXGI_FORMAT_R16G16_FLOAT) ||
-                        (rd.Format == DXGI_FORMAT_R16G16B16A16_UNORM) ||
-                        (rd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && dsv == nullptr);
+                        (rd.format == DXGI_FORMAT_R11G11B10_FLOAT && r != mTargets.deferredHdr) ||
+                        (rd.format == DXGI_FORMAT_R16_FLOAT) ||
+                        (rd.format == DXGI_FORMAT_R16G16_FLOAT) ||
+                        (rd.format == DXGI_FORMAT_R16G16B16A16_UNORM) ||
+                        (rd.format == DXGI_FORMAT_R16G16B16A16_FLOAT && dsv == nullptr);
                     if (!isDeadTarget) {
                         allDeadVv = false;
                     }
@@ -999,10 +1017,10 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                     allDeadVvTargets = false;
                     break;
                 }
-                const D3D12_RESOURCE_DESC rd = r->GetDesc();
+                const CachedResDesc& rd = GetCachedResDescLocked(r);
                 const bool isVvHdrOrBloom = (r == mTargets.deferredHdr || r == mTargets.linearDepthR32 ||
-                                             rd.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
-                                             rd.Format == DXGI_FORMAT_R16_FLOAT);
+                                             rd.format == DXGI_FORMAT_R11G11B10_FLOAT ||
+                                             rd.format == DXGI_FORMAT_R16_FLOAT);
                 if (!isVvHdrOrBloom) {
                     allDeadVvTargets = false;
                     break;
@@ -1031,17 +1049,17 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
 
     // 1. w39k-1: Resolution-independent 3-RT Vibrant Visuals G-buffer lock (works at any Bedrock resolution scale!).
     if (numRTVs == 3u && rtvs[0] != nullptr && rtvs[1] != nullptr && rtvs[2] != nullptr && dsv != nullptr) {
-        const D3D12_RESOURCE_DESC d0 = rtvs[0]->GetDesc();
-        const D3D12_RESOURCE_DESC d1 = rtvs[1]->GetDesc();
-        const D3D12_RESOURCE_DESC d2 = rtvs[2]->GetDesc();
-        if (d0.Width >= 320u && d0.Height >= 180u &&
-            d1.Width == d0.Width && d1.Height == d0.Height &&
-            d2.Width == d0.Width && d2.Height == d0.Height &&
-            d0.Format == DXGI_FORMAT_R16G16B16A16_UINT &&
-            d1.Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
-            d2.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-            const uint32_t gW = static_cast<uint32_t>(d0.Width);
-            const uint32_t gH = d0.Height;
+        const CachedResDesc& d0 = GetCachedResDescLocked(rtvs[0]);
+        const CachedResDesc& d1 = GetCachedResDescLocked(rtvs[1]);
+        const CachedResDesc& d2 = GetCachedResDescLocked(rtvs[2]);
+        if (d0.width >= 320u && d0.height >= 180u &&
+            d1.width == d0.width && d1.height == d0.height &&
+            d2.width == d0.width && d2.height == d0.height &&
+            d0.format == DXGI_FORMAT_R16G16B16A16_UINT &&
+            d1.format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+            d2.format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            const uint32_t gW = static_cast<uint32_t>(d0.width);
+            const uint32_t gH = d0.height;
             if (mTargets.width != 0u && (mTargets.width != gW || mTargets.height != gH)) {
                 // w49/w77: Full per-frame target/latch reset on resolution change so all MRTs + forward/hand
                 // latches re-lock cleanly at the new size in the very same frame without stale pointers.
@@ -1076,8 +1094,8 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
             mAtomGbuf1.store(rtvs[1], std::memory_order_relaxed);
             mTargets.width       = gW;
             mTargets.height      = gH;
-            const D3D12_RESOURCE_DESC dsvDesc = dsv->GetDesc();
-            const bool dsvMatchesGbuf = (dsvDesc.Width == gW && dsvDesc.Height == gH);
+            const CachedResDesc& dsvDesc = GetCachedResDescLocked(dsv);
+            const bool dsvMatchesGbuf = (dsvDesc.width == gW && dsvDesc.height == gH);
             if (!mDepthRolesLockedByBarrier && dsvMatchesGbuf) {
                 if (!mOpaqueDsvLockedThisFrame) {
                     mTargets.opaqueDepth      = dsv;
@@ -1357,8 +1375,10 @@ bool RenderDragonFrontend::IsCommandListActorPrepassOnOpaque(ID3D12GraphicsComma
 
 bool RenderDragonFrontend::IsCommandListMeshFallbackPrepass(ID3D12GraphicsCommandList* cmdList) const noexcept {
     if (!mEnabled || cmdList == nullptr) return false;
-    std::lock_guard<std::mutex> lock(mMutex);
-    return mMeshFallbackCmdLists.find(cmdList) != mMeshFallbackCmdLists.end();
+    if (const auto* e = FindCmdEntry(cmdList)) {
+        return e->isMeshFallback.load(std::memory_order_relaxed) != 0u;
+    }
+    return false;
 }
 
 bool RenderDragonFrontend::IsCommandListSelectionOutline(ID3D12GraphicsCommandList* cmdList) const noexcept {
@@ -1498,8 +1518,9 @@ ID3D12PipelineState* RenderDragonFrontend::ResolveCompanionPso(
         ++tl_CompCur;
     }
     if (mask == 0x80u && cmdList != nullptr) {
-        std::lock_guard<std::mutex> lk(mMutex);
-        mMeshFallbackCmdLists.insert(cmdList);
+        if (auto* e = FindOrInsertCmdEntry(cmdList)) {
+            e->isMeshFallback.store(1u, std::memory_order_relaxed);
+        }
     }
     if (outNeedsStencilRefFF != nullptr) *outNeedsStencilRefFF = refFF;
     return comp;
@@ -1674,6 +1695,7 @@ void RenderDragonFrontend::OnBeforeResize() noexcept {
     mDepthRolesLockedByBarrier = false;
     mPostRtLogCount            = 0u;
     mLoggedPostRtKeys.clear();
+    mResDescCache.clear();
     mLoggedDispatchShapes.clear();
     mLoggedDispatchShapeCount.store(0u, std::memory_order_relaxed);
     mGbufDoneCmdLists.clear();

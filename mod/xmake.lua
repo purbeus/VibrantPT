@@ -101,6 +101,15 @@ rule("vibrantpt.dxil")
             { "rd_neutral_exposure.hlsl",        "CSNeutralExposure", "cs_6_5", "RdNeutralExposureDXIL.h",           "kRdNeutralExposureDXIL" },
             { "post_aa.hlsl",                    "CSPostAA",          "cs_6_5", "PostAaDXIL.h",                      "kPostAaDXIL" },
             { "rd_selection_outline_ps.hlsl",    "main",              "ps_6_3", "RdSelectionOutlinePsDXIL.h",        "kRdSelectionOutlinePsDXIL" },
+            -- Phase 5: GPU-Driven Terrain + Actor G-Buffer + Reverse-Z Depth Blit
+            { "terrain_cull.hlsl",               "CSCullChunks",      "cs_6_5", "TerrainCullDXIL.h",                 "kTerrainCullDXIL" },
+            { "terrain_cull.hlsl",               "CSBuildHiZ",        "cs_6_5", "TerrainHiZDXIL.h",                  "kTerrainHiZDXIL" },
+            { "terrain_render.hlsl",             "VSTerrain",         "vs_6_5", "TerrainRenderVSDXIL.h",             "kTerrainRenderVSDXIL" },
+            { "terrain_render.hlsl",             "PSTerrain",         "ps_6_5", "TerrainRenderPSDXIL.h",             "kTerrainRenderPSDXIL" },
+            { "terrain_render.hlsl",             "VSActorGBuffer",    "vs_6_5", "ActorGbufVSDXIL.h",                 "kActorGbufVSDXIL" },
+            { "terrain_render.hlsl",             "PSActorGBuffer",    "ps_6_5", "ActorGbufPSDXIL.h",                 "kActorGbufPSDXIL" },
+            { "terrain_depth_blit.hlsl",         "VSMain",            "vs_6_0", "TerrainDepthBlitVSDXIL.h",          "kTerrainDepthBlitVSDXIL" },
+            { "terrain_depth_blit.hlsl",         "PSMain",            "ps_6_0", "TerrainDepthBlitPSDXIL.h",          "kTerrainDepthBlitPSDXIL" },
         }
 
         local compiled = 0

@@ -702,17 +702,22 @@ float3 EvaluateSkyNoCloudsEx(float3 rayDir, float skySteps, float sunsetWarmth) 
     float nightF = saturate((-sunEl - 0.02) / 0.14);
     float twilight = saturate(1.0 - abs(sunEl - 0.03) / 0.20) * smoothstep(-0.15, -0.02, sunEl) * (1.0 - 0.60 * rain);
 
-    // Richly saturated Revox day sky modulated by biome zenith/horizon tints
+    // v2 Phase 1B: Smooth vibrantpt_core (skySteps < 1.0) preserves Mojang's exact retail atmospherics.json zenith/horizon colors
+    // with subtle biome tint modulation; DitherTracer / stylized packs (skySteps >= 3.0) retain saturated Revox tinting.
     float  dayFactor   = saturate(sunEl * 2.5 + 0.35);
-    float3 zenithCol   = g_SkyZenith.rgb * float3(0.92, 1.02, 1.18);
-    float3 horizCol    = lerp(g_SkyHorizon.rgb * float3(1.08, 1.04, 1.06), float3(1.38, 0.86, 0.50) * sunsetWarmth, invNoon * (0.45 + 0.35 * VdotSM1) * (1.0 - 0.70 * rain));
+    bool   isVvCoreSky = (skySteps < 1.0);
+    float3 zenithCol   = isVvCoreSky ? g_SkyZenith.rgb : (g_SkyZenith.rgb * float3(0.92, 1.02, 1.18));
+    float3 horizCol    = lerp(isVvCoreSky ? g_SkyHorizon.rgb : (g_SkyHorizon.rgb * float3(1.08, 1.04, 1.06)),
+                              float3(1.38, 0.86, 0.50) * sunsetWarmth,
+                              invNoon * (isVvCoreSky ? (0.28 + 0.25 * VdotSM1) : (0.45 + 0.35 * VdotSM1)) * (1.0 - 0.70 * rain));
     float  zLuma       = dot(zenithCol, float3(0.2126, 0.7152, 0.0722));
     float  hLuma       = dot(horizCol,  float3(0.2126, 0.7152, 0.0722));
     float3 blueTinge   = float3(0.32, 0.54, 1.00);
-    float3 biomeZenCol = lerp(bZenTint, blueTinge, 0.15) * max(zLuma * 1.45, 0.18);
-    float3 biomeHorCol = bHorTint * max(hLuma * 1.15, 0.12);
-    zenithCol          = lerp(zenithCol, biomeZenCol, 0.85 * dayFactor);
-    horizCol           = lerp(horizCol,  biomeHorCol, 0.85 * dayFactor);
+    float3 biomeZenCol = lerp(bZenTint, blueTinge, 0.15) * max(zLuma * (isVvCoreSky ? 1.10 : 1.45), 0.18);
+    float3 biomeHorCol = bHorTint * max(hLuma * (isVvCoreSky ? 1.02 : 1.15), 0.12);
+    float  biomeMixW   = (isVvCoreSky ? 0.35 : 0.85) * dayFactor;
+    zenithCol          = lerp(zenithCol, biomeZenCol, biomeMixW);
+    horizCol           = lerp(horizCol,  biomeHorCol, biomeMixW);
     float3 dayZen      = zenithCol;
     float3 dayMid      = lerp(zenithCol * 1.18, horizCol * 0.98, 0.52);
     float3 dayHor      = horizCol;

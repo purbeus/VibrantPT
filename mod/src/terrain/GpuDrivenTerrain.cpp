@@ -1,0 +1,1616 @@
+#include "terrain/GpuDrivenTerrain.h"
+#include "core/AsyncLogger.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#if __has_include("dxr/TerrainCullDXIL.h")
+#include "dxr/TerrainCullDXIL.h"
+#define VPT_HAS_TERRAIN_CULL_DXIL 1
+#else
+#define VPT_HAS_TERRAIN_CULL_DXIL 0
+#endif
+
+#if __has_include("dxr/TerrainHiZDXIL.h")
+#include "dxr/TerrainHiZDXIL.h"
+#define VPT_HAS_TERRAIN_HIZ_DXIL 1
+#else
+#define VPT_HAS_TERRAIN_HIZ_DXIL 0
+#endif
+
+#if __has_include("dxr/TerrainRenderVSDXIL.h")
+#include "dxr/TerrainRenderVSDXIL.h"
+#define VPT_HAS_TERRAIN_RENDER_VS_DXIL 1
+#else
+#define VPT_HAS_TERRAIN_RENDER_VS_DXIL 0
+#endif
+
+#if __has_include("dxr/TerrainRenderPSDXIL.h")
+#include "dxr/TerrainRenderPSDXIL.h"
+#define VPT_HAS_TERRAIN_RENDER_PS_DXIL 1
+#else
+#define VPT_HAS_TERRAIN_RENDER_PS_DXIL 0
+#endif
+
+#if __has_include("dxr/TerrainDepthBlitVSDXIL.h")
+#include "dxr/TerrainDepthBlitVSDXIL.h"
+#define VPT_HAS_TERRAIN_DEPTH_BLIT_VS_DXIL 1
+#else
+#define VPT_HAS_TERRAIN_DEPTH_BLIT_VS_DXIL 0
+#endif
+
+#if __has_include("dxr/TerrainDepthBlitPSDXIL.h")
+#include "dxr/TerrainDepthBlitPSDXIL.h"
+#define VPT_HAS_TERRAIN_DEPTH_BLIT_PS_DXIL 1
+#else
+#define VPT_HAS_TERRAIN_DEPTH_BLIT_PS_DXIL 0
+#endif
+
+namespace vibrantpt::terrain {
+
+namespace {
+
+bool CreateBufferResource(
+    ID3D12Device*                           device,
+    uint64_t                                sizeBytes,
+    D3D12_HEAP_TYPE                         heapType,
+    D3D12_RESOURCE_FLAGS                    flags,
+    D3D12_RESOURCE_STATES                   initState,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outRes
+) noexcept {
+    if (device == nullptr || sizeBytes == 0ull) return false;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = heapType;
+
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width            = sizeBytes;
+    rd.Height           = 1u;
+    rd.DepthOrArraySize = 1u;
+    rd.MipLevels        = 1u;
+    rd.SampleDesc.Count = 1u;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rd.Flags            = flags;
+
+    return SUCCEEDED(device->CreateCommittedResource(
+        &hp, D3D12_HEAP_FLAG_NONE, &rd, initState, nullptr,
+        IID_PPV_ARGS(outRes.ReleaseAndGetAddressOf())
+    ));
+}
+
+DXGI_FORMAT ResolveDepthSrvFormat(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_FLOAT:
+        return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    default:
+        return DXGI_FORMAT_R32_FLOAT;
+    }
+}
+
+void TransitionResource(
+    ID3D12GraphicsCommandList* cmdList,
+    ID3D12Resource*            res,
+    D3D12_RESOURCE_STATES      beforeState,
+    D3D12_RESOURCE_STATES      afterState,
+    UINT                       subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+) noexcept {
+    if (cmdList == nullptr || res == nullptr || beforeState == afterState) {
+        return;
+    }
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource   = res;
+    b.Transition.Subresource = subresource;
+    b.Transition.StateBefore = beforeState;
+    b.Transition.StateAfter  = afterState;
+    cmdList->ResourceBarrier(1u, &b);
+}
+
+D3D12_SHADER_BYTECODE PickBytecode(
+    const D3D12_SHADER_BYTECODE* overrideBc,
+    const void*                  fallbackData,
+    size_t                       fallbackBytes
+) noexcept {
+    if (overrideBc != nullptr && overrideBc->pShaderBytecode != nullptr && overrideBc->BytecodeLength > 0u) {
+        return *overrideBc;
+    }
+    return D3D12_SHADER_BYTECODE{ fallbackData, fallbackBytes };
+}
+
+} // namespace
+
+// ============================================================================
+// QuadRangeAllocator
+// ============================================================================
+void GpuDrivenTerrain::QuadRangeAllocator::Reset(uint32_t totalQuads) noexcept {
+    mCapacityQuads = totalQuads;
+    mUsedQuads     = 0u;
+    mFreeRanges.clear();
+    if (totalQuads > 0u) {
+        mFreeRanges.push_back(QuadRange{ 0u, totalQuads });
+    }
+}
+
+GpuDrivenTerrain::QuadRange GpuDrivenTerrain::QuadRangeAllocator::Allocate(uint32_t quadCount) noexcept {
+    if (quadCount == 0u || quadCount > mCapacityQuads) {
+        return {};
+    }
+    for (size_t i = 0u; i < mFreeRanges.size(); ++i) {
+        QuadRange& blk = mFreeRanges[i];
+        if (blk.countQuads >= quadCount) {
+            const uint32_t allocOffset = blk.offsetQuads;
+            if (blk.countQuads == quadCount) {
+                mFreeRanges.erase(mFreeRanges.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                blk.offsetQuads += quadCount;
+                blk.countQuads  -= quadCount;
+            }
+            mUsedQuads += quadCount;
+            return QuadRange{ allocOffset, quadCount };
+        }
+    }
+    return {};
+}
+
+void GpuDrivenTerrain::QuadRangeAllocator::Free(QuadRange range) noexcept {
+    if (!range.Valid()) {
+        return;
+    }
+    mUsedQuads = (mUsedQuads >= range.countQuads) ? (mUsedQuads - range.countQuads) : 0u;
+
+    auto it = mFreeRanges.begin();
+    while (it != mFreeRanges.end() && it->offsetQuads < range.offsetQuads) {
+        ++it;
+    }
+    it = mFreeRanges.insert(it, range);
+
+    // Coalesce with next block
+    if (it + 1 != mFreeRanges.end()) {
+        auto nextIt = it + 1;
+        if (it->offsetQuads + it->countQuads == nextIt->offsetQuads) {
+            it->countQuads += nextIt->countQuads;
+            mFreeRanges.erase(nextIt);
+        }
+    }
+    // Coalesce with previous block
+    if (it != mFreeRanges.begin()) {
+        auto prevIt = it - 1;
+        if (prevIt->offsetQuads + prevIt->countQuads == it->offsetQuads) {
+            prevIt->countQuads += it->countQuads;
+            mFreeRanges.erase(it);
+        }
+    }
+}
+
+// ============================================================================
+// Matrix & Frustum Helpers
+// ============================================================================
+void GpuDrivenTerrain::ConvertToReverseZViewProj(
+    const float srcRowMajor[16],
+    bool        srcAlreadyReverseZ,
+    float       dstRowMajor[16]
+) noexcept {
+    std::memcpy(dstRowMajor, srcRowMajor, sizeof(float) * 16u);
+    if (!srcAlreadyReverseZ) {
+        // Exact algebraic identity for D3D [0,1] perspective: z_rev = w - z_std
+        dstRowMajor[2]  = srcRowMajor[3]  - srcRowMajor[2];
+        dstRowMajor[6]  = srcRowMajor[7]  - srcRowMajor[6];
+        dstRowMajor[10] = srcRowMajor[11] - srcRowMajor[10];
+        dstRowMajor[14] = srcRowMajor[15] - srcRowMajor[14];
+    }
+}
+
+void GpuDrivenTerrain::ExtractReverseZFrustumPlanes(
+    const float m[16],
+    float       outPlanes[6][4]
+) noexcept {
+    // Row-major clip = p * M => clip.c = p.x*m[0+c] + p.y*m[4+c] + p.z*m[8+c] + m[12+c]
+    auto setNorm = [&](uint32_t idx, float a, float b, float c, float d) {
+        const float len = std::sqrt(a * a + b * b + c * c);
+        const float inv = (len > 1e-6f) ? (1.0f / len) : 1.0f;
+        outPlanes[idx][0] = a * inv;
+        outPlanes[idx][1] = b * inv;
+        outPlanes[idx][2] = c * inv;
+        outPlanes[idx][3] = d * inv;
+    };
+
+    // Left:   w + x >= 0
+    setNorm(0u, m[3] + m[0], m[7] + m[4], m[11] + m[8], m[15] + m[12]);
+    // Right:  w - x >= 0
+    setNorm(1u, m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]);
+    // Bottom: w + y >= 0
+    setNorm(2u, m[3] + m[1], m[7] + m[5], m[11] + m[9], m[15] + m[13]);
+    // Top:    w - y >= 0
+    setNorm(3u, m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]);
+    // Far (Reverse-Z: z >= 0)
+    setNorm(4u, m[2], m[6], m[10], m[14]);
+    // Near (Reverse-Z: w - z >= 0)
+    setNorm(5u, m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]);
+}
+
+// ============================================================================
+// Lifecycle & Resource Setup
+// ============================================================================
+bool GpuDrivenTerrain::Initialize(
+    ID3D12Device*                 device,
+    const GpuDrivenTerrainConfig& config,
+    const TerrainShaderBytecodes* bytecodes
+) noexcept {
+    if (device == nullptr || config.maxQuads == 0u || config.maxSubchunkSlots == 0u) {
+        return false;
+    }
+    if (mInitialized && mDevice.Get() == device) {
+        return true;
+    }
+
+    Shutdown();
+    mDevice = device;
+    mConfig = config;
+
+    if (!CreateCoreBuffers() ||
+        !CreateCommandSignature() ||
+        !CreateDescriptorHeaps() ||
+        !CreateRootSignaturesAndPsos(bytecodes)) {
+        Shutdown();
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mAllocMutex);
+        mQuadAllocator.Reset(mConfig.maxQuads);
+        mSubchunkMap.clear();
+        mCustomFallbackSet.clear();
+        mFreeSlots.clear();
+        mPendingUploads.clear();
+        mRetiredQuads.clear();
+        mRetiredSlots.clear();
+        mSlotHighWater = 0u;
+    }
+
+    mInitialized = true;
+    return true;
+}
+
+void GpuDrivenTerrain::Shutdown() noexcept {
+    mInitialized = false;
+    ReleaseHiZResources();
+
+    if (mStagingBuf && mMappedStaging != nullptr) {
+        mStagingBuf->Unmap(0u, nullptr);
+        mMappedStaging = nullptr;
+    }
+    if (mCullCbUpload && mMappedCullCb != nullptr) {
+        mCullCbUpload->Unmap(0u, nullptr);
+        mMappedCullCb = nullptr;
+    }
+    if (mFrameCbUpload && mMappedFrameCb != nullptr) {
+        mFrameCbUpload->Unmap(0u, nullptr);
+        mMappedFrameCb = nullptr;
+    }
+
+    mBlitDsvHeap.Reset();
+    mSrvUavHeap.Reset();
+    mFrameCbUpload.Reset();
+    mCullCbUpload.Reset();
+    mStagingBuf.Reset();
+    mZeroCounterUpload.Reset();
+    mIndirectCountBuf.Reset();
+    mIndirectArgsBuf.Reset();
+    mSubchunkDescBuf.Reset();
+    mQuadArenaBuf.Reset();
+
+    mCommandSignature.Reset();
+    mDepthBlitPso.Reset();
+    mDepthBlitRootSig.Reset();
+    mTerrainPso.Reset();
+    mTerrainRootSig.Reset();
+    mHiZPso.Reset();
+    mHiZRootSig.Reset();
+    mCullPso.Reset();
+    mCullRootSig.Reset();
+    mDevice.Reset();
+
+    std::lock_guard<std::mutex> lk(mAllocMutex);
+    mSubchunkMap.clear();
+    mCustomFallbackSet.clear();
+    mFreeSlots.clear();
+    mPendingUploads.clear();
+    mRetiredQuads.clear();
+    mRetiredSlots.clear();
+    mQuadAllocator.Reset(0u);
+    mSlotHighWater = 0u;
+}
+
+bool GpuDrivenTerrain::CreateCoreBuffers() noexcept {
+    const uint64_t arenaBytes    = static_cast<uint64_t>(mConfig.maxQuads) * sizeof(TerrainQuad);
+    const uint64_t descBytes     = static_cast<uint64_t>(mConfig.maxSubchunkSlots) * sizeof(SubchunkGpuDesc);
+    const uint64_t indirectBytes = static_cast<uint64_t>(mConfig.maxSubchunkSlots) * sizeof(D3D12_DRAW_ARGUMENTS);
+    const uint64_t stagingBytes  = (std::max)(static_cast<uint64_t>(mConfig.stagingRingBytes), 1024ull * 1024ull);
+
+    if (!CreateBufferResource(mDevice.Get(), arenaBytes, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mQuadArenaBuf)) {
+        return false;
+    }
+    if (!CreateBufferResource(mDevice.Get(), descBytes, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSubchunkDescBuf)) {
+        return false;
+    }
+    if (!CreateBufferResource(mDevice.Get(), indirectBytes, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, mIndirectArgsBuf)) {
+        return false;
+    }
+    if (!CreateBufferResource(mDevice.Get(), 4096ull, D3D12_HEAP_TYPE_DEFAULT,
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, mIndirectCountBuf)) {
+        return false;
+    }
+    if (!CreateBufferResource(mDevice.Get(), 256ull, D3D12_HEAP_TYPE_UPLOAD,
+                              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, mZeroCounterUpload)) {
+        return false;
+    }
+    {
+        void* zPtr = nullptr;
+        D3D12_RANGE r{ 0u, 0u };
+        if (FAILED(mZeroCounterUpload->Map(0u, &r, &zPtr))) return false;
+        std::memset(zPtr, 0, 256u);
+        mZeroCounterUpload->Unmap(0u, nullptr);
+    }
+
+    if (!CreateBufferResource(mDevice.Get(), stagingBytes, D3D12_HEAP_TYPE_UPLOAD,
+                              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, mStagingBuf)) {
+        return false;
+    }
+    if (!CreateBufferResource(mDevice.Get(), static_cast<uint64_t>(kFrameSlots) * kCullCbSlotBytes, D3D12_HEAP_TYPE_UPLOAD,
+                              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, mCullCbUpload)) {
+        return false;
+    }
+    if (!CreateBufferResource(mDevice.Get(), static_cast<uint64_t>(kFrameSlots) * kFrameCbSlotBytes, D3D12_HEAP_TYPE_UPLOAD,
+                              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, mFrameCbUpload)) {
+        return false;
+    }
+
+    D3D12_RANGE readNone{ 0u, 0u };
+    if (FAILED(mStagingBuf->Map(0u, &readNone, reinterpret_cast<void**>(&mMappedStaging)))) return false;
+    if (FAILED(mCullCbUpload->Map(0u, &readNone, reinterpret_cast<void**>(&mMappedCullCb)))) return false;
+    if (FAILED(mFrameCbUpload->Map(0u, &readNone, reinterpret_cast<void**>(&mMappedFrameCb)))) return false;
+
+    mIndirectArgsState  = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    mIndirectCountState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    return true;
+}
+
+bool GpuDrivenTerrain::CreateCommandSignature() noexcept {
+    D3D12_INDIRECT_ARGUMENT_DESC argDesc{};
+    argDesc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+
+    D3D12_COMMAND_SIGNATURE_DESC sigDesc{};
+    sigDesc.ByteStride       = sizeof(D3D12_DRAW_ARGUMENTS);
+    sigDesc.NumArgumentDescs = 1u;
+    sigDesc.pArgumentDescs   = &argDesc;
+    sigDesc.NodeMask         = 0u;
+
+    return SUCCEEDED(mDevice->CreateCommandSignature(
+        &sigDesc, nullptr, IID_PPV_ARGS(mCommandSignature.ReleaseAndGetAddressOf())
+    ));
+}
+
+bool GpuDrivenTerrain::CreateDescriptorHeaps() noexcept {
+    D3D12_DESCRIPTOR_HEAP_DESC srvDesc{};
+    srvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srvDesc.NumDescriptors = kFrameSlots * kDescriptorsPerSlot;
+    srvDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(mDevice->CreateDescriptorHeap(&srvDesc, IID_PPV_ARGS(mSrvUavHeap.ReleaseAndGetAddressOf())))) {
+        return false;
+    }
+    mSrvUavIncSize = mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    D3D12_DESCRIPTOR_HEAP_DESC dsvDesc{};
+    dsvDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dsvDesc.NumDescriptors = kFrameSlots;
+    dsvDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    if (FAILED(mDevice->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(mBlitDsvHeap.ReleaseAndGetAddressOf())))) {
+        return false;
+    }
+    mDsvIncSize = mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+    return true;
+}
+
+bool GpuDrivenTerrain::CreateRootSignaturesAndPsos(const TerrainShaderBytecodes* bytecodes) noexcept {
+    // 1. CSCullChunks Root Signature: b0 (Root CBV), table(t0..t1), table(u0)
+    {
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors                    = 2u;
+        srvRange.BaseShaderRegister                = 0u;
+        srvRange.RegisterSpace                     = 0u;
+        srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_DESCRIPTOR_RANGE uavRange{};
+        uavRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors                    = 1u;
+        uavRange.BaseShaderRegister                = 0u;
+        uavRange.RegisterSpace                     = 0u;
+        uavRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[3]{};
+        params[0].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor.ShaderRegister = 0u;
+        params[0].Descriptor.RegisterSpace  = 0u;
+        params[0].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1u;
+        params[1].DescriptorTable.pDescriptorRanges   = &srvRange;
+        params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[2].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable.NumDescriptorRanges = 1u;
+        params[2].DescriptorTable.pDescriptorRanges   = &uavRange;
+        params[2].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+        rsDesc.NumParameters = 3u;
+        rsDesc.pParameters   = params;
+
+        Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
+        if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err))) return false;
+        if (FAILED(mDevice->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&mCullRootSig)))) return false;
+
+        const void* defData  = nullptr;
+        size_t      defBytes = 0u;
+#if VPT_HAS_TERRAIN_CULL_DXIL
+        defData  = kTerrainCullDXIL;
+        defBytes = sizeof(kTerrainCullDXIL);
+#endif
+        const D3D12_SHADER_BYTECODE cs = PickBytecode(bytecodes ? &bytecodes->cullCs : nullptr, defData, defBytes);
+        if (cs.pShaderBytecode != nullptr && cs.BytecodeLength > 0u) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+            pso.pRootSignature = mCullRootSig.Get();
+            pso.CS             = cs;
+            if (FAILED(mDevice->CreateComputePipelineState(&pso, IID_PPV_ARGS(&mCullPso)))) return false;
+        }
+    }
+
+    // 2. CSBuildHiZ Root Signature (space1): 8 DWORD root constants (b0, space1), table(t0, space1), table(u0, space1)
+    {
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors                    = 1u;
+        srvRange.BaseShaderRegister                = 0u;
+        srvRange.RegisterSpace                     = 1u;
+        srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_DESCRIPTOR_RANGE uavRange{};
+        uavRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors                    = 1u;
+        uavRange.BaseShaderRegister                = 0u;
+        uavRange.RegisterSpace                     = 1u;
+        uavRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[3]{};
+        params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0u;
+        params[0].Constants.RegisterSpace  = 1u;
+        params[0].Constants.Num32BitValues = 8u;
+        params[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1u;
+        params[1].DescriptorTable.pDescriptorRanges   = &srvRange;
+        params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[2].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].DescriptorTable.NumDescriptorRanges = 1u;
+        params[2].DescriptorTable.pDescriptorRanges   = &uavRange;
+        params[2].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+        rsDesc.NumParameters = 3u;
+        rsDesc.pParameters   = params;
+
+        Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
+        if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err))) return false;
+        if (FAILED(mDevice->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&mHiZRootSig)))) return false;
+
+        const void* defData  = nullptr;
+        size_t      defBytes = 0u;
+#if VPT_HAS_TERRAIN_HIZ_DXIL
+        defData  = kTerrainHiZDXIL;
+        defBytes = sizeof(kTerrainHiZDXIL);
+#endif
+        const D3D12_SHADER_BYTECODE cs = PickBytecode(bytecodes ? &bytecodes->hizCs : nullptr, defData, defBytes);
+        if (cs.pShaderBytecode != nullptr && cs.BytecodeLength > 0u) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+            pso.pRootSignature = mHiZRootSig.Get();
+            pso.CS             = cs;
+            if (FAILED(mDevice->CreateComputePipelineState(&pso, IID_PPV_ARGS(&mHiZPso)))) return false;
+        }
+    }
+
+    // 3. VSTerrain/PSTerrain Root Signature: b0 (Root CBV), table(t0..t4), 2 static samplers (s0=point, s1=linear)
+    {
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors                    = 5u;
+        srvRange.BaseShaderRegister                = 0u;
+        srvRange.RegisterSpace                     = 0u;
+        srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].Descriptor.ShaderRegister = 0u;
+        params[0].Descriptor.RegisterSpace  = 0u;
+        params[0].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1u;
+        params[1].DescriptorTable.pDescriptorRanges   = &srvRange;
+        params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
+
+        D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+        samplers[0].Filter           = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        samplers[0].AddressU         = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[0].AddressV         = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[0].AddressW         = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[0].MaxLOD           = D3D12_FLOAT32_MAX;
+        samplers[0].ShaderRegister   = 0u;
+        samplers[0].RegisterSpace    = 0u;
+        samplers[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        samplers[1]                  = samplers[0];
+        samplers[1].Filter           = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samplers[1].ShaderRegister   = 1u;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+        rsDesc.NumParameters     = 2u;
+        rsDesc.pParameters       = params;
+        rsDesc.NumStaticSamplers = 2u;
+        rsDesc.pStaticSamplers   = samplers;
+
+        Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
+        if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err))) return false;
+        if (FAILED(mDevice->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&mTerrainRootSig)))) return false;
+
+        const void* vsData = nullptr; size_t vsBytes = 0u;
+        const void* psData = nullptr; size_t psBytes = 0u;
+#if VPT_HAS_TERRAIN_RENDER_VS_DXIL
+        vsData  = kTerrainRenderVSDXIL;
+        vsBytes = sizeof(kTerrainRenderVSDXIL);
+#endif
+#if VPT_HAS_TERRAIN_RENDER_PS_DXIL
+        psData  = kTerrainRenderPSDXIL;
+        psBytes = sizeof(kTerrainRenderPSDXIL);
+#endif
+        const D3D12_SHADER_BYTECODE vs = PickBytecode(bytecodes ? &bytecodes->terrainVs : nullptr, vsData, vsBytes);
+        const D3D12_SHADER_BYTECODE ps = PickBytecode(bytecodes ? &bytecodes->terrainPs : nullptr, psData, psBytes);
+
+        if (vs.pShaderBytecode != nullptr && vs.BytecodeLength > 0u &&
+            ps.pShaderBytecode != nullptr && ps.BytecodeLength > 0u) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+            pso.pRootSignature = mTerrainRootSig.Get();
+            pso.VS             = vs;
+            pso.PS             = ps;
+            pso.BlendState.AlphaToCoverageEnable  = FALSE;
+            pso.BlendState.IndependentBlendEnable = FALSE;
+            for (UINT i = 0u; i < 5u; ++i) {
+                pso.BlendState.RenderTarget[i].BlendEnable           = FALSE;
+                pso.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            }
+            pso.SampleMask                        = UINT_MAX;
+            pso.RasterizerState.FillMode          = D3D12_FILL_MODE_SOLID;
+            pso.RasterizerState.CullMode          = D3D12_CULL_MODE_BACK;
+            pso.RasterizerState.FrontCounterClockwise = TRUE;
+            pso.RasterizerState.DepthClipEnable   = TRUE;
+
+            // Reverse-Z D32_FLOAT (1.0 near, 0.0 far -> GREATER_EQUAL)
+            pso.DepthStencilState.DepthEnable     = TRUE;
+            pso.DepthStencilState.DepthWriteMask  = D3D12_DEPTH_WRITE_MASK_ALL;
+            pso.DepthStencilState.DepthFunc       = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+            pso.DepthStencilState.StencilEnable   = FALSE;
+
+            pso.PrimitiveTopologyType             = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pso.NumRenderTargets                  = 5u;
+            pso.RTVFormats[0]                     = DXGI_FORMAT_R8G8B8A8_UNORM;     // colortex1
+            pso.RTVFormats[1]                     = DXGI_FORMAT_R8G8B8A8_UNORM;     // colortex2
+            pso.RTVFormats[2]                     = DXGI_FORMAT_R16G16B16A16_FLOAT; // colortex3
+            pso.RTVFormats[3]                     = DXGI_FORMAT_R16G16_FLOAT;       // colortex4
+            pso.RTVFormats[4]                     = DXGI_FORMAT_R16G16B16A16_UINT;  // semanticMat
+            pso.DSVFormat                         = DXGI_FORMAT_D32_FLOAT;
+            pso.SampleDesc.Count                  = 1u;
+
+            if (FAILED(mDevice->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&mTerrainPso)))) return false;
+        }
+    }
+
+    // 4. Reverse-Z -> D24_UNORM_S8_UINT Depth Blit Root Signature & PSO
+    {
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors                    = 1u;
+        srvRange.BaseShaderRegister                = 0u;
+        srvRange.RegisterSpace                     = 0u;
+        srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0u;
+        params[0].Constants.RegisterSpace  = 0u;
+        params[0].Constants.Num32BitValues = 8u;
+        params[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable.NumDescriptorRanges = 1u;
+        params[1].DescriptorTable.pDescriptorRanges   = &srvRange;
+        params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+        rsDesc.NumParameters = 2u;
+        rsDesc.pParameters   = params;
+
+        Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
+        if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err))) return false;
+        if (FAILED(mDevice->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&mDepthBlitRootSig)))) return false;
+
+        const void* vsData = nullptr; size_t vsBytes = 0u;
+        const void* psData = nullptr; size_t psBytes = 0u;
+#if VPT_HAS_TERRAIN_DEPTH_BLIT_VS_DXIL
+        vsData  = kTerrainDepthBlitVSDXIL;
+        vsBytes = sizeof(kTerrainDepthBlitVSDXIL);
+#endif
+#if VPT_HAS_TERRAIN_DEPTH_BLIT_PS_DXIL
+        psData  = kTerrainDepthBlitPSDXIL;
+        psBytes = sizeof(kTerrainDepthBlitPSDXIL);
+#endif
+        const D3D12_SHADER_BYTECODE vs = PickBytecode(bytecodes ? &bytecodes->depthBlitVs : nullptr, vsData, vsBytes);
+        const D3D12_SHADER_BYTECODE ps = PickBytecode(bytecodes ? &bytecodes->depthBlitPs : nullptr, psData, psBytes);
+
+        if (vs.pShaderBytecode != nullptr && vs.BytecodeLength > 0u &&
+            ps.pShaderBytecode != nullptr && ps.BytecodeLength > 0u) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+            pso.pRootSignature                  = mDepthBlitRootSig.Get();
+            pso.VS                              = vs;
+            pso.PS                              = ps;
+            pso.SampleMask                      = UINT_MAX;
+            pso.RasterizerState.FillMode        = D3D12_FILL_MODE_SOLID;
+            pso.RasterizerState.CullMode        = D3D12_CULL_MODE_NONE;
+            pso.RasterizerState.DepthClipEnable = FALSE;
+
+            pso.DepthStencilState.DepthEnable    = TRUE;
+            pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            pso.DepthStencilState.DepthFunc      = D3D12_COMPARISON_FUNC_ALWAYS;
+            pso.DepthStencilState.StencilEnable  = FALSE;
+
+            pso.PrimitiveTopologyType            = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pso.NumRenderTargets                 = 0u;
+            pso.DSVFormat                        = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            pso.SampleDesc.Count                 = 1u;
+
+            if (FAILED(mDevice->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&mDepthBlitPso)))) return false;
+        }
+    }
+
+    return true;
+}
+
+void GpuDrivenTerrain::ReleaseHiZResources() noexcept {
+    mHiZTex[0].Reset();
+    mHiZTex[1].Reset();
+    mHiZState[0]     = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    mHiZState[1]     = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    mHiZWidth        = 0u;
+    mHiZHeight       = 0u;
+    mHiZMipCount     = 0u;
+    mCurrHiZIdx      = 0u;
+    mHasPrevHiZValid = false;
+}
+
+bool GpuDrivenTerrain::EnsureHiZResources(uint32_t width, uint32_t height) noexcept {
+    if (mDevice == nullptr || width == 0u || height == 0u) {
+        return false;
+    }
+    const uint32_t hizW = (std::max)(width / 2u, 1u);
+    const uint32_t hizH = (std::max)(height / 2u, 1u);
+    if (mHiZTex[0] != nullptr && mHiZTex[1] != nullptr && mHiZWidth == hizW && mHiZHeight == hizH) {
+        return true;
+    }
+
+    ReleaseHiZResources();
+
+    uint32_t mipCount = 1u;
+    uint32_t maxDim   = (std::max)(hizW, hizH);
+    while (maxDim > 1u && mipCount < kMaxHiZMips) {
+        maxDim >>= 1u;
+        ++mipCount;
+    }
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension          = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width              = hizW;
+    desc.Height             = hizH;
+    desc.DepthOrArraySize   = 1u;
+    desc.MipLevels          = static_cast<UINT16>(mipCount);
+    desc.Format             = DXGI_FORMAT_R32_FLOAT;
+    desc.SampleDesc.Count   = 1u;
+    desc.Layout             = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags              = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        if (FAILED(mDevice->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                IID_PPV_ARGS(mHiZTex[i].ReleaseAndGetAddressOf())))) {
+            ReleaseHiZResources();
+            return false;
+        }
+        mHiZState[i] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    }
+
+    mHiZWidth        = hizW;
+    mHiZHeight       = hizH;
+    mHiZMipCount     = mipCount;
+    mCurrHiZIdx      = 0u;
+    mHasPrevHiZValid = false;
+    return true;
+}
+
+// ============================================================================
+// Subchunk Slot Allocator & Staging Queue
+// ============================================================================
+uint32_t GpuDrivenTerrain::AcquireSubchunkSlotLocked() noexcept {
+    if (!mFreeSlots.empty()) {
+        const uint32_t slot = mFreeSlots.back();
+        mFreeSlots.pop_back();
+        return slot;
+    }
+    if (mSlotHighWater < mConfig.maxSubchunkSlots) {
+        return mSlotHighWater++;
+    }
+    return 0xFFFFFFFFu;
+}
+
+bool GpuDrivenTerrain::QueueSubchunkUpload(
+    const dxr::SubchunkKey&  key,
+    std::vector<TerrainQuad> quads,
+    float                    boundsMinY,
+    float                    boundsMaxY,
+    uint32_t                 subchunkFlags,
+    uint64_t                 currentFenceValue
+) noexcept {
+    if (!mInitialized) return false;
+    PendingSubchunkUpload item{};
+    item.key         = key;
+    item.quads       = std::move(quads);
+    item.boundsMinY  = (std::clamp)(boundsMinY, 0.0f, 16.0f);
+    item.boundsMaxY  = (std::clamp)(boundsMaxY, item.boundsMinY + 0.0625f, 16.0f);
+    item.flags       = subchunkFlags | kSubchunkFlagActive;
+    item.isRemove    = item.quads.empty();
+    item.retireFence = currentFenceValue;
+
+    std::lock_guard<std::mutex> lk(mAllocMutex);
+    if ((subchunkFlags & kSubchunkFlagCustomFallback) != 0u) {
+        mCustomFallbackSet.insert(key);
+    } else {
+        mCustomFallbackSet.erase(key);
+    }
+    mPendingUploads.push_back(std::move(item));
+    return true;
+}
+
+bool GpuDrivenTerrain::QueueSubchunkFromMesh(
+    const dxr::SubchunkKey&      key,
+    const dxr::SubchunkMeshData& mesh,
+    uint64_t                     currentFenceValue
+) noexcept {
+    if (!mInitialized) return false;
+
+    std::vector<TerrainQuad> quads;
+    float minY = 16.0f;
+    float maxY = 0.0f;
+    uint32_t scFlags = 0u;
+
+    auto appendSlice = [&](const dxr::GeometrySliceData& slice, uint32_t extraQuadFlags) {
+        if (slice.Empty()) return;
+        const size_t idxCount = slice.indices.size();
+        const size_t vertCount = slice.vertices.size();
+        // Standard voxel chunk geometry emits 2 triangles (6 indices) per face quad.
+        for (size_t i = 0u; i + 5u < idxCount; i += 6u) {
+            const uint32_t i0 = slice.indices[i + 0u];
+            const uint32_t i1 = slice.indices[i + 1u];
+            const uint32_t i2 = slice.indices[i + 2u];
+            const uint32_t i5 = slice.indices[i + 5u];
+            if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount || i5 >= vertCount) {
+                continue;
+            }
+            const auto& v0 = slice.vertices[i0];
+            const auto& v1 = slice.vertices[i1];
+            const auto& v2 = slice.vertices[i2];
+            const auto& v3 = slice.vertices[i5];
+
+            const float qMinX = (std::min)({ v0.position[0], v1.position[0], v2.position[0], v3.position[0] });
+            const float qMinY = (std::min)({ v0.position[1], v1.position[1], v2.position[1], v3.position[1] });
+            const float qMinZ = (std::min)({ v0.position[2], v1.position[2], v2.position[2], v3.position[2] });
+            const float qMaxX = (std::max)({ v0.position[0], v1.position[0], v2.position[0], v3.position[0] });
+            const float qMaxY = (std::max)({ v0.position[1], v1.position[1], v2.position[1], v3.position[1] });
+            const float qMaxZ = (std::max)({ v0.position[2], v1.position[2], v2.position[2], v3.position[2] });
+
+            minY = (std::min)(minY, qMinY);
+            maxY = (std::max)(maxY, qMaxY);
+
+            // Decode 24-bit snorm8 normal + 8-bit material flags from ChunkVertex::packedNormalFlags
+            const uint32_t pnf = v0.packedNormalFlags;
+            const int8_t nx = static_cast<int8_t>(pnf & 0xFFu);
+            const int8_t ny = static_cast<int8_t>((pnf >> 8u) & 0xFFu);
+            const int8_t nz = static_cast<int8_t>((pnf >> 16u) & 0xFFu);
+            const uint8_t matBits = static_cast<uint8_t>((pnf >> 24u) & 0xFFu);
+
+            const int ax = std::abs(static_cast<int>(nx));
+            const int ay = std::abs(static_cast<int>(ny));
+            const int az = std::abs(static_cast<int>(nz));
+
+            uint32_t faceDir = 0u;
+            uint32_t lx = 0u, ly = 0u, lz = 0u;
+            uint32_t spanU = 1u, spanV = 1u;
+
+            if (ay >= ax && ay >= az) {
+                faceDir = (ny >= 0) ? 0u : 1u;
+                lx = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinX + 1e-3f)), 0, 15));
+                ly = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinY + 1e-3f)) - (faceDir == 0u ? 1 : 0), 0, 15));
+                lz = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinZ + 1e-3f)), 0, 15));
+                spanU = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::round(qMaxX - qMinX)), 1, 16));
+                spanV = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::round(qMaxZ - qMinZ)), 1, 16));
+            } else if (ax >= az) {
+                faceDir = (nx >= 0) ? 2u : 3u;
+                lx = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinX + 1e-3f)) - (faceDir == 2u ? 1 : 0), 0, 15));
+                ly = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinY + 1e-3f)), 0, 15));
+                lz = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinZ + 1e-3f)), 0, 15));
+                spanU = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::round(qMaxZ - qMinZ)), 1, 16));
+                spanV = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::round(qMaxY - qMinY)), 1, 16));
+            } else {
+                faceDir = (nz >= 0) ? 4u : 5u;
+                lx = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinX + 1e-3f)), 0, 15));
+                ly = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinY + 1e-3f)), 0, 15));
+                lz = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::floor(qMinZ + 1e-3f)) - (faceDir == 4u ? 1 : 0), 0, 15));
+                spanU = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::round(qMaxX - qMinX)), 1, 16));
+                spanV = static_cast<uint32_t>((std::clamp)(static_cast<int>(std::round(qMaxY - qMinY)), 1, 16));
+            }
+
+            const uint8_t emTier = static_cast<uint8_t>(matBits & 0x0Fu);
+            const BlockAtlasUvEntry uvEntry = TerrainAtlasCapture::Instance().LookupBlockFace(
+                static_cast<uint16_t>(matBits), static_cast<uint8_t>(faceDir)
+            );
+            quads.push_back(PackTerrainQuad(
+                lx, ly, lz, spanU, spanV, faceDir,
+                extraQuadFlags | uvEntry.quadFlags6,
+                static_cast<uint16_t>(matBits),
+                uvEntry.roughness8,
+                (std::max)(emTier, uvEntry.emissive4),
+                uvEntry.metalness4,
+                uvEntry.fallbackRgb24,
+                uvEntry.subsurface4,
+                15u,
+                uvEntry.u0Unorm16,
+                uvEntry.v0Unorm16,
+                uvEntry.duUnorm16,
+                uvEntry.dvUnorm16,
+                0u
+            ));
+        }
+    };
+
+    appendSlice(mesh.opaque, 0u);
+    if (!mesh.cutout.Empty()) {
+        scFlags |= kSubchunkFlagHasCutout;
+        appendSlice(mesh.cutout, kTerrainQuadFlagCutout | kTerrainQuadFlagFoliage);
+    }
+    if (!mesh.water.Empty()) {
+        scFlags |= kSubchunkFlagHasWater;
+    }
+
+    if (quads.empty()) {
+        RemoveSubchunk(key, currentFenceValue);
+        return true;
+    }
+    return QueueSubchunkUpload(key, std::move(quads), minY, maxY, scFlags, currentFenceValue);
+}
+
+void GpuDrivenTerrain::RemoveSubchunk(const dxr::SubchunkKey& key, uint64_t retireFenceValue) noexcept {
+    if (!mInitialized) return;
+    PendingSubchunkUpload item{};
+    item.key         = key;
+    item.isRemove    = true;
+    item.retireFence = retireFenceValue;
+
+    std::lock_guard<std::mutex> lk(mAllocMutex);
+    mCustomFallbackSet.erase(key);
+    mPendingUploads.push_back(std::move(item));
+}
+
+void GpuDrivenTerrain::ClearAllSubchunks(uint64_t retireFenceValue) noexcept {
+    std::lock_guard<std::mutex> lk(mAllocMutex);
+    mPendingUploads.clear();
+    mCustomFallbackSet.clear();
+    for (auto& kv : mSubchunkMap) {
+        if (kv.second.quadRange.Valid()) {
+            mRetiredQuads.push_back(RetiredQuadRange{ kv.second.quadRange, retireFenceValue });
+        }
+        if (kv.second.slotIndex != 0xFFFFFFFFu) {
+            mRetiredSlots.push_back(RetiredSubchunkSlot{ kv.second.slotIndex, retireFenceValue });
+        }
+        PendingSubchunkUpload clearCmd{};
+        clearCmd.key         = kv.first;
+        clearCmd.isRemove    = true;
+        clearCmd.retireFence = retireFenceValue;
+        mPendingUploads.push_back(std::move(clearCmd));
+    }
+    mSubchunkMap.clear();
+}
+
+void GpuDrivenTerrain::ReclaimRetired(uint64_t completedFenceValue) noexcept {
+    std::lock_guard<std::mutex> lk(mAllocMutex);
+
+    size_t writeQ = 0u;
+    for (size_t i = 0u; i < mRetiredQuads.size(); ++i) {
+        if (mRetiredQuads[i].retireFence <= completedFenceValue) {
+            mQuadAllocator.Free(mRetiredQuads[i].range);
+        } else {
+            mRetiredQuads[writeQ++] = mRetiredQuads[i];
+        }
+    }
+    mRetiredQuads.resize(writeQ);
+
+    size_t writeS = 0u;
+    for (size_t i = 0u; i < mRetiredSlots.size(); ++i) {
+        if (mRetiredSlots[i].retireFence <= completedFenceValue) {
+            mFreeSlots.push_back(mRetiredSlots[i].slotIndex);
+        } else {
+            mRetiredSlots[writeS++] = mRetiredSlots[i];
+        }
+    }
+    mRetiredSlots.resize(writeS);
+}
+
+uint32_t GpuDrivenTerrain::FlushUploads(
+    ID3D12GraphicsCommandList* cmdList,
+    uint32_t                   frameSlot,
+    uint64_t                   submitFenceValue
+) noexcept {
+    if (!mInitialized || cmdList == nullptr || mMappedStaging == nullptr) {
+        return 0u;
+    }
+
+    std::vector<PendingSubchunkUpload> batch;
+    {
+        std::lock_guard<std::mutex> lk(mAllocMutex);
+        if (mPendingUploads.empty()) {
+            return 0u;
+        }
+        batch.swap(mPendingUploads);
+    }
+
+    const uint32_t slotIdx       = frameSlot % kFrameSlots;
+    const uint32_t slotCapBytes  = (std::max)(mConfig.stagingRingBytes / kFrameSlots, 256u * 1024u);
+    const uint32_t slotBaseBytes = slotIdx * slotCapBytes;
+    uint32_t       cursor        = 0u;
+    uint32_t       uploadedCount = 0u;
+
+    struct CopyOp {
+        ID3D12Resource* dstRes;
+        uint64_t        dstOff;
+        uint64_t        srcOff;
+        uint64_t        bytes;
+    };
+    std::vector<CopyOp> copies;
+    copies.reserve(batch.size() * 2u);
+
+    std::vector<PendingSubchunkUpload> deferred;
+
+    {
+        std::lock_guard<std::mutex> lk(mAllocMutex);
+        for (size_t i = 0u; i < batch.size(); ++i) {
+            auto& item = batch[i];
+            auto  it   = mSubchunkMap.find(item.key);
+
+            if (item.isRemove) {
+                if (it != mSubchunkMap.end()) {
+                    const uint32_t descBytes = sizeof(SubchunkGpuDesc);
+                    if (cursor + descBytes > slotCapBytes) {
+                        deferred.push_back(std::move(item));
+                        continue;
+                    }
+                    SubchunkGpuDesc emptyDesc{};
+                    const uint32_t srcOff = slotBaseBytes + cursor;
+                    std::memcpy(mMappedStaging + srcOff, &emptyDesc, descBytes);
+                    cursor += descBytes;
+
+                    copies.push_back(CopyOp{
+                        mSubchunkDescBuf.Get(),
+                        static_cast<uint64_t>(it->second.slotIndex) * sizeof(SubchunkGpuDesc),
+                        srcOff,
+                        descBytes
+                    });
+
+                    if (it->second.quadRange.Valid()) {
+                        mRetiredQuads.push_back(RetiredQuadRange{ it->second.quadRange, submitFenceValue });
+                    }
+                    mRetiredSlots.push_back(RetiredSubchunkSlot{ it->second.slotIndex, submitFenceValue });
+                    mSubchunkMap.erase(it);
+                    ++uploadedCount;
+                }
+                continue;
+            }
+
+            const uint32_t qCount    = static_cast<uint32_t>(item.quads.size());
+            const uint32_t quadBytes = qCount * sizeof(TerrainQuad);
+            const uint32_t descBytes = sizeof(SubchunkGpuDesc);
+            if (cursor + quadBytes + descBytes > slotCapBytes) {
+                // Defer remaining items to next frame so render-thread upload stays bounded.
+                for (size_t r = i; r < batch.size(); ++r) {
+                    deferred.push_back(std::move(batch[r]));
+                }
+                break;
+            }
+
+            uint32_t slot = 0xFFFFFFFFu;
+            if (it != mSubchunkMap.end()) {
+                slot = it->second.slotIndex;
+                if (it->second.quadRange.Valid()) {
+                    mRetiredQuads.push_back(RetiredQuadRange{ it->second.quadRange, submitFenceValue });
+                }
+            } else {
+                slot = AcquireSubchunkSlotLocked();
+                if (slot == 0xFFFFFFFFu) {
+                    continue;
+                }
+            }
+
+            const QuadRange newRange = mQuadAllocator.Allocate(qCount);
+            if (!newRange.Valid()) {
+                if (it == mSubchunkMap.end()) {
+                    mFreeSlots.push_back(slot);
+                }
+                continue;
+            }
+
+            // Stamp subchunkSlot into every quad before copying to staging ring.
+            for (auto& q : item.quads) {
+                q.subchunkSlot = slot;
+            }
+
+            const uint32_t quadSrcOff = slotBaseBytes + cursor;
+            std::memcpy(mMappedStaging + quadSrcOff, item.quads.data(), quadBytes);
+            cursor += quadBytes;
+
+            SubchunkGpuDesc desc{};
+            desc.origin[0]  = static_cast<float>(item.key.cx * 16);
+            desc.origin[1]  = static_cast<float>(item.key.cy * 16);
+            desc.origin[2]  = static_cast<float>(item.key.cz * 16);
+            desc.quadOffset = newRange.offsetQuads;
+            desc.quadCount  = newRange.countQuads;
+            desc.flags      = item.flags | kSubchunkFlagActive;
+            desc.boundsMinY = item.boundsMinY;
+            desc.boundsMaxY = item.boundsMaxY;
+
+            const uint32_t descSrcOff = slotBaseBytes + cursor;
+            std::memcpy(mMappedStaging + descSrcOff, &desc, descBytes);
+            cursor += descBytes;
+
+            copies.push_back(CopyOp{
+                mQuadArenaBuf.Get(),
+                static_cast<uint64_t>(newRange.offsetQuads) * sizeof(TerrainQuad),
+                quadSrcOff,
+                quadBytes
+            });
+            copies.push_back(CopyOp{
+                mSubchunkDescBuf.Get(),
+                static_cast<uint64_t>(slot) * sizeof(SubchunkGpuDesc),
+                descSrcOff,
+                descBytes
+            });
+
+            mSubchunkMap[item.key] = SubchunkSlotRecord{ slot, newRange, desc };
+            ++uploadedCount;
+        }
+
+        if (!deferred.empty()) {
+            mPendingUploads.insert(
+                mPendingUploads.begin(),
+                std::make_move_iterator(deferred.begin()),
+                std::make_move_iterator(deferred.end())
+            );
+        }
+    }
+
+    if (copies.empty()) {
+        return 0u;
+    }
+
+    D3D12_RESOURCE_BARRIER pre[2]{};
+    pre[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[0].Transition.pResource   = mQuadArenaBuf.Get();
+    pre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    pre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    pre[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+
+    pre[1]                        = pre[0];
+    pre[1].Transition.pResource   = mSubchunkDescBuf.Get();
+    cmdList->ResourceBarrier(2u, pre);
+
+    for (const auto& c : copies) {
+        cmdList->CopyBufferRegion(c.dstRes, c.dstOff, mStagingBuf.Get(), c.srcOff, c.bytes);
+    }
+
+    std::swap(pre[0].Transition.StateBefore, pre[0].Transition.StateAfter);
+    std::swap(pre[1].Transition.StateBefore, pre[1].Transition.StateAfter);
+    cmdList->ResourceBarrier(2u, pre);
+
+    return uploadedCount;
+}
+
+// ============================================================================
+// GPU Culling + Single-Draw ExecuteIndirect Terrain Rendering
+// ============================================================================
+bool GpuDrivenTerrain::CullAndRender(
+    ID3D12GraphicsCommandList*          cmdList,
+    const TerrainRenderTargets&         targets,
+    const camera::CameraHistoryTracker& camera,
+    const camera::JitterSample&         jitter,
+    const TerrainAtlasCapture&          atlasCapture,
+    uint32_t                            frameIndex,
+    uint32_t                            frameSlot
+) noexcept {
+    if (!mInitialized || cmdList == nullptr || mCullPso == nullptr || mTerrainPso == nullptr ||
+        targets.width == 0u || targets.height == 0u) {
+        return false;
+    }
+
+    uint32_t activeHighWater = 0u;
+    {
+        std::lock_guard<std::mutex> lk(mAllocMutex);
+        activeHighWater = mSlotHighWater;
+    }
+    if (activeHighWater == 0u) {
+        return true; // Nothing uploaded yet
+    }
+
+    EnsureHiZResources(targets.width, targets.height);
+
+    const uint32_t slotIdx = frameSlot % kFrameSlots;
+    const uint32_t prevHiZIdx = 1u - (mCurrHiZIdx & 1u);
+
+    // Build exact Reverse-Z unjittered, jittered, and previous ViewProj matrices
+    float unjRevZ[16]{};
+    float prevRevZ[16]{};
+    ConvertToReverseZViewProj(camera.ViewProj(), camera.IsDepthInverted(), unjRevZ);
+    ConvertToReverseZViewProj(camera.PrevViewProj(), camera.IsDepthInverted(), prevRevZ);
+
+    float jitRevZ[16]{};
+    std::memcpy(jitRevZ, unjRevZ, sizeof(jitRevZ));
+    // Apply D3D Halton sub-pixel jitter onto NDC X/Y (row-major col0/col1 += jitterNdc * col3)
+    const float jx = (targets.width > 0u) ? (2.0f * jitter.xPx / static_cast<float>(targets.width)) : 0.0f;
+    const float jy = (targets.height > 0u) ? (-2.0f * jitter.yPx / static_cast<float>(targets.height)) : 0.0f;
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        jitRevZ[r * 4u + 0u] += jx * unjRevZ[r * 4u + 3u];
+        jitRevZ[r * 4u + 1u] += jy * unjRevZ[r * 4u + 3u];
+    }
+
+    // 1. Populate TerrainCullCB
+    TerrainCullCBData cullCb{};
+    std::memcpy(cullCb.viewProj, unjRevZ, sizeof(unjRevZ));
+    std::memcpy(cullCb.prevViewProj, prevRevZ, sizeof(prevRevZ));
+    ExtractReverseZFrustumPlanes(unjRevZ, cullCb.frustumPlanes);
+    cullCb.cameraPos[0]     = camera.CameraPos()[0];
+    cullCb.cameraPos[1]     = camera.CameraPos()[1];
+    cullCb.cameraPos[2]     = camera.CameraPos()[2];
+    cullCb.cameraPos[3]     = camera.NearPlane();
+    cullCb.prevCameraPos[0] = camera.PrevCameraPos()[0];
+    cullCb.prevCameraPos[1] = camera.PrevCameraPos()[1];
+    cullCb.prevCameraPos[2] = camera.PrevCameraPos()[2];
+    cullCb.prevCameraPos[3] = camera.FarPlane();
+    cullCb.hiZSize[0]       = mHiZWidth;
+    cullCb.hiZSize[1]       = mHiZHeight;
+    cullCb.hiZMipCount      = mHiZMipCount;
+    cullCb.subchunkCount    = activeHighWater;
+    cullCb.enableHiZ        = (mConfig.enableHiZCulling && mHasPrevHiZValid && camera.HasPrevFrame()) ? 1u : 0u;
+    cullCb.hiZDepthBias     = mConfig.hizDepthBias;
+    cullCb.maxDrawDistSq    = (mConfig.maxDrawDistBlocks > 0.0f)
+        ? (mConfig.maxDrawDistBlocks * mConfig.maxDrawDistBlocks)
+        : 0.0f;
+    cullCb.cullFlags        = 1u;
+
+    const uint64_t cullCbOff = static_cast<uint64_t>(slotIdx) * kCullCbSlotBytes;
+    std::memcpy(mMappedCullCb + cullCbOff, &cullCb, sizeof(cullCb));
+
+    // 2. Write descriptor table for Cull pass [0..2] and Terrain pass [3..7]
+    const uint32_t heapBaseIdx = slotIdx * kDescriptorsPerSlot;
+    auto cpuAt = [&](uint32_t localIdx) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = mSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(heapBaseIdx + localIdx) * mSrvUavIncSize;
+        return h;
+    };
+    auto gpuAt = [&](uint32_t localIdx) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = mSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<UINT64>(heapBaseIdx + localIdx) * mSrvUavIncSize;
+        return h;
+    };
+
+    // t0 (cull): g_Subchunks
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format                     = DXGI_FORMAT_UNKNOWN;
+        d.ViewDimension              = D3D12_SRV_DIMENSION_BUFFER;
+        d.Shader4ComponentMapping    = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Buffer.FirstElement        = 0u;
+        d.Buffer.NumElements         = mConfig.maxSubchunkSlots;
+        d.Buffer.StructureByteStride = sizeof(SubchunkGpuDesc);
+        mDevice->CreateShaderResourceView(mSubchunkDescBuf.Get(), &d, cpuAt(0u));
+        // Duplicate at t1 of terrain pass [4]
+        mDevice->CreateShaderResourceView(mSubchunkDescBuf.Get(), &d, cpuAt(4u));
+    }
+    // t1 (cull): g_PrevHiZ
+    {
+        ID3D12Resource* hizRes = mHiZTex[prevHiZIdx].Get();
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format                  = DXGI_FORMAT_R32_FLOAT;
+        d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Texture2D.MipLevels     = (hizRes != nullptr) ? mHiZMipCount : 1u;
+        mDevice->CreateShaderResourceView(hizRes, &d, cpuAt(1u));
+    }
+    // u0 (cull): AppendStructuredBuffer<DrawArguments> with counter in mIndirectCountBuf at offset 0
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format                      = DXGI_FORMAT_UNKNOWN;
+        u.ViewDimension               = D3D12_UAV_DIMENSION_BUFFER;
+        u.Buffer.FirstElement         = 0u;
+        u.Buffer.NumElements          = mConfig.maxSubchunkSlots;
+        u.Buffer.StructureByteStride  = sizeof(D3D12_DRAW_ARGUMENTS);
+        u.Buffer.CounterOffsetInBytes = 0u;
+        mDevice->CreateUnorderedAccessView(mIndirectArgsBuf.Get(), mIndirectCountBuf.Get(), &u, cpuAt(2u));
+    }
+
+    // t0 (terrain): g_QuadArena
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format                     = DXGI_FORMAT_UNKNOWN;
+        d.ViewDimension              = D3D12_SRV_DIMENSION_BUFFER;
+        d.Shader4ComponentMapping    = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Buffer.FirstElement        = 0u;
+        d.Buffer.NumElements         = mConfig.maxQuads;
+        d.Buffer.StructureByteStride = sizeof(TerrainQuad);
+        mDevice->CreateShaderResourceView(mQuadArenaBuf.Get(), &d, cpuAt(3u));
+    }
+    // t2..t4 (terrain): live atlas.terrain + MERS + Normal SRVs (or safe 1x1 dummy fallbacks)
+    const uint32_t atlasMask = atlasCapture.WriteAtlasSrvs(mDevice.Get(), cpuAt(5u), mSrvUavIncSize);
+
+    // 3. Reset AppendStructuredBuffer draw counter to 0 via CopyBufferRegion
+    TransitionResource(cmdList, mIndirectCountBuf.Get(), mIndirectCountState, D3D12_RESOURCE_STATE_COPY_DEST);
+    mIndirectCountState = D3D12_RESOURCE_STATE_COPY_DEST;
+    cmdList->CopyBufferRegion(mIndirectCountBuf.Get(), 0ull, mZeroCounterUpload.Get(), 0ull, 4ull);
+
+    TransitionResource(cmdList, mIndirectCountBuf.Get(), mIndirectCountState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    mIndirectCountState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    TransitionResource(cmdList, mIndirectArgsBuf.Get(), mIndirectArgsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    mIndirectArgsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+    if (mHiZTex[prevHiZIdx] != nullptr && mHiZState[prevHiZIdx] != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+        TransitionResource(cmdList, mHiZTex[prevHiZIdx].Get(), mHiZState[prevHiZIdx], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        mHiZState[prevHiZIdx] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    }
+
+    // 4. Dispatch CSCullChunks
+    ID3D12DescriptorHeap* heaps[1] = { mSrvUavHeap.Get() };
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    cmdList->SetComputeRootSignature(mCullRootSig.Get());
+    cmdList->SetPipelineState(mCullPso.Get());
+    cmdList->SetComputeRootConstantBufferView(0u, mCullCbUpload->GetGPUVirtualAddress() + cullCbOff);
+    cmdList->SetComputeRootDescriptorTable(1u, gpuAt(0u));
+    cmdList->SetComputeRootDescriptorTable(2u, gpuAt(2u));
+    cmdList->Dispatch((activeHighWater + 63u) / 64u, 1u, 1u);
+
+    // 5. Transition indirect args & draw counter -> INDIRECT_ARGUMENT
+    D3D12_RESOURCE_BARRIER toInd[2]{};
+    toInd[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toInd[0].Transition.pResource   = mIndirectArgsBuf.Get();
+    toInd[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    toInd[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    toInd[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+
+    toInd[1]                        = toInd[0];
+    toInd[1].Transition.pResource   = mIndirectCountBuf.Get();
+    cmdList->ResourceBarrier(2u, toInd);
+    mIndirectArgsState  = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    mIndirectCountState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+
+    // 6. Populate TerrainFrameCB
+    TerrainFrameCBData frameCb{};
+    std::memcpy(frameCb.jitteredViewProj, jitRevZ, sizeof(jitRevZ));
+    std::memcpy(frameCb.unjitteredViewProj, unjRevZ, sizeof(unjRevZ));
+    std::memcpy(frameCb.prevViewProj, prevRevZ, sizeof(prevRevZ));
+    frameCb.cameraPos[0]       = camera.CameraPos()[0];
+    frameCb.cameraPos[1]       = camera.CameraPos()[1];
+    frameCb.cameraPos[2]       = camera.CameraPos()[2];
+    frameCb.cameraPos[3]       = camera.NearPlane();
+    frameCb.prevCameraPos[0]   = camera.PrevCameraPos()[0];
+    frameCb.prevCameraPos[1]   = camera.PrevCameraPos()[1];
+    frameCb.prevCameraPos[2]   = camera.PrevCameraPos()[2];
+    frameCb.prevCameraPos[3]   = camera.FarPlane();
+    frameCb.renderSize[0]      = targets.width;
+    frameCb.renderSize[1]      = targets.height;
+    frameCb.hasAlbedoAtlas     = (atlasMask & 1u) != 0u ? 1u : 0u;
+    frameCb.hasMersAtlas       = (atlasMask & 2u) != 0u ? 1u : 0u;
+    frameCb.hasNormalAtlas     = (atlasMask & 4u) != 0u ? 1u : 0u;
+    frameCb.frameIndex         = frameIndex;
+    frameCb.normalMapStrength  = 1.0f;
+    frameCb.cutoutAlphaRef     = 0.5f;
+
+    const uint64_t frameCbOff = static_cast<uint64_t>(slotIdx) * kFrameCbSlotBytes;
+    std::memcpy(mMappedFrameCb + frameCbOff, &frameCb, sizeof(frameCb));
+
+    // 7. Single ExecuteIndirect draw call onto Reverse-Z D32_FLOAT + 5 clean semantic G-buffer MRTs!
+    D3D12_VIEWPORT vp{};
+    vp.Width    = static_cast<float>(targets.width);
+    vp.Height   = static_cast<float>(targets.height);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    D3D12_RECT scissor{ 0, 0, static_cast<LONG>(targets.width), static_cast<LONG>(targets.height) };
+
+    cmdList->RSSetViewports(1u, &vp);
+    cmdList->RSSetScissorRects(1u, &scissor);
+    cmdList->OMSetRenderTargets(5u, targets.rtvHandles, FALSE, &targets.dsvHandle);
+    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmdList->SetGraphicsRootSignature(mTerrainRootSig.Get());
+    cmdList->SetPipelineState(mTerrainPso.Get());
+    cmdList->SetGraphicsRootConstantBufferView(0u, mFrameCbUpload->GetGPUVirtualAddress() + frameCbOff);
+    cmdList->SetGraphicsRootDescriptorTable(1u, gpuAt(3u));
+
+    cmdList->ExecuteIndirect(
+        mCommandSignature.Get(),
+        activeHighWater,
+        mIndirectArgsBuf.Get(),
+        0ull,
+        mIndirectCountBuf.Get(),
+        0ull
+    );
+    return true;
+}
+
+// ============================================================================
+// Conservative Min-Depth Reverse-Z Hi-Z Pyramid Builder
+// ============================================================================
+bool GpuDrivenTerrain::BuildHiZ(
+    ID3D12GraphicsCommandList* cmdList,
+    ID3D12Resource*            customDepthD32f,
+    D3D12_RESOURCE_STATES      depthStateBefore,
+    D3D12_RESOURCE_STATES      depthStateAfter,
+    uint32_t                   depthWidth,
+    uint32_t                   depthHeight,
+    uint32_t                   frameSlot
+) noexcept {
+    if (!mInitialized || cmdList == nullptr || customDepthD32f == nullptr || mHiZPso == nullptr ||
+        depthWidth == 0u || depthHeight == 0u) {
+        return false;
+    }
+    if (!EnsureHiZResources(depthWidth, depthHeight)) {
+        return false;
+    }
+
+    const uint32_t slotIdx     = frameSlot % kFrameSlots;
+    const uint32_t dstIdx      = mCurrHiZIdx & 1u;
+    ID3D12Resource* dstHiZ     = mHiZTex[dstIdx].Get();
+    const uint32_t heapBaseIdx = slotIdx * kDescriptorsPerSlot;
+
+    auto cpuAt = [&](uint32_t localIdx) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = mSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(heapBaseIdx + localIdx) * mSrvUavIncSize;
+        return h;
+    };
+    auto gpuAt = [&](uint32_t localIdx) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = mSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<UINT64>(heapBaseIdx + localIdx) * mSrvUavIncSize;
+        return h;
+    };
+
+    TransitionResource(cmdList, customDepthD32f, depthStateBefore, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    TransitionResource(cmdList, dstHiZ, mHiZState[dstIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    mHiZState[dstIdx] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+    ID3D12DescriptorHeap* heaps[1] = { mSrvUavHeap.Get() };
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    cmdList->SetComputeRootSignature(mHiZRootSig.Get());
+    cmdList->SetPipelineState(mHiZPso.Get());
+
+    const DXGI_FORMAT srcDepthSrvFmt = ResolveDepthSrvFormat(customDepthD32f->GetDesc().Format);
+    uint32_t srcW = depthWidth;
+    uint32_t srcH = depthHeight;
+
+    for (uint32_t mip = 0u; mip < mHiZMipCount; ++mip) {
+        const uint32_t dstW = (std::max)(mHiZWidth >> mip, 1u);
+        const uint32_t dstH = (std::max)(mHiZHeight >> mip, 1u);
+        const uint32_t pairBase = 9u + mip * 2u;
+
+        // Source SRV
+        if (mip == 0u) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format                  = srcDepthSrvFmt;
+            sd.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.Texture2D.MipLevels     = 1u;
+            mDevice->CreateShaderResourceView(customDepthD32f, &sd, cpuAt(pairBase));
+        } else {
+            // Transition previous mip UAV -> NON_PIXEL_SHADER_RESOURCE for reading
+            TransitionResource(cmdList, dstHiZ,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               mip - 1u);
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format                    = DXGI_FORMAT_R32_FLOAT;
+            sd.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.Texture2D.MostDetailedMip = mip - 1u;
+            sd.Texture2D.MipLevels       = 1u;
+            mDevice->CreateShaderResourceView(dstHiZ, &sd, cpuAt(pairBase));
+        }
+
+        // Destination UAV for current mip
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format             = DXGI_FORMAT_R32_FLOAT;
+            ud.ViewDimension      = D3D12_UAV_DIMENSION_TEXTURE2D;
+            ud.Texture2D.MipSlice = mip;
+            mDevice->CreateUnorderedAccessView(dstHiZ, nullptr, &ud, cpuAt(pairBase + 1u));
+        }
+
+        HiZBuildCBData cb{};
+        cb.srcDims[0] = srcW;
+        cb.srcDims[1] = srcH;
+        cb.dstDims[0] = dstW;
+        cb.dstDims[1] = dstH;
+        cb.srcMip     = 0u; // SRV view is already bound with MostDetailedMip = mip - 1
+        cb.isCopyPass = (mip == 0u) ? 1u : 0u;
+
+        cmdList->SetComputeRoot32BitConstants(0u, 8u, &cb, 0u);
+        cmdList->SetComputeRootDescriptorTable(1u, gpuAt(pairBase));
+        cmdList->SetComputeRootDescriptorTable(2u, gpuAt(pairBase + 1u));
+        cmdList->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
+
+        srcW = dstW;
+        srcH = dstH;
+    }
+
+    // Transition last mip UAV -> NON_PIXEL_SHADER_RESOURCE so entire texture is uniformly in SRV state
+    TransitionResource(cmdList, dstHiZ,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                       mHiZMipCount - 1u);
+    mHiZState[dstIdx] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    TransitionResource(cmdList, customDepthD32f, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthStateAfter);
+
+    // Flip ping-pong so next frame's CSCullChunks reads the freshly built Hi-Z pyramid
+    mCurrHiZIdx ^= 1u;
+    mHasPrevHiZValid = true;
+    return true;
+}
+
+// ============================================================================
+// ~0.05 ms Fullscreen Reverse-Z D32_FLOAT -> Mojang D24_UNORM_S8_UINT Depth Blit
+// ============================================================================
+bool GpuDrivenTerrain::BlitReverseZToD24S8(
+    ID3D12GraphicsCommandList* cmdList,
+    ID3D12Resource*            srcReverseZDepth,
+    D3D12_RESOURCE_STATES      srcDepthStateBefore,
+    D3D12_RESOURCE_STATES      srcDepthStateAfter,
+    uint32_t                   srcWidth,
+    uint32_t                   srcHeight,
+    ID3D12Resource*            dstMojangD24S8,
+    D3D12_RESOURCE_STATES      dstDepthStateBefore,
+    D3D12_RESOURCE_STATES      dstDepthStateAfter,
+    uint32_t                   dstWidth,
+    uint32_t                   dstHeight,
+    float                      srcNear,
+    float                      srcFar,
+    float                      dstNear,
+    float                      dstFar,
+    bool                       dstIsReverseZ,
+    uint32_t                   frameSlot,
+    bool                       discardSky,
+    float                      depthBias
+) noexcept {
+    if (!mInitialized || cmdList == nullptr || srcReverseZDepth == nullptr || dstMojangD24S8 == nullptr ||
+        mDepthBlitPso == nullptr || srcWidth == 0u || srcHeight == 0u || dstWidth == 0u || dstHeight == 0u) {
+        return false;
+    }
+
+    const uint32_t slotIdx     = frameSlot % kFrameSlots;
+    const uint32_t heapBaseIdx = slotIdx * kDescriptorsPerSlot;
+
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = mSrvUavHeap->GetCPUDescriptorHandleForHeapStart();
+    srvCpu.ptr += static_cast<SIZE_T>(heapBaseIdx + 8u) * mSrvUavIncSize;
+    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = mSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
+    srvGpu.ptr += static_cast<UINT64>(heapBaseIdx + 8u) * mSrvUavIncSize;
+
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format                  = ResolveDepthSrvFormat(srcReverseZDepth->GetDesc().Format);
+        sd.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Texture2D.MipLevels     = 1u;
+        mDevice->CreateShaderResourceView(srcReverseZDepth, &sd, srvCpu);
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvCpu = mBlitDsvHeap->GetCPUDescriptorHandleForHeapStart();
+    dsvCpu.ptr += static_cast<SIZE_T>(slotIdx) * mDsvIncSize;
+    {
+        D3D12_DEPTH_STENCIL_VIEW_DESC dd{};
+        dd.Format        = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        mDevice->CreateDepthStencilView(dstMojangD24S8, &dd, dsvCpu);
+    }
+
+    TransitionResource(cmdList, srcReverseZDepth, srcDepthStateBefore, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    TransitionResource(cmdList, dstMojangD24S8, dstDepthStateBefore, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+    DepthBlitCBData cb{};
+    cb.srcNear   = srcNear;
+    cb.srcFar    = srcFar;
+    cb.dstNear   = dstNear;
+    cb.dstFar    = dstFar;
+    cb.flags     = (dstIsReverseZ ? 1u : 0u) | (discardSky ? 2u : 0u);
+    cb.srcWidth  = srcWidth;
+    cb.srcHeight = srcHeight;
+    cb.depthBias = depthBias;
+
+    D3D12_VIEWPORT vp{};
+    vp.Width    = static_cast<float>(dstWidth);
+    vp.Height   = static_cast<float>(dstHeight);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    D3D12_RECT scissor{ 0, 0, static_cast<LONG>(dstWidth), static_cast<LONG>(dstHeight) };
+
+    ID3D12DescriptorHeap* heaps[1] = { mSrvUavHeap.Get() };
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    cmdList->RSSetViewports(1u, &vp);
+    cmdList->RSSetScissorRects(1u, &scissor);
+    cmdList->OMSetRenderTargets(0u, nullptr, FALSE, &dsvCpu);
+    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmdList->SetGraphicsRootSignature(mDepthBlitRootSig.Get());
+    cmdList->SetPipelineState(mDepthBlitPso.Get());
+    cmdList->SetGraphicsRoot32BitConstants(0u, 8u, &cb, 0u);
+    cmdList->SetGraphicsRootDescriptorTable(1u, srvGpu);
+    cmdList->DrawInstanced(3u, 1u, 0u, 0u);
+
+    TransitionResource(cmdList, srcReverseZDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, srcDepthStateAfter);
+    TransitionResource(cmdList, dstMojangD24S8, D3D12_RESOURCE_STATE_DEPTH_WRITE, dstDepthStateAfter);
+    return true;
+}
+
+bool GpuDrivenTerrain::HasCustomFallback(const dxr::SubchunkKey& key) const noexcept {
+    std::lock_guard<std::mutex> lk(mAllocMutex);
+    return mCustomFallbackSet.find(key) != mCustomFallbackSet.end();
+}
+
+TerrainGpuStats GpuDrivenTerrain::Stats() const noexcept {
+    std::lock_guard<std::mutex> lk(mAllocMutex);
+    TerrainGpuStats s{};
+    s.activeSubchunks      = static_cast<uint32_t>(mSubchunkMap.size());
+    s.slotHighWater        = mSlotHighWater;
+    s.usedQuads            = mQuadAllocator.UsedQuads();
+    s.capacityQuads        = mQuadAllocator.CapacityQuads();
+    s.pendingUploads       = static_cast<uint32_t>(mPendingUploads.size());
+    s.retiredRanges        = static_cast<uint32_t>(mRetiredQuads.size());
+    s.customFallbackChunks = static_cast<uint32_t>(mCustomFallbackSet.size());
+    s.hizReady             = mHasPrevHiZValid;
+    return s;
+}
+
+} // namespace vibrantpt::terrain
