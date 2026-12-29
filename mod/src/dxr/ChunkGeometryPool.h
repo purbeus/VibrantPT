@@ -45,11 +45,13 @@ enum class GeometryClass : uint32_t {
 // CPU-only per-quad material metadata carried from StandaloneChunkStreamer -> GpuDrivenTerrain
 // (1 entry per emitted 6-index quad; zero impact on 24-byte GPU ChunkVertex / DXR BLAS).
 struct SimpleQuadMeta {
-    uint16_t tileId    = 0u; // 1-based slice index into BlockVisualRegistry Texture2DArray (0 = fallback flat RGB)
+    uint16_t tileId    = 0u; // 1-based tile index into BlockVisualRegistry 64-col 2D atlas (0 = fallback flat RGB)
     uint8_t  tileFlags = 0u; // bit0=hasMers, bit1=biomeTint, bit2=cutout, bit3=water, bit4=glass, bit5=crossQuad, bit6=skipSimpleRaster, bit7=foliage
-    uint8_t  ipbrClass = 0u; // 0..66 iPBR fallback class when !hasMers
+    uint8_t  ipbrClass = 0u; // [0..6]=0..66 iPBR class; bit7 (0x80)=alphaTintMask (retail grass_side.tga)
     uint32_t tintRgb24 = 0u; // 0x00RRGGBB exact biome/pack tint (0 = white/neutral)
 };
+
+inline constexpr uint8_t kSimpleMetaIpbrAlphaTintBit     = 0x80u;
 
 inline constexpr uint8_t kSimpleMetaFlagHasMers          = 1u << 0;
 inline constexpr uint8_t kSimpleMetaFlagBiomeTint        = 1u << 1;

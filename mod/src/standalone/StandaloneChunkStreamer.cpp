@@ -7,6 +7,7 @@
 #include "EmissivePalette.h"
 #include "dxr/RenderDragonUnpackPass.h"
 #include "dxr/AccelerationStructureManager.h"
+#include "hook/SimpleGBufferFrontend.h"
 
 #include <MinHook.h>
 #include <Windows.h>
@@ -259,6 +260,9 @@ void ResetVoxelOwnershipTableLocked() noexcept {
 }
 
 void OnSubchunkEvictedFromGpu(int32_t cx, int32_t cy, int32_t cz) noexcept {
+    if (hook::SimpleGBufferFrontend::Instance().IsInstalled()) {
+        hook::SimpleGBufferFrontend::Instance().RemoveSubchunk(dxr::SubchunkKey{ cx, cy, cz }, 0ull);
+    }
     const SubchunkKey k{ cx, cy, cz };
     std::lock_guard<std::mutex> lk(g_QueueMutex);
     g_BuiltSet.erase(k);
@@ -664,11 +668,12 @@ void EmitCrossQuadFlora(
             vert.packedNormalFlags = pnf;
             v.push_back(vert);
         }
-        // Double-sided indices so TraceShadowVisibility (back-face culling enabled) never skips reverse-lit grass/flowers
+        // Double-sided indices so TraceShadowVisibility (back-face culling enabled) never skips reverse-lit grass/flowers.
+        // Backface uses (0,3,2) + (0,2,1) so GpuDrivenTerrain's quad packer (i0,i1,i2,i5 = 0,3,2,1) gets all 4 distinct corners!
         idx.push_back(base + 0u); idx.push_back(base + 1u); idx.push_back(base + 2u);
         idx.push_back(base + 0u); idx.push_back(base + 2u); idx.push_back(base + 3u);
-        idx.push_back(base + 0u); idx.push_back(base + 2u); idx.push_back(base + 1u);
         idx.push_back(base + 0u); idx.push_back(base + 3u); idx.push_back(base + 2u);
+        idx.push_back(base + 0u); idx.push_back(base + 2u); idx.push_back(base + 1u);
     };
 
     emitQuad(kLo, kLo, kHi, kHi, 0.70710678f, -0.70710678f);
@@ -1249,6 +1254,9 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         if (has("blue")) return 12u; if (has("brown")) return 13u; if (has("green")) return 14u;
         if (has("red")) return 15u; if (has("black")) return 16u; return 17u;
     };
+    std::string tileLookupKey;
+    bool forceNoBiomeTint = false;
+    bool forceGrassTint   = false;
     if (isWaterBlk) {
         info.voxelClass = 3u; info.matIdTop = 2u; info.matIdSide = 2u; info.transTintId = 0u;
     } else if (isGlassPaneBlk) {
@@ -1338,6 +1346,7 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         const char* shortName = (std::strncmp(nameBuf, "minecraft:", 10) == 0) ? (nameBuf + 10) : nameBuf;
         std::string halfKey(shortName);
         halfKey += dds.upperBlock ? "_top" : "_bottom";
+        tileLookupKey = halfKey;
         uint32_t wicMask = dxr::CutoutAlphaAtlas::Instance().LookupMaskId(halfKey);
         if (wicMask == 0u && dds.upperBlock) {
             wicMask = dxr::CutoutAlphaAtlas::Instance().LookupMaskId(shortName);
@@ -1451,6 +1460,8 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         if (info.shapeMeta != 0u) TryReadBlockStatesSafe(blkPtr, fds);
         std::string fKey(shortName);
         if (info.shapeMeta != 0u) fKey += fds.upperBlock ? "_top" : "_bottom";
+        tileLookupKey = fKey;
+        forceNoBiomeTint = true;
         uint32_t fMask = dxr::CutoutAlphaAtlas::Instance().LookupMaskId(fKey);
         if (fMask == 0u) fMask = dxr::CutoutAlphaAtlas::Instance().LookupMaskId(shortName);
         info.cutoutMaskId = static_cast<uint16_t>(fMask);
@@ -1467,7 +1478,9 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         const char* shortName = (std::strncmp(nameBuf, "minecraft:", 10) == 0) ? (nameBuf + 10) : nameBuf;
         DecodedBlockStates cds{};
         TryReadBlockStatesSafe(blkPtr, cds);
-        uint32_t cMask = dxr::CutoutAlphaAtlas::Instance().LookupMaskId(std::string(shortName) + "_stage_" + std::to_string(cds.growth));
+        const std::string cropStageKey = std::string(shortName) + "_stage_" + std::to_string(cds.growth);
+        tileLookupKey = cropStageKey;
+        uint32_t cMask = dxr::CutoutAlphaAtlas::Instance().LookupMaskId(cropStageKey);
         if (cMask == 0u) cMask = dxr::CutoutAlphaAtlas::Instance().LookupMaskId(shortName);
         info.cutoutMaskId = static_cast<uint16_t>(cMask);
         const uint8_t m = resolveMat64(0);
@@ -1489,8 +1502,30 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
             static constexpr const char* kDoublePlantNames[6] = {
                 "tall_grass", "large_fern", "sunflower", "lilac", "rose_bush", "peony"
             };
-            floraKey = kDoublePlantNames[gds.doublePlantKind < 6u ? gds.doublePlantKind : 0u];
-            if (gds.doublePlantKind >= 2u) info.shapeKind = 2u;
+            static constexpr const char* kDoublePlantTexTop[6] = {
+                "double_plant_grass_top", "double_plant_fern_top",
+                "double_plant_sunflower_front", "double_plant_syringa_top",
+                "double_plant_rose_top", "double_plant_paeonia_top"
+            };
+            static constexpr const char* kDoublePlantTexBot[6] = {
+                "double_plant_grass_bottom", "double_plant_fern_bottom",
+                "double_plant_sunflower_bottom", "double_plant_syringa_bottom",
+                "double_plant_rose_bottom", "double_plant_paeonia_bottom"
+            };
+            const uint8_t dpKind = (gds.doublePlantKind < 6u) ? gds.doublePlantKind : 0u;
+            floraKey      = kDoublePlantNames[dpKind];
+            tileLookupKey = gds.upperBlock ? kDoublePlantTexTop[dpKind] : kDoublePlantTexBot[dpKind];
+            if (dpKind >= 2u) {
+                info.shapeKind   = 2u;
+                forceNoBiomeTint = true;
+            } else {
+                forceGrassTint   = true;
+            }
+        } else if (has("tall_grass") || has("large_fern")) {
+            tileLookupKey  = floraKey + (gds.upperBlock ? "_top" : "_bottom");
+            forceGrassTint = true;
+        } else if (has("short_grass") || has("tallgrass") || has("fern")) {
+            forceGrassTint = true;
         }
         uint32_t gMask = (info.shapeMeta != 0u)
             ? dxr::CutoutAlphaAtlas::Instance().LookupMaskId(floraKey + (gds.upperBlock ? "_top" : "_bottom"))
@@ -1678,7 +1713,14 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         if (const BedrockHostApiV3* hostV3 = QueryHostApiV3Streamer();
             hostV3 != nullptr && hostV3->QueryBlockTileIdsByNameV3 != nullptr) {
             BedrockHostBlockTileV3 tile{};
-            if (hostV3->QueryBlockTileIdsByNameV3(nameBuf, &tile) != 0) {
+            bool gotTile = false;
+            if (!tileLookupKey.empty()) {
+                gotTile = (hostV3->QueryBlockTileIdsByNameV3(tileLookupKey.c_str(), &tile) != 0);
+            }
+            if (!gotTile) {
+                gotTile = (hostV3->QueryBlockTileIdsByNameV3(nameBuf, &tile) != 0);
+            }
+            if (gotTile) {
                 info.topTileId    = tile.topTileId;
                 info.sideTileId   = tile.sideTileId ? tile.sideTileId : tile.topTileId;
                 info.bottomTileId = tile.bottomTileId ? tile.bottomTileId : info.sideTileId;
@@ -1687,6 +1729,13 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
                     info.packTintMode = tile.tintMode;
                 }
             }
+        }
+        if (forceNoBiomeTint) {
+            info.packTintMode = 0u;
+            info.tileFlags   &= static_cast<uint8_t>(~(BEDROCK_TILE_FLAG_TINT_TOP | BEDROCK_TILE_FLAG_TINT_SIDE));
+        } else if (forceGrassTint) {
+            if (info.packTintMode == 0u) info.packTintMode = 1u;
+            info.tileFlags |= static_cast<uint8_t>(BEDROCK_TILE_FLAG_TINT_TOP | BEDROCK_TILE_FLAG_TINT_SIDE);
         }
         // Keep Mojang's native animated block entities (chests/shulkers/pots/beds) unoccluded in Simple mode
         // while still keeping their proxy geometry in DXR TLAS for accurate shadows & GI bounces!
@@ -2038,10 +2087,15 @@ bool BuildSubchunkMeshFromChunks(
                             const uint8_t merBit = isTop ? BEDROCK_TILE_FLAG_TOP_MERS : (isBottom ? BEDROCK_TILE_FLAG_BOTTOM_MERS : BEDROCK_TILE_FLAG_SIDE_MERS);
                             if ((c.tileFlags & merBit) != 0u) flags |= (1u << 0); // kSimpleMetaFlagHasMers
 
+                            const bool wantAlphaSideTint = (!isTop && !isBottom && ((c.tileFlags & BEDROCK_TILE_FLAG_ALPHA_TINT_SIDE) != 0u));
                             const bool wantTint = isTop
                                 ? ((c.tileFlags & BEDROCK_TILE_FLAG_TINT_TOP) != 0u)
                                 : (!isBottom && ((c.tileFlags & BEDROCK_TILE_FLAG_TINT_SIDE) != 0u));
-                            if (wantTint && c.packTintMode != 0u) {
+                            if (wantAlphaSideTint) {
+                                // Retail grass_side.tga: alpha=1 grayscale grass rim gets biome tint, alpha=0 dirt stays untinted
+                                m.ipbrClass = static_cast<uint8_t>((m.ipbrClass & 0x7Fu) | dxr::kSimpleMetaIpbrAlphaTintBit);
+                                m.tintRgb24 = resolveBiomeTintRgb(c.packTintMode != 0u ? c.packTintMode : 1u);
+                            } else if (wantTint && c.packTintMode != 0u) {
                                 flags |= (1u << 1); // kSimpleMetaFlagBiomeTint
                                 m.tintRgb24 = resolveBiomeTintRgb(c.packTintMode);
                             } else if (m.tileId > 0u) {
@@ -2415,12 +2469,14 @@ bool BuildSubchunkMeshFromChunks(
     if ((outMesh.waterIdx.size() % 3u) != 0u) {
         outMesh.waterIdx.clear();
         outMesh.waterVerts.clear();
+        outMesh.waterMeta.clear();
     } else {
         const size_t wVertCount = outMesh.waterVerts.size();
         for (uint32_t idx : outMesh.waterIdx) {
             if (idx >= wVertCount) {
                 outMesh.waterIdx.clear();
                 outMesh.waterVerts.clear();
+                outMesh.waterMeta.clear();
                 break;
             }
         }
@@ -4089,7 +4145,14 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
     const auto rtCfg = core::SettingsStore::Instance().Snapshot();
     const bool isLowPower = (core::SettingsStore::Instance().Telemetry().presentMs >= 80.0);
     const bool isLowVramTier = rtCfg.simulate4GbVram || (interop::InteropHost::Instance().VramTier() != 0u);
-    const int kRad = (rtCfg.rtChunkDistance > 0) ? std::clamp(rtCfg.rtChunkDistance, 8, 32) : (isLowVramTier ? 9 : 11);
+    const int detectedNativeRad = std::clamp(
+        static_cast<int>(std::ceil(g_DetectedNativeChunks.load(std::memory_order_relaxed))) + 1,
+        12,
+        18
+    );
+    const int kRad = (rtCfg.rtChunkDistance > 0)
+        ? std::clamp(rtCfg.rtChunkDistance, 8, 32)
+        : (rtCfg.enableSimpleFrontend ? (isLowVramTier ? 10 : detectedNativeRad) : (isLowVramTier ? 9 : 11));
     const int kEvictRad = kRad + 2;
     const int kSwapRad  = std::min(kRad, 10);
     static int sPrevRtRad = -1;

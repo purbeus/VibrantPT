@@ -777,7 +777,14 @@ bool D3D12Runtime::RecordRdSpliceLists(
         lodIn.fogColor[2]     = lodFc.skyHorizon[2];
         lodIn.timeOfDayNorm   = lodFc.skyHorizon[3];
         lodIn.thunderLevel    = curTel.activeThunderLevel;
-        lodIn.detectedNativeRenderDistBlocks = std::clamp(interop::InteropHost::Instance().DetectedNativeDistBlocks(), 96.0f, 1024.0f);
+        const bool isLowVramLod = postSettings.simulate4GbVram || (interop::InteropHost::Instance().VramTier() != 0u);
+        const float maxSimpleStreamBlocks = static_cast<float>((postSettings.rtChunkDistance > 0)
+            ? std::clamp(postSettings.rtChunkDistance, 8, 32)
+            : (isLowVramLod ? 10 : 18)) * 16.0f;
+        lodIn.detectedNativeRenderDistBlocks = std::clamp(
+            std::min(interop::InteropHost::Instance().DetectedNativeDistBlocks(), maxSimpleStreamBlocks),
+            96.0f, 1024.0f
+        );
         lodIn.vramTier        = (postSettings.simulate4GbVram || interop::InteropHost::Instance().VramTier() != 0u) ? 1u : 0u;
         lodIn.preExposure     = 0.31f;
         lodIn.frameIndex      = frameIdx;
@@ -1784,7 +1791,14 @@ bool D3D12Runtime::RecordSimplePtSplice(
         lodIn.fogColor[2]     = lodFc.skyHorizon[2];
         lodIn.timeOfDayNorm   = lodFc.skyHorizon[3];
         lodIn.thunderLevel    = curTel.activeThunderLevel;
-        lodIn.detectedNativeRenderDistBlocks = std::clamp(interop::InteropHost::Instance().DetectedNativeDistBlocks(), 96.0f, 1024.0f);
+        const bool isLowVramLod = postSettings.simulate4GbVram || (interop::InteropHost::Instance().VramTier() != 0u);
+        const float maxSimpleStreamBlocks = static_cast<float>((postSettings.rtChunkDistance > 0)
+            ? std::clamp(postSettings.rtChunkDistance, 8, 32)
+            : (isLowVramLod ? 10 : 18)) * 16.0f;
+        lodIn.detectedNativeRenderDistBlocks = std::clamp(
+            std::min(interop::InteropHost::Instance().DetectedNativeDistBlocks(), maxSimpleStreamBlocks),
+            96.0f, 1024.0f
+        );
         lodIn.vramTier        = (postSettings.simulate4GbVram || interop::InteropHost::Instance().VramTier() != 0u) ? 1u : 0u;
         lodIn.preExposure     = 0.31f;
         lodIn.frameIndex      = frameIdx;
@@ -1978,6 +1992,7 @@ bool D3D12Runtime::RecordSimplePtSplice(
         std::lock_guard<std::mutex> lock(mMutex);
         mLastCpuPreDxrMs = preDxrMs;
         mLastCpuDxrMs    = dxrCpuMs;
+        mLastDlssOk      = dlssOk;
     }
 
     static bool sLoggedSimplePt = false;

@@ -260,6 +260,7 @@ void GpuDrivenTerrain::Shutdown() noexcept {
     mBlockMersArray.Reset();
     mDummyBlockArray.Reset();
     mBlockTileCount          = 0u;
+    mBlockAtlasRows          = 0u;
     mUploadedBlockAtlasEpoch = 0u;
     mDeferredHiZReleases.clear();
 
@@ -852,20 +853,25 @@ void GpuDrivenTerrain::SyncBlockTextureArrays(ID3D12GraphicsCommandList* cmdList
     uint32_t tileCount = 0u;
     uint32_t epoch     = 0u;
     if (sHostV3->GetBlockTextureAtlasV3(&albRgba, &merRgba, &tileSize, &tileCount, &epoch) == 0 ||
-        albRgba == nullptr || merRgba == nullptr || tileSize == 0u || tileCount <= 1u || tileCount > 2048u) {
+        albRgba == nullptr || merRgba == nullptr || tileSize == 0u || tileCount <= 1u || tileCount > 8192u) {
         return;
     }
     if (epoch == mUploadedBlockAtlasEpoch && mBlockAlbedoArray != nullptr && mBlockMersArray != nullptr) {
         return;
     }
 
+    constexpr uint32_t kAtlasCols = 64u;
+    const uint32_t atlasRows = (tileCount + kAtlasCols - 1u) / kAtlasCols;
+    const uint32_t atlasW    = kAtlasCols * tileSize;
+    const uint32_t atlasH    = atlasRows * tileSize;
+
     D3D12_HEAP_PROPERTIES hpDef{};
     hpDef.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC texDesc{};
     texDesc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    texDesc.Width            = tileSize;
-    texDesc.Height           = tileSize;
-    texDesc.DepthOrArraySize = static_cast<UINT16>(tileCount);
+    texDesc.Width            = atlasW;
+    texDesc.Height           = atlasH;
+    texDesc.DepthOrArraySize = 1u;
     texDesc.MipLevels        = 1u;
     texDesc.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
     texDesc.SampleDesc.Count = 1u;
@@ -880,11 +886,10 @@ void GpuDrivenTerrain::SyncBlockTextureArrays(ID3D12GraphicsCommandList* cmdList
         return;
     }
 
-    const uint32_t srcRowBytes  = tileSize * 4u;
-    const uint32_t rowPitch     = (srcRowBytes + 255u) & ~255u;
-    const uint32_t sliceStride  = (rowPitch * tileSize + 511u) & ~511u;
-    const uint64_t arrayUpBytes = static_cast<uint64_t>(sliceStride) * tileCount;
-    const uint64_t totalUpBytes = arrayUpBytes * 2ull;
+    const uint32_t rowBytes     = atlasW * 4u;
+    const uint32_t rowPitch     = (rowBytes + 255u) & ~255u;
+    const uint64_t texUpBytes   = (static_cast<uint64_t>(rowPitch) * atlasH + 511ull) & ~511ull;
+    const uint64_t totalUpBytes = texUpBytes * 2ull;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> upBuf;
     if (!CreateBufferResource(mDevice.Get(), totalUpBytes, D3D12_HEAP_TYPE_UPLOAD,
@@ -897,33 +902,37 @@ void GpuDrivenTerrain::SyncBlockTextureArrays(ID3D12GraphicsCommandList* cmdList
         return;
     }
 
-    auto copySlices = [&](const uint8_t* srcBase, uint64_t dstBufBase, ID3D12Resource* dstTex) {
+    auto uploadTiled2D = [&](const uint8_t* srcTiles, uint64_t dstBufBase, ID3D12Resource* dstTex) {
+        uint8_t* basePtr = mapped + dstBufBase;
+        std::memset(basePtr, 0, static_cast<size_t>(rowPitch) * atlasH);
+        const uint32_t tileRowBytes = tileSize * 4u;
         for (uint32_t s = 0u; s < tileCount; ++s) {
-            const uint8_t* srcSlice = srcBase + static_cast<size_t>(s) * tileSize * srcRowBytes;
-            const uint64_t dstOff   = dstBufBase + static_cast<uint64_t>(s) * sliceStride;
-            uint8_t* dstPtr         = mapped + dstOff;
+            const uint32_t tx = s & (kAtlasCols - 1u);
+            const uint32_t ty = s / kAtlasCols;
+            const uint8_t* srcTile = srcTiles + static_cast<size_t>(s) * tileSize * tileRowBytes;
             for (uint32_t y = 0u; y < tileSize; ++y) {
-                std::memcpy(dstPtr + static_cast<size_t>(y) * rowPitch, srcSlice + static_cast<size_t>(y) * srcRowBytes, srcRowBytes);
+                uint8_t* dstRow = basePtr + static_cast<size_t>(ty * tileSize + y) * rowPitch + static_cast<size_t>(tx) * tileRowBytes;
+                std::memcpy(dstRow, srcTile + static_cast<size_t>(y) * tileRowBytes, tileRowBytes);
             }
-            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-            dstLoc.pResource        = dstTex;
-            dstLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dstLoc.SubresourceIndex = s;
-            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-            srcLoc.pResource                         = upBuf.Get();
-            srcLoc.Type                              = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            srcLoc.PlacedFootprint.Offset            = dstOff;
-            srcLoc.PlacedFootprint.Footprint.Format  = DXGI_FORMAT_R8G8B8A8_UNORM;
-            srcLoc.PlacedFootprint.Footprint.Width   = tileSize;
-            srcLoc.PlacedFootprint.Footprint.Height  = tileSize;
-            srcLoc.PlacedFootprint.Footprint.Depth   = 1u;
-            srcLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
-            cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
         }
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource        = dstTex;
+        dstLoc.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.SubresourceIndex = 0u;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource                          = upBuf.Get();
+        srcLoc.Type                               = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        srcLoc.PlacedFootprint.Offset             = dstBufBase;
+        srcLoc.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srcLoc.PlacedFootprint.Footprint.Width    = atlasW;
+        srcLoc.PlacedFootprint.Footprint.Height   = atlasH;
+        srcLoc.PlacedFootprint.Footprint.Depth    = 1u;
+        srcLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
+        cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
     };
 
-    copySlices(albRgba, 0ull, newAlb.Get());
-    copySlices(merRgba, arrayUpBytes, newMer.Get());
+    uploadTiled2D(albRgba, 0ull, newAlb.Get());
+    uploadTiled2D(merRgba, texUpBytes, newMer.Get());
     upBuf->Unmap(0u, nullptr);
 
     D3D12_RESOURCE_BARRIER bar[2]{};
@@ -945,14 +954,15 @@ void GpuDrivenTerrain::SyncBlockTextureArrays(ID3D12GraphicsCommandList* cmdList
     mBlockAlbedoArray        = std::move(newAlb);
     mBlockMersArray          = std::move(newMer);
     mBlockTileCount          = tileCount;
+    mBlockAtlasRows          = atlasRows;
     mUploadedBlockAtlasEpoch = epoch;
 
-    char msg[224]{};
+    char msg[240]{};
     std::snprintf(
         msg, sizeof(msg),
-        "[SIMPLE_TEX_ARRAY] Uploaded active-pack block textures: epoch=%u tiles=%u (%ux%u, %.2f MB VRAM)",
-        epoch, tileCount, tileSize, tileSize,
-        static_cast<double>(tileCount) * tileSize * tileSize * 8.0 / (1024.0 * 1024.0)
+        "[SIMPLE_TEX_ATLAS] Uploaded uncapped active-pack block atlas: epoch=%u tiles=%u (%ux%u, %u rows, %.2f MB VRAM)",
+        epoch, tileCount, atlasW, atlasH, atlasRows,
+        static_cast<double>(atlasW) * atlasH * 8.0 / (1024.0 * 1024.0)
     );
     core::AsyncLogger::Instance().LogCalibration(msg);
 }
@@ -1093,17 +1103,25 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
             }
 
             // Fallback PBR from exact StandaloneChunkStreamer ipbrClass (used when !HAS_MERS)
-            const uint8_t ipbr = hasMeta ? meta.ipbrClass : 0u;
+            const uint8_t ipbr       = hasMeta ? static_cast<uint8_t>(meta.ipbrClass & 0x7Fu) : 0u;
+            const bool    alphaTint  = hasMeta && ((meta.ipbrClass & dxr::kSimpleMetaIpbrAlphaTintBit) != 0u);
+            uint8_t extraFlags8 = 0u;
+            if (alphaTint) extraFlags8 |= static_cast<uint8_t>(kTerrainQuadExtraAlphaTint);
+            // Crystal micro-sparkle strictly on genuine snow/packed_ice/blue_ice (NEVER grass/moss/dirt!)
+            if (ipbr == 31u || (matId == 5u && ipbr == 39u)) {
+                extraFlags8 |= static_cast<uint8_t>(kTerrainQuadExtraSnowIce);
+            }
+
             uint8_t rough8 = 204u;
             uint8_t metal4 = 0u;
             uint8_t emis4  = (matId >= 15u && matId <= 20u) ? 14u : 0u;
             uint8_t sss4   = 0u;
 
             if (isWaterQuad) {
-                rough8 = 14u; metal4 = 0u; sss4 = 6u; emis4 = 0u;
+                rough8 = 14u; metal4 = 0u; sss4 = 0u; emis4 = 0u;
             } else if (isGlassQuad) {
-                rough8 = 22u; metal4 = 0u; sss4 = 2u; emis4 = 0u;
-            } else if (isFoliageQuad || ipbr == 1u || ipbr == 64u || matId == 3u || matId == 42u || matId == 43u || matId == 44u) {
+                rough8 = 22u; metal4 = 0u; sss4 = 0u; emis4 = 0u;
+            } else if (isFoliageQuad || ipbr == 1u || ipbr == 64u || matId == 42u || matId == 43u || matId == 44u) {
                 rough8 = 204u; sss4 = 10u;
             } else if (ipbr == 28u || ipbr == 30u || matId == 11u || matId == 24u || matId == 25u || matId == 54u || matId == 56u || matId == 57u || matId == 58u) {
                 metal4 = 13u; rough8 = 64u;
@@ -1120,7 +1138,7 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
             uint32_t tintRgb24 = (hasMeta && meta.tintRgb24 != 0u)
                 ? (meta.tintRgb24 & 0x00FFFFFFu)
                 : (isWaterQuad ? 0x2D73D2u : kMat64Rgb[matId]);
-            if (tileId16 > 0u && (qFlags & kTerrainQuadFlagBiomeTint) == 0u && tintRgb24 == 0u) {
+            if (tileId16 > 0u && !alphaTint && (qFlags & kTerrainQuadFlagBiomeTint) == 0u && tintRgb24 == 0u) {
                 tintRgb24 = 0xFFFFFFu;
             }
 
@@ -1129,7 +1147,7 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
                 effNorm24, qFlags, tileId16,
                 rough8, emis4, metal4,
                 tintRgb24, sss4, 15u,
-                static_cast<uint16_t>(matId), ipbr
+                static_cast<uint16_t>(matId), ipbr, extraFlags8
             ));
         }
     };
@@ -1219,7 +1237,8 @@ void GpuDrivenTerrain::ReclaimRetired(uint64_t completedFenceValue) noexcept {
 uint32_t GpuDrivenTerrain::FlushUploads(
     ID3D12GraphicsCommandList* cmdList,
     uint32_t                   frameSlot,
-    uint64_t                   submitFenceValue
+    uint64_t                   submitFenceValue,
+    const float*               cameraPos
 ) noexcept {
     if (!mInitialized || cmdList == nullptr || mMappedStaging == nullptr) {
         return 0u;
@@ -1312,11 +1331,53 @@ uint32_t GpuDrivenTerrain::FlushUploads(
                 }
             }
 
-            const QuadRange newRange = mQuadAllocator.Allocate(qCount);
+            QuadRange newRange = mQuadAllocator.Allocate(qCount);
             if (!newRange.Valid()) {
+                // Proactively evict up to 48 farthest subchunks instead of silently dropping nearby coastal chunks!
+                if (cameraPos != nullptr && mSubchunkMap.size() > 64u) {
+                    std::vector<std::pair<float, dxr::SubchunkKey>> farKeys;
+                    farKeys.reserve(mSubchunkMap.size());
+                    for (const auto& kv : mSubchunkMap) {
+                        if (kv.first == item.key) continue;
+                        const float dx = static_cast<float>(kv.first.cx * 16 + 8) - cameraPos[0];
+                        const float dy = static_cast<float>(kv.first.cy * 16 + 8) - cameraPos[1];
+                        const float dz = static_cast<float>(kv.first.cz * 16 + 8) - cameraPos[2];
+                        farKeys.emplace_back(dx * dx + dy * dy + dz * dz, kv.first);
+                    }
+                    const size_t evCnt = (std::min)(farKeys.size(), static_cast<size_t>(48u));
+                    if (evCnt > 0u) {
+                        std::partial_sort(
+                            farKeys.begin(), farKeys.begin() + static_cast<ptrdiff_t>(evCnt), farKeys.end(),
+                            [](const auto& a, const auto& b) { return a.first > b.first; }
+                        );
+                        for (size_t ei = 0u; ei < evCnt; ++ei) {
+                            auto eit = mSubchunkMap.find(farKeys[ei].second);
+                            if (eit == mSubchunkMap.end()) continue;
+                            if (cursor + sizeof(SubchunkGpuDesc) <= slotCapBytes) {
+                                SubchunkGpuDesc emptyDesc{};
+                                const uint32_t srcOff = slotBaseBytes + cursor;
+                                std::memcpy(mMappedStaging + srcOff, &emptyDesc, sizeof(SubchunkGpuDesc));
+                                cursor += sizeof(SubchunkGpuDesc);
+                                copies.push_back(CopyOp{
+                                    mSubchunkDescBuf.Get(),
+                                    static_cast<uint64_t>(eit->second.slotIndex) * sizeof(SubchunkGpuDesc),
+                                    srcOff,
+                                    sizeof(SubchunkGpuDesc)
+                                });
+                            }
+                            if (eit->second.quadRange.Valid()) {
+                                mRetiredQuads.push_back(RetiredQuadRange{ eit->second.quadRange, submitFenceValue });
+                            }
+                            mRetiredSlots.push_back(RetiredSubchunkSlot{ eit->second.slotIndex, submitFenceValue });
+                            mSubchunkMap.erase(eit);
+                        }
+                    }
+                }
                 if (it == mSubchunkMap.end()) {
                     mFreeSlots.push_back(slot);
                 }
+                // Defer to next frame after retired ranges reclaim instead of permanently dropping!
+                deferred.push_back(std::move(item));
                 continue;
             }
 
@@ -1524,29 +1585,21 @@ bool GpuDrivenTerrain::CullAndRender(
         d.Buffer.StructureByteStride = sizeof(TerrainQuad);
         mDevice->CreateShaderResourceView(mQuadArenaBuf.Get(), &d, cpuAt(3u));
     }
-    // t2..t3 (terrain): Active resource-pack 16x16 RGBA8 Albedo & MERS Texture2DArray SRVs
+    // t2..t3 (terrain): Uncapped active resource-pack 16x16 RGBA8 Albedo & MERS 64-col 2D Tiled Atlases
     // t4 (terrain): Dummy 2D normal fallback
-    const bool hasPackArrays = (mBlockAlbedoArray != nullptr && mBlockMersArray != nullptr && mBlockTileCount > 1u);
+    const bool hasPackAtlas = (mBlockAlbedoArray != nullptr && mBlockMersArray != nullptr && mBlockAtlasRows > 0u);
     {
-        auto writeArraySrv = [&](uint32_t localIdx, ID3D12Resource* res, uint32_t arraySize) {
+        auto write2DSrv = [&](uint32_t localIdx, ID3D12Resource* res) {
             D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-            d.Format                         = DXGI_FORMAT_R8G8B8A8_UNORM;
-            d.ViewDimension                  = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-            d.Shader4ComponentMapping        = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            d.Texture2DArray.MipLevels       = 1u;
-            d.Texture2DArray.FirstArraySlice = 0u;
-            d.Texture2DArray.ArraySize       = (std::max)(arraySize, 1u);
+            d.Format                  = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
+            d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            d.Texture2D.MipLevels     = 1u;
             mDevice->CreateShaderResourceView(res, &d, cpuAt(localIdx));
         };
-        writeArraySrv(5u, hasPackArrays ? mBlockAlbedoArray.Get() : mDummyBlockArray.Get(), hasPackArrays ? mBlockTileCount : 1u);
-        writeArraySrv(6u, hasPackArrays ? mBlockMersArray.Get()   : mDummyBlockArray.Get(), hasPackArrays ? mBlockTileCount : 1u);
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC nd{};
-        nd.Format                  = DXGI_FORMAT_R8G8B8A8_UNORM;
-        nd.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
-        nd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        nd.Texture2D.MipLevels     = 1u;
-        mDevice->CreateShaderResourceView(mDummyBlockArray.Get(), &nd, cpuAt(7u));
+        write2DSrv(5u, hasPackAtlas ? mBlockAlbedoArray.Get() : mDummyBlockArray.Get());
+        write2DSrv(6u, hasPackAtlas ? mBlockMersArray.Get()   : mDummyBlockArray.Get());
+        write2DSrv(7u, mDummyBlockArray.Get());
     }
     (void)atlasCapture;
 
@@ -1604,8 +1657,8 @@ bool GpuDrivenTerrain::CullAndRender(
     frameCb.prevCameraPos[3]   = camera.FarPlane();
     frameCb.renderSize[0]      = targets.width;
     frameCb.renderSize[1]      = targets.height;
-    frameCb.hasAlbedoAtlas     = hasPackArrays ? 1u : 0u;
-    frameCb.hasMersAtlas       = hasPackArrays ? 1u : 0u;
+    frameCb.hasAlbedoAtlas     = hasPackAtlas ? mBlockAtlasRows : 0u;
+    frameCb.hasMersAtlas       = hasPackAtlas ? mBlockAtlasRows : 0u;
     frameCb.hasNormalAtlas     = 0u;
     frameCb.frameIndex         = frameIndex;
     frameCb.normalMapStrength  = 1.0f;

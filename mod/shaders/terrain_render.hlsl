@@ -25,6 +25,10 @@ static const uint TQUAD_FLAG_GLASS      = 1u << 5;
 static const uint TQUAD_FLAG_CROSS_UV   = 1u << 6;
 static const uint TQUAD_FLAG_HAS_TILE   = 1u << 7;
 
+// TerrainQuad::packedSemantic[24..31] extra flags
+static const uint TQUAD_EXTRA_ALPHA_TINT = 1u << 0; // Retail grass_side.tga: alpha=1 grass rim tinted, alpha=0 dirt untinted
+static const uint TQUAD_EXTRA_SNOW_ICE   = 1u << 1; // Genuine snow/ice subsurface (only blocks allowed to sparkle)
+
 // 40-byte exact sub-block/diagonal quad (matches GpuDrivenTerrain.h 1:1)
 struct TerrainQuad {
     uint p0xy;            // lo16=v0.x, hi16=v0.y (UNORM16 mapped to [-0.125..16.125])
@@ -36,7 +40,7 @@ struct TerrainQuad {
     uint packedNormFlags; // [0..7]=nx, [8..15]=ny, [16..23]=nz (snorm8), [24..31]=tquadFlags8
     uint packedTilePbr;   // [0..15]=tileId16, [16..23]=roughness8, [24..27]=emissive4, [28..31]=metal4
     uint packedTintSss;   // [0..7]=tintB, [8..15]=tintG, [16..23]=tintR (0x00RRGGBB), [24..27]=sss4, [28..31]=skyLight4
-    uint packedSemantic;  // [0..15]=blockId16, [16..23]=ipbrClass8, [24..31]=reserved
+    uint packedSemantic;  // [0..15]=blockId16, [16..23]=ipbrClass8, [24..31]=extraFlags8
 };
 
 struct SubchunkGpuDesc {
@@ -82,8 +86,8 @@ cbuffer TerrainDrawCB : register(b1, space0) {
 // Terrain resources (space0)
 StructuredBuffer<TerrainQuad>     g_QuadArena        : register(t0, space0);
 StructuredBuffer<SubchunkGpuDesc> g_Subchunks        : register(t1, space0);
-Texture2DArray<float4>            g_BlockAlbedoArray : register(t2, space0);
-Texture2DArray<float4>            g_BlockMersArray   : register(t3, space0);
+Texture2D<float4>                 g_BlockAlbedoAtlas : register(t2, space0); // 64 cols x g_HasAlbedoAtlas rows (16x16 tiles)
+Texture2D<float4>                 g_BlockMersAtlas   : register(t3, space0); // 64 cols x g_HasMersAtlas rows (16x16 tiles)
 Texture2D<float4>                 g_NormalAtlas      : register(t4, space0);
 
 // Actor G-buffer vertex pool (space1)
@@ -168,7 +172,7 @@ struct VSTerrainOut {
     nointerpolation float3  worldNormal  : TEXCOORD3;
     nointerpolation float3  tintLinear   : TEXCOORD4;
     nointerpolation uint    packedTilePbr: TEXCOORD5; // tileId16 | rough8 | emissive4 | metal4
-    nointerpolation uint    packedFlags  : TEXCOORD6; // [0..7]=tquadFlags8, [8..11]=sss4, [12..15]=sky4, [16..31]=blockId16
+    nointerpolation uint    packedFlags  : TEXCOORD6; // [0..7]=tquadFlags8, [8..11]=sss4, [12..15]=sky4, [16..23]=blockId8, [24..31]=extraFlags8
 };
 
 VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
@@ -237,9 +241,10 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
         float( q.packedTintSss         & 0xFFu)
     ) * (1.0f / 255.0f);
 
-    uint sss4      = (q.packedTintSss >> 24u) & 0xFu;
-    uint sky4      = (q.packedTintSss >> 28u) & 0xFu;
-    uint blockId16 = q.packedSemantic & 0xFFFFu;
+    uint sss4        = (q.packedTintSss >> 24u) & 0xFu;
+    uint sky4        = (q.packedTintSss >> 28u) & 0xFu;
+    uint blockId8    = q.packedSemantic & 0xFFu;
+    uint extraFlags8 = (q.packedSemantic >> 24u) & 0xFFu;
 
     VSTerrainOut o;
     o.svPos         = mul(float4(currRel, 1.0f), g_JitteredViewProj);
@@ -249,7 +254,7 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     o.worldNormal   = faceN;
     o.tintLinear    = SrgbToLinear(tintSrgb);
     o.packedTilePbr = q.packedTilePbr;
-    o.packedFlags   = tquadFlags8 | (sss4 << 8u) | (sky4 << 12u) | (blockId16 << 16u);
+    o.packedFlags   = tquadFlags8 | (sss4 << 8u) | (sky4 << 12u) | (blockId8 << 16u) | (extraFlags8 << 24u);
     return o;
 }
 
@@ -262,34 +267,45 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
     uint  tquadFlags  = inp.packedFlags & 0xFFu;
     float baseSss     = float((inp.packedFlags >> 8u) & 0xFu) * (1.0f / 15.0f);
     float skyLight    = float((inp.packedFlags >> 12u) & 0xFu) * (1.0f / 15.0f);
-    uint  blockId16   = (inp.packedFlags >> 16u) & 0xFFFFu;
+    uint  blockId16   = (inp.packedFlags >> 16u) & 0xFFu;
+    uint  extraFlags  = (inp.packedFlags >> 24u) & 0xFFu;
 
     float2 safeUv     = clamp(inp.tileUv, float2(0.001f, 0.001f), float2(0.999f, 0.999f));
-    bool   hasTile    = (g_HasAlbedoAtlas != 0u) && ((tquadFlags & TQUAD_FLAG_HAS_TILE) != 0u) && (tileId16 > 0u);
+    bool   hasTile    = (g_HasAlbedoAtlas > 0u) && ((tquadFlags & TQUAD_FLAG_HAS_TILE) != 0u) && (tileId16 > 0u);
+    float2 atlasUv    = float2(0.0f, 0.0f);
+    if (hasTile) {
+        uint tileX = tileId16 & 63u;
+        uint tileY = tileId16 >> 6u;
+        atlasUv = (float2(float(tileX), float(tileY)) + safeUv) * float2(1.0f / 64.0f, rcp(float(g_HasAlbedoAtlas)));
+    }
 
-    // 1. Unpolluted linear albedo from active resource-pack 16x16 Texture2DArray (zero baked vertex AO!)
+    // 1. Unpolluted linear albedo from uncapped 64-col active-pack 16x16 2D atlas (zero baked vertex AO!)
     float3 linearAlbedo = inp.tintLinear;
     if (hasTile) {
-        float4 texSample = g_BlockAlbedoArray.Sample(g_PointClamp, float3(safeUv, float(tileId16)));
+        float4 texSample = g_BlockAlbedoAtlas.Sample(g_PointClamp, atlasUv);
         if ((tquadFlags & (TQUAD_FLAG_CUTOUT | TQUAD_FLAG_GLASS)) != 0u) {
-            float cutRef = ((tquadFlags & TQUAD_FLAG_GLASS) != 0u) ? 0.15f : max(g_CutoutAlphaRef, 0.45f);
+            float cutRef = ((tquadFlags & TQUAD_FLAG_GLASS) != 0u) ? 0.12f : max(g_CutoutAlphaRef, 0.45f);
             clip(texSample.a - cutRef);
         }
         float3 texLinear = SrgbToLinear(texSample.rgb);
-        // Apply pure biome tint ONLY when flagged (grayscale grass_top / leaves / water); preserve pre-colored packs!
-        linearAlbedo = ((tquadFlags & TQUAD_FLAG_BIOME_TINT) != 0u)
-            ? (texLinear * inp.tintLinear)
-            : texLinear;
+        if ((extraFlags & TQUAD_EXTRA_ALPHA_TINT) != 0u) {
+            // Exact retail grass_side.tga: alpha=1 on grayscale grass overhang -> biome tint; alpha=0 on dirt -> untinted!
+            linearAlbedo = texLinear * lerp(float3(1.0f, 1.0f, 1.0f), inp.tintLinear, texSample.a);
+        } else if ((tquadFlags & TQUAD_FLAG_BIOME_TINT) != 0u) {
+            linearAlbedo = texLinear * inp.tintLinear;
+        } else {
+            linearAlbedo = texLinear;
+        }
     }
 
-    // 2. Per-texel PBR MERS from active pack (vanilla 1,322 _mer/_mers maps + user packs) or iPBR fallback
+    // 2. Per-texel PBR MERS from active pack (vanilla 1,322+ _mer/_mers maps + user packs) or iPBR fallback
     float metalness  = baseMetal;
     float emissive   = baseEmis;
     float roughness  = baseRough;
     float subsurface = baseSss;
 
-    if (hasTile && g_HasMersAtlas != 0u && ((tquadFlags & TQUAD_FLAG_HAS_MERS) != 0u)) {
-        float4 mers = g_BlockMersArray.Sample(g_PointClamp, float3(safeUv, float(tileId16)));
+    if (hasTile && g_HasMersAtlas > 0u && ((tquadFlags & TQUAD_FLAG_HAS_MERS) != 0u)) {
+        float4 mers = g_BlockMersAtlas.Sample(g_PointClamp, atlasUv);
         metalness  = mers.r;
         emissive   = max(mers.g, baseEmis);
         roughness  = clamp(mers.b, 0.04f, 1.0f);
@@ -299,27 +315,39 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
     // 3. Exact geometric world normal
     float3 worldN = normalize(inp.worldNormal);
 
-    // 4. ContractABI material bitflags
+    // 4. ContractABI material bitflags + exact composite.hlsl colortex3.a semantics:
+    //    - Water: MAT_FLAG_WATER_TRANSMISSIVE + c3.a == 0.0  -> composite.hlsl isWater = true
+    //    - Glass: MAT_FLAG_WATER_TRANSMISSIVE + c3.a == 0.25 -> composite.hlsl isGlass = true
+    //    - Snow/Ice only: c3.a += 0.02                       -> crystal sparkle strictly on snow/ice (never grass!)
+    bool isWater = (tquadFlags & TQUAD_FLAG_WATER) != 0u;
+    bool isGlass = (tquadFlags & TQUAD_FLAG_GLASS) != 0u;
+
     uint matFlags = 0u;
-    if (emissive > 0.02f) {
+    if (emissive > 0.02f && !isWater && !isGlass) {
         uint tier = (uint)clamp(round(emissive * 15.0f), 1.0f, 15.0f);
         matFlags |= (tier & MAT_EMISSIVE_TIER_MASK);
     }
-    if ((tquadFlags & (TQUAD_FLAG_FOLIAGE | TQUAD_FLAG_CUTOUT)) != 0u) {
+    if ((tquadFlags & (TQUAD_FLAG_FOLIAGE | TQUAD_FLAG_CUTOUT)) != 0u && !isWater && !isGlass) {
         matFlags |= MAT_FLAG_FOLIAGE_CUTOUT;
     }
-    if ((tquadFlags & TQUAD_FLAG_WATER) != 0u) {
+    if (isWater || isGlass) {
         matFlags |= MAT_FLAG_WATER_TRANSMISSIVE;
     }
 
     // 5. Dielectric/metallic F0 + VibrantPT disjoint colortex3.a band
     float3 f0 = lerp(float3(0.04f, 0.04f, 0.04f), saturate(linearAlbedo), metalness);
     float c3Alpha = 0.0f;
-    if (skyLight >= 0.94f) {
-        c3Alpha += 0.08f;
-    }
-    if (subsurface > 0.08f && (tquadFlags & TQUAD_FLAG_FOLIAGE) == 0u) {
-        c3Alpha += 0.02f;
+    if (isWater) {
+        c3Alpha = 0.0f;
+    } else if (isGlass) {
+        c3Alpha = 0.25f;
+    } else {
+        if (skyLight >= 0.94f) {
+            c3Alpha += 0.08f;
+        }
+        if ((extraFlags & TQUAD_EXTRA_SNOW_ICE) != 0u) {
+            c3Alpha += 0.02f;
+        }
     }
 
     // 6. Exact unjittered camera motion vector

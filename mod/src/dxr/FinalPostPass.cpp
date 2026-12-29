@@ -672,20 +672,27 @@ void FinalPostPass::Dispatch(
                                 fwdDepthStencilInput->GetDesc().Width == outW &&
                                 fwdDepthStencilInput->GetDesc().Height == outH &&
                                 ResolveStencilSrvFmt(fwdDepthStencilInput->GetDesc().Format) != DXGI_FORMAT_UNKNOWN);
+    const bool hasNativeGbuf = (nativeAlbedoInput != nullptr && nativeDepthInput != nullptr &&
+                                nativeAlbedoInput->GetDesc().Width == outW && nativeAlbedoInput->GetDesc().Height == outH &&
+                                nativeDepthInput->GetDesc().Width == outW && nativeDepthInput->GetDesc().Height == outH);
+    // CRITICAL (Phase 5C): Only run post-DLSS G-buffer texel-snap / generated-normal relief / Bayer crush when
+    // we have native-resolution G-buffers (VV 4K gbuf or 1:1 DLAA). Running them on a jittered 720p G-buffer
+    // overwrites DLSS-RR's 4K upscaled HDR with jittered 720p colortex1 albedo!
+    const bool canUseGbufDetail = hasNativeGbuf || (cb.gbufSize[0] == outW && cb.gbufSize[1] == outH);
     cb.flags =
-        ((!smoothPt && settings.lightingPipeline == 0 && settings.enablePostDlssSnap) ? (1u << 0) : 0u) |
-        ((!smoothPt && settings.enableGeneratedNormals) ? (1u << 1) : 0u) |
+        ((!smoothPt && canUseGbufDetail && settings.lightingPipeline == 0 && settings.enablePostDlssSnap) ? (1u << 0) : 0u) |
+        ((!smoothPt && canUseGbufDetail && settings.enableGeneratedNormals) ? (1u << 1) : 0u) |
         (settings.enableBloom            ? (1u << 2) : 0u) |
         (settings.enableUnderwaterFx     ? (1u << 3) : 0u) |
         (settings.showVersionBadge       ? (1u << 4) : 0u) |
-        ((!smoothPt && settings.lightingPipeline == 0 && settings.bayerCrush) ? (1u << 5) : 0u) |
+        ((!smoothPt && canUseGbufDetail && settings.lightingPipeline == 0 && settings.bayerCrush) ? (1u << 5) : 0u) |
         (hook::RenderDragonFrontend::Instance().IsRenderDragonPrimary() ? abi::kFinalPostFlagD3D12YDown : 0u) |
         (bindPreFwdHdr ? (1u << 7) : 0u) | ((handDepthInput != nullptr) ? (1u << 8) : 0u) |
         ((static_cast<uint32_t>(std::clamp(settings.postAaMode, 0, 2)) & 3u) << 9u) |
         ((static_cast<uint32_t>(std::clamp(settings.selectionOutlineMode, 0, 3)) & 3u) << 11u) |
         ((!smoothPt && settings.enableHueShift && settings.hueShiftStrength > 0.005f) ? (1u << 13) : 0u) |
         ((static_cast<uint32_t>(std::clamp(settings.hueShiftStrength * 127.5f + 0.5f, 0.0f, 255.0f)) & 0xFFu) << 14u) |
-        ((nativeAlbedoInput != nullptr && nativeDepthInput != nullptr && nativeAlbedoInput->GetDesc().Width == outW && nativeAlbedoInput->GetDesc().Height == outH && nativeDepthInput->GetDesc().Width == outW && nativeDepthInput->GetDesc().Height == outH) ? (1u << 22) : 0u) |
+        (hasNativeGbuf ? (1u << 22) : 0u) |
         (hasLod ? (1u << 23) : 0u) |
         ((hasLod && settings.lodEdgeDecontaminate) ? abi::kFinalPostFlagLodEdgeDecontam : 0u) |
         ((hasLod && settings.enablePhysicalAtmosphere) ? abi::kFinalPostFlagPhysicalAtmo : 0u) |

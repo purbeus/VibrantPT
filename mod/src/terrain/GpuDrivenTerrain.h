@@ -68,6 +68,9 @@ inline constexpr uint32_t kTerrainQuadFlagHasTile   = 1u << 7;
     return static_cast<uint16_t>(norm + 0.5f);
 }
 
+inline constexpr uint32_t kTerrainQuadExtraAlphaTint = 1u << 0;
+inline constexpr uint32_t kTerrainQuadExtraSnowIce   = 1u << 1;
+
 /// Helper to pack an exact 4-corner quad into a 40-byte TerrainQuad.
 [[nodiscard]] inline TerrainQuad PackExactTerrainQuad(
     const float p0[3],
@@ -84,7 +87,8 @@ inline constexpr uint32_t kTerrainQuadFlagHasTile   = 1u << 7;
     uint8_t     subsurface4,
     uint8_t     skyLight4,
     uint16_t    blockId16,
-    uint8_t     ipbrClass8
+    uint8_t     ipbrClass8,
+    uint8_t     extraFlags8 = 0u
 ) noexcept {
     TerrainQuad q{};
     q.p0xy            = static_cast<uint32_t>(EncodeQuadPos16(p0[0])) | (static_cast<uint32_t>(EncodeQuadPos16(p0[1])) << 16u);
@@ -101,7 +105,9 @@ inline constexpr uint32_t kTerrainQuadFlagHasTile   = 1u << 7;
     q.packedTintSss   = (tintRgb24 & 0x00FFFFFFu) |
                         (static_cast<uint32_t>(subsurface4 & 15u) << 24u) |
                         (static_cast<uint32_t>(skyLight4 & 15u) << 28u);
-    q.packedSemantic  = static_cast<uint32_t>(blockId16) | (static_cast<uint32_t>(ipbrClass8) << 16u);
+    q.packedSemantic  = static_cast<uint32_t>(blockId16) |
+                        (static_cast<uint32_t>(ipbrClass8) << 16u) |
+                        (static_cast<uint32_t>(extraFlags8) << 24u);
     return q;
 }
 
@@ -115,11 +121,11 @@ struct TerrainShaderBytecodes {
     D3D12_SHADER_BYTECODE depthBlitPs{};
 };
 
-/// Configuration for GpuDrivenTerrain (default budget fits comfortably inside LowVram4GB limits).
+/// Configuration for GpuDrivenTerrain (default budget fits comfortably inside Desktop8GB+; scales down on 4GB).
 struct GpuDrivenTerrainConfig {
-    uint32_t maxQuads          = 2u * 1024u * 1024u; // 2M exact quads = 80 MB persistent GPU arena
+    uint32_t maxQuads          = 4u * 1024u * 1024u; // 4M exact quads = 160 MB persistent GPU arena (covers 20-chunk flight!)
     uint32_t maxSubchunkSlots  = 32768u;             // 32K subchunk slots (1 MB desc + 640 KB indirect args)
-    uint32_t stagingRingBytes  = 16u * 1024u * 1024u; // 16 MB total (4 MB per async frame slot)
+    uint32_t stagingRingBytes  = 24u * 1024u * 1024u; // 24 MB total (6 MB per async frame slot)
     float    maxDrawDistBlocks = 0.0f;               // 0 = unlimited (frustum culling only)
     float    hizDepthBias      = 0.0005f;            // Conservative Reverse-Z occlusion bias
     bool     enableHiZCulling  = false;              // Disabled by default to prevent fast-turn 1-frame pop-in holes
@@ -201,7 +207,8 @@ public:
     uint32_t FlushUploads(
         ID3D12GraphicsCommandList* cmdList,
         uint32_t                   frameSlot,
-        uint64_t                   submitFenceValue
+        uint64_t                   submitFenceValue,
+        const float*               cameraPos = nullptr
     ) noexcept;
 
     /// Executes CSCullChunks + single-draw ExecuteIndirect terrain pass onto Reverse-Z D32_FLOAT + 5 MRTs.
@@ -435,11 +442,12 @@ private:
     bool     mHasPrevHiZValid = false;
     std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Resource>, uint32_t>> mDeferredHiZReleases;
 
-    // Active resource-pack 16x16 RGBA8 Albedo + MERS Texture2DArray (loaded from BedrockHostApiV3)
+    // Active resource-pack 16x16 RGBA8 Albedo + MERS 64-col 2D Tiled Atlas (uncapped up to 8,192 tiles!)
     Microsoft::WRL::ComPtr<ID3D12Resource>         mBlockAlbedoArray;
     Microsoft::WRL::ComPtr<ID3D12Resource>         mBlockMersArray;
     Microsoft::WRL::ComPtr<ID3D12Resource>         mDummyBlockArray;
     uint32_t                                       mBlockTileCount          = 0u;
+    uint32_t                                       mBlockAtlasRows          = 0u;
     uint32_t                                       mUploadedBlockAtlasEpoch = 0u;
 
     // Shader-visible CBV/SRV/UAV descriptor heap + transient DSV heap for D24S8 depth blit

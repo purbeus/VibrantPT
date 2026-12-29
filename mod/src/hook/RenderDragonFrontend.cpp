@@ -106,7 +106,8 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     if (!std::filesystem::exists(matDir, ec)) return;
     static const std::unordered_set<std::string> kSkipSet = {
         "Clouds.material.bin", "CloudsForwardPBR.material.bin",
-        "SunMoonForwardPBR.material.bin", "StarsForwardPBR.material.bin",
+        "SunMoon.material.bin", "SunMoonForwardPBR.material.bin",
+        "Stars.material.bin", "StarsForwardPBR.material.bin",
         "Sky.material.bin", "SkyForwardPBR.material.bin", "EndSky.material.bin", "EndSkyForwardPBR.material.bin", "Cubemap.material.bin",
         "Bloom.material.bin",
         "DeferredMixedResolutionSurfaceRadiance.material.bin",
@@ -1538,10 +1539,11 @@ bool RenderDragonFrontend::ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) co
             inSimpleScene = true;
         }
         // Phase 5C: When GPU-driven Simple Frontend is active with uploaded chunks, suppress ONLY exact
-        // RenderChunk/RenderChunkBillboard/TextureShiftRenderChunk draws (163 zero-collision retail digests).
-        // Mobs, banners, chests, shulkers, signs, beacon beams, particles, clouds, hand, and UI stay 100% intact!
+        // RenderChunk* (163 zero-collision digests) and Clouds/Sky/SunMoon/Stars (106 zero-collision digests).
+        // Mobs, banners, chests, shulkers, signs, beacon beams, particles, held items, and UI stay 100% intact!
         if (inSimpleScene &&
-            pso == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk) &&
+            (pso == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk) ||
+             pso == static_cast<uint8_t>(PsoClass::ExactSkip)) &&
             mSkipSimpleTerrainChunks.load(std::memory_order_relaxed)) {
             mSkippedSimpleTerrainDraws.fetch_add(1u, std::memory_order_relaxed);
             return true;

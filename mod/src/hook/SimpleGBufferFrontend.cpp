@@ -441,14 +441,23 @@ bool SimpleGBufferFrontend::EnsureRenderTargets(uint32_t width, uint32_t height)
     D3D12_CLEAR_VALUE cZero{};
     cZero.Color[0] = 0.0f; cZero.Color[1] = 0.0f; cZero.Color[2] = 0.0f; cZero.Color[3] = 0.0f;
 
+    D3D12_CLEAR_VALUE cSky1{};
+    cSky1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    cSky1.Color[0] = 1.0f; cSky1.Color[1] = 1.0f; cSky1.Color[2] = 1.0f; cSky1.Color[3] = 0.0f;
+    D3D12_CLEAR_VALUE cSky2{};
+    cSky2.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    cSky2.Color[0] = 0.04f; cSky2.Color[1] = 0.04f; cSky2.Color[2] = 0.04f; cSky2.Color[3] = 1.0f;
+    D3D12_CLEAR_VALUE cSky3{};
+    cSky3.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    cSky3.Color[0] = 0.0f; cSky3.Color[1] = -1.0f; cSky3.Color[2] = 0.0f; cSky3.Color[3] = 0.0f;
+
     const D3D12_RESOURCE_FLAGS rtUav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-    cZero.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mColortex1)) return false;
-    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mColortex2)) return false;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cSky1, mColortex1)) return false;
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cSky2, mColortex2)) return false;
 
+    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cSky3, mColortex3)) return false;
     cZero.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mColortex3)) return false;
     if (!CreateTex2D(mDevice.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, rtUav, D3D12_RESOURCE_STATE_RENDER_TARGET, &cZero, mNativeHdrRgba16f)) return false;
 
     cZero.Format = DXGI_FORMAT_R16G16_FLOAT;
@@ -634,9 +643,14 @@ bool SimpleGBufferFrontend::ExecuteFrame(
     mFrameIndex.store(frameIndex, std::memory_order_relaxed);
     TickDeferredReleasesLocked();
     mGpuTerrain.ReclaimRetired(completedFenceValue);
-    mGpuTerrain.FlushUploads(cmdList, frameSlot, submitFenceValue);
+    mGpuTerrain.FlushUploads(cmdList, frameSlot, submitFenceValue, camera.CameraPos());
 
+    // Neutral valid sky guide buffer clears for DLSS-RR (matching gbuffer_rd_unpack.hlsl sky guides!)
+    const float clearSky1[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+    const float clearSky2[4] = { 0.04f, 0.04f, 0.04f, 1.0f };
+    const float clearSky3[4] = { 0.0f, -1.0f, 0.0f, 0.0f };
     const float clearZero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const float* rtClears[5] = { clearSky1, clearSky2, clearSky3, clearZero, clearZero };
     D3D12_CPU_DESCRIPTOR_HANDLE rtvBase = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
     terrain::TerrainRenderTargets rt{};
     rt.width         = mWidth;
@@ -647,7 +661,7 @@ bool SimpleGBufferFrontend::ExecuteFrame(
     for (uint32_t i = 0u; i < 5u; ++i) {
         rt.rtvHandles[i] = rtvBase;
         rt.rtvHandles[i].ptr += static_cast<SIZE_T>(i) * mRtvInc;
-        cmdList->ClearRenderTargetView(rt.rtvHandles[i], clearZero, 0u, nullptr);
+        cmdList->ClearRenderTargetView(rt.rtvHandles[i], rtClears[i], 0u, nullptr);
     }
     cmdList->ClearDepthStencilView(rt.dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0u, 0u, nullptr);
 
