@@ -1881,7 +1881,8 @@ bool D3D12Runtime::RecordSimplePtSplice(
         tel.ResolveSlice(cmdList, telSlot, 0u, core::FrameTelemetry::kQueriesPerSlot);
     }
 
-    // One-shot zero-overhead center-pixel probe (reads 1x1 pixel of mDepthD32f, mColortex1, mRdOutputLdr once)
+    // One-shot zero-overhead center-pixel probe (reads 1x1 pixel of color textures mColortex1 & mRdOutputLdr only;
+    // never sub-box CopyTextureRegion on depth-stencil textures which is illegal on D3D12!).
     {
         static Microsoft::WRL::ComPtr<ID3D12Resource> sProbeRb;
         static uint64_t sProbeFence = 0ull;
@@ -1889,20 +1890,18 @@ bool D3D12Runtime::RecordSimplePtSplice(
         const auto gStatsProbe = sf.GpuTerrain().Stats();
         if (sProbeState == 1u && sProbeRb && completedFence >= sProbeFence) {
             void* p = nullptr;
-            D3D12_RANGE rr{ 0u, 768u };
+            D3D12_RANGE rr{ 0u, 512u };
             if (SUCCEEDED(sProbeRb->Map(0u, &rr, &p)) && p != nullptr) {
                 const auto* b = static_cast<const uint8_t*>(p);
-                float revZ = 0.0f;
-                std::memcpy(&revZ, b + 0u, 4u);
-                const uint8_t c1r = b[256u], c1g = b[257u], c1b = b[258u], c1a = b[259u];
-                const uint8_t lr  = b[512u], lg  = b[513u], lb  = b[514u], la  = b[515u];
+                const uint8_t c1r = b[0u], c1g = b[1u], c1b = b[2u], c1a = b[3u];
+                const uint8_t lr  = b[256u], lg = b[257u], lb = b[258u], la = b[259u];
                 D3D12_RANGE nr{ 0u, 0u };
                 sProbeRb->Unmap(0u, &nr);
                 char prb[256]{};
                 std::snprintf(
                     prb, sizeof(prb),
-                    "[PHASE5C_PROBE] center revZ=%.6f c1=(%u,%u,%u,f=0x%02X) ldr=(%u,%u,%u,%u) compOk=%d subchunks=%u quads=%u",
-                    revZ, c1r, c1g, c1b, c1a, lr, lg, lb, la, compOk ? 1 : 0, gStatsProbe.activeSubchunks, gStatsProbe.usedQuads
+                    "[PHASE5C_PROBE] center c1=(%u,%u,%u,f=0x%02X) ldr=(%u,%u,%u,%u) compOk=%d subchunks=%u quads=%u",
+                    c1r, c1g, c1b, c1a, lr, lg, lb, la, compOk ? 1 : 0, gStatsProbe.activeSubchunks, gStatsProbe.usedQuads
                 );
                 WriteCalibrationLine(prb);
                 LogInfoLine(prb);
@@ -1910,12 +1909,12 @@ bool D3D12Runtime::RecordSimplePtSplice(
             sProbeRb.Reset();
             sProbeState = 2u;
         } else if (sProbeState == 0u && compOk && gStatsProbe.activeSubchunks >= 32u &&
-                   sf.DepthD32fResource() != nullptr && sf.Colortex1Resource() != nullptr && mRdOutputLdr != nullptr) {
+                   sf.Colortex1Resource() != nullptr && mRdOutputLdr != nullptr) {
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_READBACK;
             D3D12_RESOURCE_DESC rbd{};
             rbd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rbd.Width            = 1024ull;
+            rbd.Width            = 512ull;
             rbd.Height           = 1u;
             rbd.DepthOrArraySize = 1u;
             rbd.MipLevels        = 1u;
@@ -1924,7 +1923,7 @@ bool D3D12Runtime::RecordSimplePtSplice(
             if (SUCCEEDED(mDevice->CreateCommittedResource(
                     &hp, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST,
                     nullptr, IID_PPV_ARGS(sProbeRb.ReleaseAndGetAddressOf())))) {
-                D3D12_RESOURCE_BARRIER pb[3]{};
+                D3D12_RESOURCE_BARRIER pb[2]{};
                 auto mkB = [&](uint32_t idx, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
                     pb[idx].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     pb[idx].Transition.pResource   = r;
@@ -1932,20 +1931,19 @@ bool D3D12Runtime::RecordSimplePtSplice(
                     pb[idx].Transition.StateBefore = a;
                     pb[idx].Transition.StateAfter  = b;
                 };
-                mkB(0u, sf.DepthD32fResource(), D3D12_RESOURCE_STATE_DEPTH_WRITE,      D3D12_RESOURCE_STATE_COPY_SOURCE);
-                mkB(1u, sf.Colortex1Resource(), D3D12_RESOURCE_STATE_RENDER_TARGET,    D3D12_RESOURCE_STATE_COPY_SOURCE);
-                mkB(2u, mRdOutputLdr.Get(),     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                cmdList->ResourceBarrier(3u, pb);
+                mkB(0u, sf.Colortex1Resource(), D3D12_RESOURCE_STATE_RENDER_TARGET,    D3D12_RESOURCE_STATE_COPY_SOURCE);
+                mkB(1u, mRdOutputLdr.Get(),     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                cmdList->ResourceBarrier(2u, pb);
 
                 auto copy1px = [&](ID3D12Resource* src, DXGI_FORMAT fmt, uint32_t px, uint32_t py, uint64_t rbOff) {
                     D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-                    dstLoc.pResource                         = sProbeRb.Get();
-                    dstLoc.Type                              = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                    dstLoc.PlacedFootprint.Offset            = rbOff;
-                    dstLoc.PlacedFootprint.Footprint.Format  = fmt;
-                    dstLoc.PlacedFootprint.Footprint.Width   = 1u;
-                    dstLoc.PlacedFootprint.Footprint.Height  = 1u;
-                    dstLoc.PlacedFootprint.Footprint.Depth   = 1u;
+                    dstLoc.pResource                          = sProbeRb.Get();
+                    dstLoc.Type                               = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    dstLoc.PlacedFootprint.Offset             = rbOff;
+                    dstLoc.PlacedFootprint.Footprint.Format   = fmt;
+                    dstLoc.PlacedFootprint.Footprint.Width    = 1u;
+                    dstLoc.PlacedFootprint.Footprint.Height   = 1u;
+                    dstLoc.PlacedFootprint.Footprint.Depth    = 1u;
                     dstLoc.PlacedFootprint.Footprint.RowPitch = 256u;
                     D3D12_TEXTURE_COPY_LOCATION srcLoc{};
                     srcLoc.pResource        = src;
@@ -1954,14 +1952,13 @@ bool D3D12Runtime::RecordSimplePtSplice(
                     D3D12_BOX box{ px, py, 0u, px + 1u, py + 1u, 1u };
                     cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, &box);
                 };
-                copy1px(sf.DepthD32fResource(), DXGI_FORMAT_R32_FLOAT,       scaledW / 2u, scaledH / 2u, 0ull);
-                copy1px(sf.Colortex1Resource(), DXGI_FORMAT_R8G8B8A8_UNORM,  scaledW / 2u, scaledH / 2u, 256ull);
-                copy1px(mRdOutputLdr.Get(),     DXGI_FORMAT_R8G8B8A8_UNORM,  outW / 2u,    outH / 2u,    512ull);
+                copy1px(sf.Colortex1Resource(), DXGI_FORMAT_R8G8B8A8_UNORM, scaledW / 2u, scaledH / 2u, 0ull);
+                copy1px(mRdOutputLdr.Get(),     DXGI_FORMAT_R8G8B8A8_UNORM, outW / 2u,    outH / 2u,    256ull);
 
-                for (uint32_t i = 0u; i < 3u; ++i) {
+                for (uint32_t i = 0u; i < 2u; ++i) {
                     std::swap(pb[i].Transition.StateBefore, pb[i].Transition.StateAfter);
                 }
-                cmdList->ResourceBarrier(3u, pb);
+                cmdList->ResourceBarrier(2u, pb);
                 sProbeFence = nextFenceVal;
                 sProbeState = 1u;
             }

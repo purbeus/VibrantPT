@@ -1266,9 +1266,10 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateCommittedResource(
     RenderDragonDumper::Instance().InitializeOnce();
     RenderDragonFrontend::Instance().InitializeOnce();
     const bool isRdPrimary = RenderDragonFrontend::Instance().IsRenderDragonPrimary();
-    // Promote scene-sized typed depth textures (D24S8 / D32F / D32S8, 1x or MSAA) to SRV-able typeless formats
-    // so Simple/Fancy mode BedrockLOD and Phase 5 depth blit can sample Mojang's depth cleanly without DENY_SHADER_RESOURCE.
-    if (pHeapProperties != nullptr && pHeapProperties->Type == D3D12_HEAP_TYPE_DEFAULT &&
+    // Promote scene-sized typed depth textures (D24S8 / D32F / D32S8, 1x or MSAA, DEFAULT or CUSTOM heap)
+    // to SRV-able typeless formats so Simple/Fancy BedrockLOD and Phase 5 composite can sample Mojang's depth cleanly.
+    if (pHeapProperties != nullptr &&
+        (pHeapProperties->Type == D3D12_HEAP_TYPE_DEFAULT || pHeapProperties->Type == D3D12_HEAP_TYPE_CUSTOM) &&
         pDesc != nullptr &&
         pDesc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
         pDesc->Width >= 640ull && pDesc->Height >= 360u &&
