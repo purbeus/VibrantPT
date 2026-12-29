@@ -1590,7 +1590,12 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
             const DWORD n = GetEnvironmentVariableA("VIBRANTPT_RD_SPLICE", buf, sizeof(buf));
             return (n > 0u && buf[0] == '0');
         }();
-        const bool bypassVv = core::SettingsStore::Instance().Snapshot().bypassToVibrantVisuals;
+        static const bool sHookPassthroughEnv = []() noexcept {
+            char buf[16]{};
+            const DWORD n = GetEnvironmentVariableA("VIBRANTPT_HOOK_PASSTHROUGH", buf, sizeof(buf));
+            return (n > 0u && buf[0] == '1');
+        }();
+        const bool bypassVv = sHookPassthroughEnv || core::SettingsStore::Instance().Snapshot().bypassToVibrantVisuals;
         core::g_BypassToVibrantVisuals.store(bypassVv, std::memory_order_relaxed);
         static bool sWasBypassed = false;
         if (sWasBypassed && !bypassVv) {
