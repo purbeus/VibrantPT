@@ -40,11 +40,13 @@ bool IsDeadVvFormat(DXGI_FORMAT fmt) noexcept {
     }
 }
 
-thread_local ID3D12GraphicsCommandList* tl_LastCmd     = nullptr;
-thread_local uintptr_t                  tl_OrigPso     = 0u;
-thread_local uint8_t                    tl_OmSkip      = 0u;
-thread_local uint8_t                    tl_PsoSkip     = 0u;
-thread_local uint8_t                    tl_IsOpaqueMrt = 0u;
+thread_local ID3D12GraphicsCommandList* tl_LastCmd       = nullptr;
+thread_local uintptr_t                  tl_OrigPso       = 0u;
+thread_local uint8_t                    tl_OmSkip        = 0u;
+thread_local uint8_t                    tl_PsoSkip       = 0u;
+thread_local uint8_t                    tl_IsOpaqueMrt   = 0u;
+thread_local uint8_t                    tl_IsSimpleScene = 0u;
+thread_local std::atomic<uint32_t>*     tl_SimpleDraws   = nullptr;
 std::atomic<ID3D12GraphicsCommandList*> g_HandForwardCmdList{ nullptr };
 std::unordered_set<std::string>         g_SkipMatDigests;
 std::unordered_set<std::string>         g_ActorPrepassDigests;
@@ -441,11 +443,13 @@ const RenderDragonFrontend::CmdSkipEntry* RenderDragonFrontend::FindCmdEntry(ID3
 
 void RenderDragonFrontend::ClearCmdSkipTable() noexcept {
     for (auto& slot : mCmdSkipTable) {
+        slot.simpleDraws.store(0u, std::memory_order_relaxed);
         slot.omSkip.store(0u, std::memory_order_relaxed);
         slot.psoSkip.store(0u, std::memory_order_relaxed);
         slot.isOpaqueMrt.store(0u, std::memory_order_relaxed);
         slot.hasBarrierOrDispatch.store(0u, std::memory_order_relaxed);
         slot.isMeshFallback.store(0u, std::memory_order_relaxed);
+        slot.isSimpleScene.store(0u, std::memory_order_relaxed);
         slot.origPso.store(0u, std::memory_order_relaxed);
         slot.cmdPtr.store(0u, std::memory_order_release);
     }
@@ -839,11 +843,17 @@ void RenderDragonFrontend::OnCommandListReset(ID3D12GraphicsCommandList* cmdList
         tl_OrigPso     = 0u;
     }
     if (auto* e = FindOrInsertCmdEntry(cmdList)) {
+        e->simpleDraws.store(0u, std::memory_order_relaxed);
         e->omSkip.store(0u, std::memory_order_relaxed);
         e->psoSkip.store(0u, std::memory_order_relaxed);
         e->isOpaqueMrt.store(0u, std::memory_order_relaxed); e->hasBarrierOrDispatch.store(0u, std::memory_order_relaxed);
         e->isMeshFallback.store(0u, std::memory_order_relaxed);
+        e->isSimpleScene.store(0u, std::memory_order_relaxed);
         e->origPso.store(0u, std::memory_order_relaxed);
+    }
+    if (tl_LastCmd == cmdList) {
+        tl_IsSimpleScene = 0u;
+        tl_SimpleDraws   = nullptr;
     }
 }
 
@@ -1223,9 +1233,33 @@ void RenderDragonFrontend::OnOMSetRenderTargets(
                         if (mSimpleDepthStateAfter.find(cmdList) == mSimpleDepthStateAfter.end()) {
                             mSimpleDepthStateAfter[cmdList] = D3D12_RESOURCE_STATE_DEPTH_WRITE;
                         }
+                        if (auto* e = FindOrInsertCmdEntry(cmdList)) {
+                            e->isSimpleScene.store(1u, std::memory_order_relaxed);
+                            tl_LastCmd       = cmdList;
+                            tl_IsSimpleScene = 1u;
+                            tl_SimpleDraws   = &e->simpleDraws;
+                            tl_OmSkip        = e->omSkip.load(std::memory_order_relaxed);
+                            tl_PsoSkip       = e->psoSkip.load(std::memory_order_relaxed);
+                            tl_OrigPso       = e->origPso.load(std::memory_order_relaxed);
+                            tl_IsOpaqueMrt   = e->isOpaqueMrt.load(std::memory_order_relaxed);
+                        }
+                    }
+                } else if (cmdList != nullptr) {
+                    if (auto* e = FindCmdEntry(cmdList)) {
+                        const_cast<CmdSkipEntry*>(e)->isSimpleScene.store(0u, std::memory_order_relaxed);
+                    }
+                    if (tl_LastCmd == cmdList) {
+                        tl_IsSimpleScene = 0u;
                     }
                 }
             }
+        }
+    } else if (!mTargets.gbufSeenThisFrame && cmdList != nullptr) {
+        if (const auto* e = FindCmdEntry(cmdList)) {
+            const_cast<CmdSkipEntry*>(e)->isSimpleScene.store(0u, std::memory_order_relaxed);
+        }
+        if (tl_LastCmd == cmdList) {
+            tl_IsSimpleScene = 0u;
         }
     }
     if (mLocked && numRTVs >= 1u && rtvs[0] != nullptr && rtvs[0] == mTargets.deferredHdr &&
@@ -1388,6 +1422,32 @@ bool RenderDragonFrontend::IsSimpleHandClearCmdList(ID3D12GraphicsCommandList* c
     return mSimpleHandClearCmdLists.find(cmdList) != mSimpleHandClearCmdLists.end();
 }
 
+uint32_t RenderDragonFrontend::GetSimpleSceneDrawCount(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return 0u;
+    if (const auto* e = FindCmdEntry(cmdList)) {
+        return e->simpleDraws.load(std::memory_order_relaxed);
+    }
+    return 0u;
+}
+
+bool RenderDragonFrontend::TryGetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES& outState) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto it = mSimpleColorStateAfter.find(cmdList);
+    if (it == mSimpleColorStateAfter.end()) return false;
+    outState = it->second;
+    return true;
+}
+
+bool RenderDragonFrontend::TryGetSimpleDepthStateAfter(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES& outState) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    std::lock_guard<std::mutex> lock(mMutex);
+    const auto it = mSimpleDepthStateAfter.find(cmdList);
+    if (it == mSimpleDepthStateAfter.end()) return false;
+    outState = it->second;
+    return true;
+}
+
 D3D12_RESOURCE_STATES RenderDragonFrontend::GetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList) const noexcept {
     if (!mEnabled || cmdList == nullptr) return D3D12_RESOURCE_STATE_RENDER_TARGET;
     std::lock_guard<std::mutex> lock(mMutex);
@@ -1451,6 +1511,13 @@ bool RenderDragonFrontend::ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) co
         mOpaquePrepassDraws.fetch_add(1u, std::memory_order_relaxed);
     }
     if (!mLastFrameSpliced.load(std::memory_order_relaxed)) {
+        if (tl_LastCmd == cmdList) {
+            if (tl_IsSimpleScene != 0u && tl_SimpleDraws != nullptr) {
+                tl_SimpleDraws->fetch_add(1u, std::memory_order_relaxed);
+            }
+        } else if (const auto* e = FindCmdEntry(cmdList); e != nullptr && e->isSimpleScene.load(std::memory_order_relaxed) != 0u) {
+            const_cast<CmdSkipEntry*>(e)->simpleDraws.fetch_add(1u, std::memory_order_relaxed);
+        }
         return false;
     }
     if (pso == static_cast<uint8_t>(PsoClass::UiKeep) ||
@@ -1777,11 +1844,13 @@ void RenderDragonFrontend::OnPresent(uint32_t frameIndex) noexcept {
         mSimpleDepthStateAfter.clear();
     }
     ClearCmdSkipTable();
-    tl_LastCmd     = nullptr;
-    tl_OrigPso     = 0u;
-    tl_OmSkip      = 0u;
-    tl_PsoSkip     = 0u;
-    tl_IsOpaqueMrt = 0u;
+    tl_LastCmd       = nullptr;
+    tl_OrigPso       = 0u;
+    tl_OmSkip        = 0u;
+    tl_PsoSkip       = 0u;
+    tl_IsOpaqueMrt   = 0u;
+    tl_IsSimpleScene = 0u;
+    tl_SimpleDraws   = nullptr;
 
     const uint32_t sd  = mSkippedShadowDraws.exchange(0u, std::memory_order_relaxed);
     const uint32_t vd  = mSkippedVvDraws.exchange(0u, std::memory_order_relaxed);
@@ -1853,11 +1922,13 @@ void RenderDragonFrontend::OnBeforeResize() noexcept {
     mForwardSpliceActive.store(false, std::memory_order_relaxed);
     mCurrentFrameHasForwardSplice.store(false, std::memory_order_relaxed);
     ClearCmdSkipTable();
-    tl_LastCmd     = nullptr;
-    tl_OrigPso     = 0u;
-    tl_OmSkip      = 0u;
-    tl_PsoSkip     = 0u;
-    tl_IsOpaqueMrt = 0u;
+    tl_LastCmd       = nullptr;
+    tl_OrigPso       = 0u;
+    tl_OmSkip        = 0u;
+    tl_PsoSkip       = 0u;
+    tl_IsOpaqueMrt   = 0u;
+    tl_IsSimpleScene = 0u;
+    tl_SimpleDraws   = nullptr;
     mLocked    = false;
     mLoggedW   = 0u;
     mLoggedH   = 0u;

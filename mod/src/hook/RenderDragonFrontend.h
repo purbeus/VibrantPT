@@ -105,6 +105,9 @@ public:
     [[nodiscard]] bool IsSimpleSceneCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsSimpleResolveCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsSimpleHandClearCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] uint32_t GetSimpleSceneDrawCount(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool TryGetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES& outState) const noexcept;
+    [[nodiscard]] bool TryGetSimpleDepthStateAfter(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES& outState) const noexcept;
     [[nodiscard]] D3D12_RESOURCE_STATES GetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] D3D12_RESOURCE_STATES GetSimpleDepthStateAfter(ID3D12GraphicsCommandList* cmdList) const noexcept;
 
@@ -173,11 +176,13 @@ private:
     struct alignas(32) CmdSkipEntry {
         std::atomic<uintptr_t> cmdPtr{ 0u };
         std::atomic<uintptr_t> origPso{ 0u };
-        std::atomic<uint8_t>   omSkip{ 0u };      // 0=none, 1=shadow, 2=deadVv
-        std::atomic<uint8_t>   psoSkip{ 0u };     // 0=unknown, 1=shadow, 2=deadVv, 3=forceAllow, 4=vvCompute, 9/10=neutral
-        std::atomic<uint8_t>   isOpaqueMrt{ 0u }; // 1=main 3-MRT G-buffer + opaqueDepth bound on this cmdList
+        std::atomic<uint32_t>  simpleDraws{ 0u };    // Draw count while Simple-mode sceneColor+sceneDepth is bound
+        std::atomic<uint8_t>   omSkip{ 0u };         // 0=none, 1=shadow, 2=deadVv
+        std::atomic<uint8_t>   psoSkip{ 0u };        // 0=unknown, 1=shadow, 2=deadVv, 3=forceAllow, 4=vvCompute, 9/10=neutral
+        std::atomic<uint8_t>   isOpaqueMrt{ 0u };    // 1=main 3-MRT G-buffer + opaqueDepth bound on this cmdList
         std::atomic<uint8_t>   hasBarrierOrDispatch{ 0u };
         std::atomic<uint8_t>   isMeshFallback{ 0u }; // 1=MeshFallbackPrepass (0x80) recorded on this cmdList
+        std::atomic<uint8_t>   isSimpleScene{ 0u };  // 1=Simple-mode sceneColor+sceneDepth currently bound on this cmdList
     };
     struct CachedResDesc {
         uint64_t    width  = 0ull;

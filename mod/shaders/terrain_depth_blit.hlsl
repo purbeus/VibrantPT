@@ -164,7 +164,7 @@ float4 CompositeSimplePtCommon(VSOut inp, float mojangZ) {
             discard;
         }
     } else {
-        float revBiased = saturate(revZ * 1.003f + 1.0e-6f);
+        float revBiased = saturate(revZ * 1.012f + 1.5e-5f);
         float ourZ      = dstRevZ ? revBiased : (1.0f - revBiased);
         bool mojangCloser = dstRevZ ? (mojangZ > ourZ) : (mojangZ < ourZ);
         if (mojangCloser) {

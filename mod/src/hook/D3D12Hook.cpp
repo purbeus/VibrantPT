@@ -2123,34 +2123,66 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                 const bool runLod      = interop::InteropHost::Instance().HasProvider();
 
                 // Scan ppCommandLists in TRUE GPU submission order (immune to parallel worker recording order!)
+                // Partition [0 .. firstResolveIdx) into depth segments split at every ClearDepthStencilView (H).
+                // Mojang Simple mode often emits: [early/sky S] -> [H+world S..S (hundreds of draws)] -> [H+hand S (few draws)] -> [R resolve].
+                // Pick the depth segment with the LARGEST total draw count on simpleColor (the true world pass!),
+                // and splice strictly AFTER the last S list of that winning world segment (before held item H and resolve R).
                 auto& rdFeSf = RenderDragonFrontend::Instance();
-                int firstStopIdx = -1;
-                int lastSceneIdx = -1;
+                int firstResolveIdx = static_cast<int>(NumCommandLists);
+                int firstStopIdx    = -1;
+                int lastSceneIdx    = -1;
+                uint32_t winSegDraws = 0u;
                 if (runSimpleFe || runLod) {
                     for (UINT i = 0u; i < NumCommandLists; ++i) {
                         auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[i]);
-                        if (firstStopIdx < 0 && (rdFeSf.IsSimpleHandClearCmdList(gcl) || rdFeSf.IsSimpleResolveCmdList(gcl))) {
-                            firstStopIdx = static_cast<int>(i);
+                        if (rdFeSf.IsSimpleResolveCmdList(gcl)) {
+                            firstResolveIdx = static_cast<int>(i);
+                            break;
                         }
                     }
-                    const int scanLimit = (firstStopIdx >= 0) ? firstStopIdx : static_cast<int>(NumCommandLists);
-                    for (int i = 0; i < scanLimit; ++i) {
+                    int      curSegLastS  = -1;
+                    uint32_t curSegDraws  = 0u;
+                    bool     curSegHasS   = false;
+                    int      bestSegLastS = -1;
+                    uint32_t bestSegDraws = 0u;
+                    int      bestSegStop  = firstResolveIdx;
+
+                    auto flushSeg = [&](int stopAt) noexcept {
+                        if (!curSegHasS) return;
+                        // Prefer strictly higher draw count; on 0-draw ties (e.g. startup frame), prefer later world segment
+                        if (bestSegLastS < 0 || curSegDraws > bestSegDraws || (curSegDraws == bestSegDraws && curSegDraws == 0u)) {
+                            bestSegLastS = curSegLastS;
+                            bestSegDraws = curSegDraws;
+                            bestSegStop  = stopAt;
+                        }
+                    };
+
+                    for (int i = 0; i < firstResolveIdx; ++i) {
                         auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[i]);
-                        if (rdFeSf.IsSimpleSceneCmdList(gcl)) {
-                            lastSceneIdx = i;
+                        const bool isH = rdFeSf.IsSimpleHandClearCmdList(gcl);
+                        const bool isS = rdFeSf.IsSimpleSceneCmdList(gcl);
+                        if (isH && curSegHasS) {
+                            flushSeg(i);
+                            curSegLastS = -1;
+                            curSegDraws = 0u;
+                            curSegHasS  = false;
+                        }
+                        if (isS) {
+                            curSegHasS  = true;
+                            curSegLastS = i;
+                            curSegDraws += rdFeSf.GetSimpleSceneDrawCount(gcl);
                         }
                     }
-                    // Fallback: if resolve happened inside the sole scene command list (firstStopIdx == 0),
-                    // check if there are scene lists at or before firstStopIdx
-                    if (lastSceneIdx < 0 && firstStopIdx >= 0) {
-                        auto* gclStop = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[firstStopIdx]);
-                        if (rdFeSf.IsSimpleSceneCmdList(gclStop) && !rdFeSf.IsSimpleResolveCmdList(gclStop)) {
-                            lastSceneIdx = firstStopIdx;
-                        }
-                    }
+                    flushSeg(firstResolveIdx);
+
+                    lastSceneIdx = bestSegLastS;
+                    firstStopIdx = bestSegStop;
+                    winSegDraws  = bestSegDraws;
                 }
                 const UINT insertPos = (lastSceneIdx >= 0) ? static_cast<UINT>(lastSceneIdx + 1)
-                                     : ((firstStopIdx > 0) ? static_cast<UINT>(firstStopIdx) : UINT_MAX);
+                                     : ((firstResolveIdx > 0 && firstResolveIdx < static_cast<int>(NumCommandLists))
+                                            ? static_cast<UINT>(firstResolveIdx)
+                                            : UINT_MAX);
                 if (insertPos != UINT_MAX && insertPos <= NumCommandLists &&
                     hook.mDevice != nullptr && hook.mDevice->GetDeviceRemovedReason() == S_OK) {
                     ScopedInternalGuard guard;
@@ -2190,11 +2222,16 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                             const uint64_t nextFenceVal = hook.mRdSpliceFenceVal + 1ull;
                             bool recordedAny = false;
 
-                            auto* prevGcl = (insertPos > 0u)
-                                ? static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[insertPos - 1u])
-                                : nullptr;
-                            const D3D12_RESOURCE_STATES curColorState = rdFeSf.GetSimpleColorStateAfter(prevGcl);
-                            const D3D12_RESOURCE_STATES curDepthState = rdFeSf.GetSimpleDepthStateAfter(prevGcl);
+                            D3D12_RESOURCE_STATES curColorState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                            D3D12_RESOURCE_STATES curDepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                            for (int bi = static_cast<int>(insertPos) - 1; bi >= 0; --bi) {
+                                auto* gclB = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[bi]);
+                                if (rdFeSf.TryGetSimpleColorStateAfter(gclB, curColorState)) break;
+                            }
+                            for (int bi = static_cast<int>(insertPos) - 1; bi >= 0; --bi) {
+                                auto* gclB = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[bi]);
+                                if (rdFeSf.TryGetSimpleDepthStateAfter(gclB, curDepthState)) break;
+                            }
 
                             // 1. Phase 5C Full DXR Path Tracing + DLSS-RR + FinalPost + BedrockLOD on Simple Mode!
                             //    Falls back cleanly to lightweight lit-albedo GPU terrain + BedrockLOD if disabled or non-RTX.
@@ -2346,37 +2383,45 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
 
                             if (recordedAny && SUCCEEDED(slot.listA->Close())) {
                                 static int sLastLoggedSfFe = -1;
+                                static UINT sLastLoggedInsert = UINT_MAX;
                                 const int feFlag = runSimpleFe ? 1 : 0;
-                                if (sLastLoggedSfFe != feFlag) {
-                                    sLastLoggedSfFe = feFlag;
+                                if (sLastLoggedSfFe != feFlag || sLastLoggedInsert != insertPos) {
+                                    sLastLoggedSfFe   = feFlag;
+                                    sLastLoggedInsert = insertPos;
                                     const auto ddInfo = targets.simpleDepth->GetDesc();
                                     char sfb[384]{};
                                     std::snprintf(
                                         sfb, sizeof(sfb),
-                                        "[RD_SIMPLE_SPLICE] Active! %ux%u fmt=%u depFmt=%u depFlags=0x%X msaa=%u/%u insertPos=%u/%u(lastScene=%d stop=%d) lod=%d simpleFe=%d pt=%d",
+                                        "[RD_SIMPLE_SPLICE] Active! %ux%u fmt=%u depFmt=%u depFlags=0x%X msaa=%u/%u insertPos=%u/%u(lastScene=%d stop=%d draws=%u) lod=%d simpleFe=%d pt=%d",
                                         targets.simpleWidth, targets.simpleHeight,
                                         static_cast<unsigned>(targets.simpleColorFmt),
                                         static_cast<unsigned>(ddInfo.Format), static_cast<unsigned>(ddInfo.Flags),
                                         targets.simpleSampleCount, ddInfo.SampleDesc.Count,
-                                        insertPos, NumCommandLists, lastSceneIdx, firstStopIdx, runLod ? 1 : 0, feFlag, didSimplePt ? 1 : 0
+                                        insertPos, NumCommandLists, lastSceneIdx, firstStopIdx, winSegDraws, runLod ? 1 : 0, feFlag, didSimplePt ? 1 : 0
                                     );
                                     WriteCalibrationLine(sfb);
                                     LogInfoLine(sfb);
                                 }
-                                static bool sLoggedClMap = false;
-                                if (!sLoggedClMap && NumCommandLists >= 10u) {
-                                    sLoggedClMap = true;
+                                static uint32_t sLoggedClMapMask = 0u;
+                                const uint32_t clBit = (NumCommandLists >= 16u) ? 2u : 1u;
+                                if ((sLoggedClMapMask & clBit) == 0u && NumCommandLists >= 8u) {
+                                    sLoggedClMapMask |= clBit;
                                     std::string clMap = "[SIMPLE_CL_MAP] n=" + std::to_string(NumCommandLists) +
-                                                        " insert=" + std::to_string(insertPos) + " [";
+                                                        " insert=" + std::to_string(insertPos) +
+                                                        " winDraws=" + std::to_string(winSegDraws) + " [";
                                     for (UINT ci = 0u; ci < NumCommandLists && ci < 40u; ++ci) {
                                         auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[ci]);
                                         if (ci > 0u) clMap += ' ';
                                         clMap += std::to_string(ci) + ":";
                                         bool anyT = false;
-                                        if (rdFeSf.IsSimpleSceneCmdList(gcl))     { clMap += 'S'; anyT = true; }
-                                        if (rdFeSf.IsSimpleHandClearCmdList(gcl)) { clMap += 'H'; anyT = true; }
-                                        if (rdFeSf.IsSimpleResolveCmdList(gcl))   { clMap += 'R'; anyT = true; }
+                                        const bool isS = rdFeSf.IsSimpleSceneCmdList(gcl);
+                                        if (isS)                                   { clMap += 'S'; anyT = true; }
+                                        if (rdFeSf.IsSimpleHandClearCmdList(gcl))  { clMap += 'H'; anyT = true; }
+                                        if (rdFeSf.IsSimpleResolveCmdList(gcl))    { clMap += 'R'; anyT = true; }
                                         if (!anyT) clMap += '.';
+                                        if (isS) {
+                                            clMap += "(" + std::to_string(rdFeSf.GetSimpleSceneDrawCount(gcl)) + ")";
+                                        }
                                     }
                                     clMap += "]";
                                     WriteCalibrationLine(clMap.c_str());
