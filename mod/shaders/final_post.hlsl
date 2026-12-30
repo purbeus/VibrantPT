@@ -249,11 +249,9 @@ float3 ApplyTexelSnapAndNormalRelief(float2 uv, float3 hdrHere) {
     float  isZ  = 1.0 - isX - isY;
     float3 geoN = float3(isX * sign(N.x), isY * sign(N.y), isZ * sign(N.z));
 
-    if ((g_Flags & POST_FLAG_HAS_FORWARD_HDR) != 0u) {
-        float3 preFwd  = max(g_Color0.SampleLevel(g_LinearClamp, uv, 0).rgb, 0.0);
-        float3 fwdDiff = abs(hdrHere - preFwd);
-        float  relDiff = (fwdDiff.r + fwdDiff.g + fwdDiff.b) / max(preFwd.r + preFwd.g + preFwd.b + 0.05, 0.05);
-        if (relDiff > 0.08) {
+    if ((g_Flags & POST_FLAG_HAS_FWD_STENCIL) != 0u) {
+        uint fwdS8T = g_FwdStencil.Load(int3(UvToOutPx(uv), 0)).g;
+        if ((fwdS8T & (FWD_S8_BANNER | FWD_S8_SIGN | FWD_S8_CHUNK_FWD | FWD_S8_ACTOR_FWD | FWD_S8_PARTICLE | FWD_S8_SEL_LINE)) != 0u) {
             return hdrHere;
         }
     }
@@ -699,7 +697,7 @@ void CSBloomPrefilter(uint3 tid : SV_DispatchThreadID) {
         bool isSignBloomB   = ((s8B & FWD_S8_SIGN) != 0u);
         bool isActorFwdB    = ((s8B & FWD_S8_ACTOR_FWD) != 0u);
         bool isPartFwdB     = ((s8B & FWD_S8_PARTICLE) != 0u);
-        bool isSelLineB     = ((s8B & FWD_S8_SEL_LINE) != 0u) || (max(s.r, max(s.g, s.b)) > 120.0);
+        bool isSelLineB     = ((s8B & FWD_S8_SEL_LINE) != 0u);
         bool isPortalC7B    = (g_Color7.SampleLevel(g_PointClamp, suv, 0).a > 0.88);
         bool isBeaconOuterB = isActorFwdB && !isBannerBloomB && !isSignBloomB;
 
@@ -1099,24 +1097,17 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
     } else {
         float handD   = ((g_Flags & POST_FLAG_HAS_HAND_DEPTH) != 0u) ? g_HandDepth.Load(int3(px, 0)) : 1.0;
         bool isHandPx = ((g_Flags & POST_FLAG_HAS_HAND_DEPTH) != 0u) && (handD > 1e-5 && handD < (1.0 - 1e-5));
-        if ((g_Flags & POST_FLAG_HAS_FORWARD_HDR) != 0u && !isHandPx) {
-            if (hasFwdS8) {
-                // Exact hardware SelectionOutline LINE PSO stencil bit 0x40 (zero RGB > 120.0 sentinel!)
-                int2 selMax = int2(g_OutSize) - 1;
-                int2 selI   = int2(px);
-                bool selC   = ((fwdS8 & FWD_S8_SEL_LINE) != 0u);
-                if (!selC) {
-                    uint sR = g_FwdStencil.Load(int3(clamp(selI + int2(1, 0), 0, selMax), 0)).g;
-                    uint sD = g_FwdStencil.Load(int3(clamp(selI + int2(0, 1), 0, selMax), 0)).g;
-                    selC = ((sR & FWD_S8_SEL_LINE) != 0u) || ((sD & FWD_S8_SEL_LINE) != 0u);
-                }
-                isSelOutlinePx = selC;
-            } else {
-                int2   selMax   = int2(g_OutSize) - 1;
-                int2   selI     = int2(px);
-                float3 exactSel = max(g_SelOutlineSnap.Load(int3(selI, 0)).rgb, 0.0);
-                isSelOutlinePx  = (exactSel.r > 120.0 && exactSel.g > 120.0 && exactSel.b > 120.0);
+        if ((g_Flags & POST_FLAG_HAS_FORWARD_HDR) != 0u && !isHandPx && hasFwdS8) {
+            // Exact hardware SelectionOutline LINE PSO stencil bit 0x40 (zero RGB > 120.0 sentinel!)
+            int2 selMax = int2(g_OutSize) - 1;
+            int2 selI   = int2(px);
+            bool selC   = ((fwdS8 & FWD_S8_SEL_LINE) != 0u);
+            if (!selC) {
+                uint sR = g_FwdStencil.Load(int3(clamp(selI + int2(1, 0), 0, selMax), 0)).g;
+                uint sD = g_FwdStencil.Load(int3(clamp(selI + int2(0, 1), 0, selMax), 0)).g;
+                selC = ((sR & FWD_S8_SEL_LINE) != 0u) || ((sD & FWD_S8_SEL_LINE) != 0u);
             }
+            isSelOutlinePx = selC;
         }
         float3 preF = max(g_Color0.SampleLevel(g_LinearClamp, sampleUv, 0).rgb, 0.0);
         float3 fwdH = max(g_SrcColor5.SampleLevel(g_LinearClamp, isHandPx ? uv : sampleUv, 0).rgb, 0.0);
@@ -1662,23 +1653,12 @@ void CSFinalPost(uint3 tid : SV_DispatchThreadID) {
             int2 maxPx = int2(g_OutSize) - 1;
             int2 pI    = int2(px);
             bool allIn = false;
-            if (hasFwdS8) {
-                uint nL = g_FwdStencil.Load(int3(clamp(pI + int2(-2,  0), 0, maxPx), 0)).g;
-                uint nR = g_FwdStencil.Load(int3(clamp(pI + int2( 2,  0), 0, maxPx), 0)).g;
-                uint nU = g_FwdStencil.Load(int3(clamp(pI + int2( 0, -2), 0, maxPx), 0)).g;
-                uint nD = g_FwdStencil.Load(int3(clamp(pI + int2( 0,  2), 0, maxPx), 0)).g;
-                allIn = ((nL & FWD_S8_SEL_LINE) != 0u) && ((nR & FWD_S8_SEL_LINE) != 0u) &&
-                        ((nU & FWD_S8_SEL_LINE) != 0u) && ((nD & FWD_S8_SEL_LINE) != 0u);
-            } else {
-                float3 nL = g_SelOutlineSnap.Load(int3(clamp(pI + int2(-2,  0), 0, maxPx), 0)).rgb;
-                float3 nR = g_SelOutlineSnap.Load(int3(clamp(pI + int2( 2,  0), 0, maxPx), 0)).rgb;
-                float3 nU = g_SelOutlineSnap.Load(int3(clamp(pI + int2( 0, -2), 0, maxPx), 0)).rgb;
-                float3 nD = g_SelOutlineSnap.Load(int3(clamp(pI + int2( 0,  2), 0, maxPx), 0)).rgb;
-                allIn = (nL.r > 120.0 && nL.g > 120.0 && nL.b > 120.0) &&
-                        (nR.r > 120.0 && nR.g > 120.0 && nR.b > 120.0) &&
-                        (nU.r > 120.0 && nU.g > 120.0 && nU.b > 120.0) &&
-                        (nD.r > 120.0 && nD.g > 120.0 && nD.b > 120.0);
-            }
+            uint nL = g_FwdStencil.Load(int3(clamp(pI + int2(-2,  0), 0, maxPx), 0)).g;
+            uint nR = g_FwdStencil.Load(int3(clamp(pI + int2( 2,  0), 0, maxPx), 0)).g;
+            uint nU = g_FwdStencil.Load(int3(clamp(pI + int2( 0, -2), 0, maxPx), 0)).g;
+            uint nD = g_FwdStencil.Load(int3(clamp(pI + int2( 0,  2), 0, maxPx), 0)).g;
+            allIn = ((nL & FWD_S8_SEL_LINE) != 0u) && ((nR & FWD_S8_SEL_LINE) != 0u) &&
+                    ((nU & FWD_S8_SEL_LINE) != 0u) && ((nD & FWD_S8_SEL_LINE) != 0u);
             if (!allIn) {
                 if (selMode == 0u) {
                     float  bgL     = Luminance(finalCol);

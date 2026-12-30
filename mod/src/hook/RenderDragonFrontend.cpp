@@ -52,6 +52,7 @@ std::unordered_set<std::string>         g_SkipMatDigests;
 std::unordered_set<std::string>         g_ActorPrepassDigests;
 std::unordered_set<std::string>         g_WaterPrepassDigests;
 std::unordered_set<std::string>         g_SkipComputeDigests;
+std::unordered_set<std::string>         g_SkipVolComputeDigests;
 std::unordered_set<std::string>         g_NeutralVolumeDigests;
 std::unordered_set<std::string>         g_NeutralExposureDigests;
 std::unordered_set<std::string>         g_KeepUiDigests;
@@ -117,8 +118,10 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     // and swap VolumeScattering + LuminanceHistogram final adaptation output pass to companion Neutral PSOs
     // writing deterministic float4(0,0,0,1) and 0.18f every spliced frame (zero warmup/ping-pong bugs).
     static const std::unordered_set<std::string> kSkipComputeSet = {
-        "BilateralGrid.material.bin", "ClearVolume.material.bin",
-        "PopulateVolume.material.bin", "VolumetricsShadows.material.bin"
+        "BilateralGrid.material.bin"
+    };
+    static const std::unordered_set<std::string> kSkipVolComputeSet = {
+        "ClearVolume.material.bin", "PopulateVolume.material.bin", "VolumetricsShadows.material.bin"
     };
     // Exact final output CS blobs (u2: RWTexture2D<float> s_AdaptedFrameAverageLuminanceTexture, [numthreads(1,1,1)])
     // across SM5.0 (0FE942D1...), SM6.3 (29FCC237...), and SM6.5 (1E15B940...) in LuminanceHistogram.material.bin.
@@ -147,13 +150,14 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     };
     std::unordered_set<std::string> skipCand, keepUsed, actorCand, nonActorUsed, waterCand, nonWaterUsed, selCand, nonSelUsed;
     std::unordered_set<std::string> simpleChunkCand, nonSimpleChunkUsed;
-    std::unordered_set<std::string> csSkipCand, csNeutVolCand, csNeutExpCand, csKeepUsed;
+    std::unordered_set<std::string> csSkipCand, csSkipVolCand, csNeutVolCand, csNeutExpCand, csKeepUsed;
     for (const auto& ent : std::filesystem::directory_iterator(matDir, ec)) {
         if (!ent.is_regular_file()) continue;
         const std::string fn = ent.path().filename().string();
         if (fn.size() <= 13u || fn.substr(fn.size() - 13u) != ".material.bin") continue;
         const bool isSkip    = (kSkipSet.find(fn) != kSkipSet.end());
-        const bool isCsSkip  = (kSkipComputeSet.find(fn) != kSkipComputeSet.end());
+        const bool isCsSkip    = (kSkipComputeSet.find(fn) != kSkipComputeSet.end());
+        const bool isCsVolSkip = (kSkipVolComputeSet.find(fn) != kSkipVolComputeSet.end());
         const bool isVolScat = (fn == "VolumeScattering.material.bin");
         const bool isLumHist = (fn == "LuminanceHistogram.material.bin");
         const bool isUiKeep  = (kUiKeepSet.find(fn) != kUiKeepSet.end());
@@ -191,6 +195,8 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                                 } else {
                                     csSkipCand.insert(d);
                                 }
+                            } else if (isCsVolSkip) {
+                                csSkipVolCand.insert(d);
                             } else if (isCsSkip) {
                                 csSkipCand.insert(d);
                             } else {
@@ -221,6 +227,7 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     for (const auto& d : selCand)       { if (nonSelUsed.find(d) == nonSelUsed.end()) g_SelOutlineDigests.insert(d); }
     for (const auto& d : simpleChunkCand) { if (nonSimpleChunkUsed.find(d) == nonSimpleChunkUsed.end()) g_SimpleTerrainChunkDigests.insert(d); }
     for (const auto& d : csSkipCand)    { if (csKeepUsed.find(d) == csKeepUsed.end()) g_SkipComputeDigests.insert(d); }
+    for (const auto& d : csSkipVolCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_SkipVolComputeDigests.insert(d); }
     for (const auto& d : csNeutVolCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_NeutralVolumeDigests.insert(d); }
     for (const auto& d : csNeutExpCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_NeutralExposureDigests.insert(d); }
     char mdbuf[256]{};
@@ -242,6 +249,7 @@ uint8_t ClassifySkipComputeShader(const D3D12_SHADER_BYTECODE& cs) noexcept {
         const std::string hex = ExtractDxbcHex16(cs.pShaderBytecode, cs.BytecodeLength);
         if (g_NeutralVolumeDigests.count(hex) > 0u)   return 2u;
         if (g_NeutralExposureDigests.count(hex) > 0u) return 3u;
+        if (g_SkipVolComputeDigests.count(hex) > 0u)  return 4u;
         if (g_SkipComputeDigests.count(hex) > 0u)     return 1u;
     }
     return 0u;
@@ -755,6 +763,7 @@ void RenderDragonFrontend::OnCreateComputePipelineState(ID3D12Device* device, co
     }
     const PsoClass cls = (clsCode == 2u) ? PsoClass::VvNeutralVolume
                        : (clsCode == 3u) ? PsoClass::VvNeutralExposure
+                       : (clsCode == 4u) ? PsoClass::VvVolumetricCompute
                        : PsoClass::VvCompute;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> neutralPso;
     if (cls == PsoClass::VvNeutralVolume || cls == PsoClass::VvNeutralExposure) {
@@ -1598,6 +1607,13 @@ bool RenderDragonFrontend::IsCommandListActorPrepassOnOpaque(ID3D12GraphicsComma
     return (e != nullptr) && (e->isOpaqueMrt.load(std::memory_order_relaxed) != 0u) && (e->psoSkip.load(std::memory_order_relaxed) == static_cast<uint8_t>(PsoClass::ActorPrepass));
 }
 
+bool RenderDragonFrontend::IsCommandListSimpleTerrainChunk(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    if (tl_LastCmd == cmdList) return tl_PsoSkip == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk);
+    const auto* e = FindCmdEntry(cmdList);
+    return (e != nullptr) && (e->psoSkip.load(std::memory_order_relaxed) == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk));
+}
+
 bool RenderDragonFrontend::IsCommandListMeshFallbackPrepass(ID3D12GraphicsCommandList* cmdList) const noexcept {
     if (!mEnabled || cmdList == nullptr) return false;
     if (const auto* e = FindCmdEntry(cmdList)) {
@@ -1625,10 +1641,12 @@ bool RenderDragonFrontend::ShouldSkipDispatch(ID3D12GraphicsCommandList* cmdList
     } else if (const auto* e = FindCmdEntry(cmdList)) {
         pso = e->psoSkip.load(std::memory_order_relaxed);
     }
-    if (gx == 0u || gy == 0u || gz == 0u || pso != static_cast<uint8_t>(PsoClass::VvCompute)) {
+    const bool isNonVolCs = (pso == static_cast<uint8_t>(PsoClass::VvCompute));
+    const bool isVolCs    = (pso == static_cast<uint8_t>(PsoClass::VvVolumetricCompute));
+    if (gx == 0u || gy == 0u || gz == 0u || (!isNonVolCs && !isVolCs)) {
         return false;
     }
-    if (!mSkipVolumetricsActive.load(std::memory_order_relaxed) && gx <= 64u && gy <= 64u) {
+    if (isVolCs && !mSkipVolumetricsActive.load(std::memory_order_relaxed)) {
         return false;
     }
     if (mLoggedDispatchShapeCount.load(std::memory_order_relaxed) < 32u) {

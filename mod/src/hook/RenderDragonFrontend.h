@@ -124,6 +124,7 @@ public:
     [[nodiscard]] bool ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListMainOpaqueGbuf(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListActorPrepassOnOpaque(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsCommandListSimpleTerrainChunk(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListMeshFallbackPrepass(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListSelectionOutline(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool ShouldSkipDispatch(ID3D12GraphicsCommandList* cmdList, uint32_t gx, uint32_t gy, uint32_t gz) noexcept;
@@ -173,6 +174,7 @@ private:
         VvNeutralExposure     = 10u, // LuminanceHistogram output pass -> swapped to deterministic 0.18f Neutral PSO on spliced frames
         SelectionOutline      = 11u, // w89: BlockSelectionOutline.material.bin -> companion HDR sentinel PS for dynamic-contrast outlines
         SimpleTerrainChunk    = 12u, // Phase 5C: Exact zero-collision RenderChunk/RenderChunkBillboard/TextureShiftRenderChunk digests
+        VvVolumetricCompute   = 13u, // Exact ClearVolume/PopulateVolume/VolumetricsShadows CS digests (zero gx/gy heuristic!)
     };
 
     static constexpr uint32_t kCmdSkipTableSize = 512u;

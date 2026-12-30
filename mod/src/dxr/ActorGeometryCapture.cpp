@@ -234,20 +234,64 @@ void ActorGeometryCapture::RegisterActorPso(
     if (pso == nullptr || inputLayout.pInputElementDescs == nullptr || inputLayout.NumElements == 0u) return;
 
     ActorPsoLayout layout{};
-    // Verified across all ActorPrepass.material.bin VS variants:
-    //   - Deferred MV variants (PrevWorld at 384, Bones at 448 -> reg 28): BytecodeLength 8956..9448 (>= 8000 B)
-    //   - Non-MV variants (no PrevWorld, Bones at 384 -> reg 24): BytecodeLength 7296..7424 (< 8000 B)
-    layout.bonesRegBase = 28u;
-    if (vsBytecode.pShaderBytecode != nullptr && vsBytecode.BytecodeLength > 0u) {
-        bool hasPrevWorld = false;
-        const auto* bytes = static_cast<const uint8_t*>(vsBytecode.pShaderBytecode);
-        static constexpr char kNeedle[] = "PrevWorld";
-        if (vsBytecode.BytecodeLength >= 9u) {
-            for (size_t i = 0u; i + 9u <= vsBytecode.BytecodeLength; ++i) {
-                if (std::memcmp(bytes + i, kNeedle, 9u) == 0) { hasPrevWorld = true; break; }
+    // Deterministic CBV register extraction from DXBC RDEF reflection (SM5) or DXIL chunk reflection metadata (SM6).
+    // Zero BytecodeLength size heuristics.
+    layout.bonesRegBase = 24u;
+    if (vsBytecode.pShaderBytecode != nullptr && vsBytecode.BytecodeLength >= 36u) {
+        const auto*  bytes = static_cast<const uint8_t*>(vsBytecode.pShaderBytecode);
+        const size_t len   = vsBytecode.BytecodeLength;
+        bool         resolvedFromRdef = false;
+        if (bytes[0] == 'D' && bytes[1] == 'X' && bytes[2] == 'B' && bytes[3] == 'C') {
+            uint32_t chunkCount = 0u;
+            std::memcpy(&chunkCount, bytes + 28u, 4u);
+            if (chunkCount <= 64u && 32u + static_cast<size_t>(chunkCount) * 4u <= len) {
+                for (uint32_t ci = 0u; ci < chunkCount && !resolvedFromRdef; ++ci) {
+                    uint32_t cOff = 0u;
+                    std::memcpy(&cOff, bytes + 32u + static_cast<size_t>(ci) * 4u, 4u);
+                    if (static_cast<size_t>(cOff) + 8u > len) continue;
+                    uint32_t cSize = 0u;
+                    std::memcpy(&cSize, bytes + cOff + 4u, 4u);
+                    const size_t pOff = static_cast<size_t>(cOff) + 8u;
+                    if (pOff + cSize > len) continue;
+                    const uint8_t* pay = bytes + pOff;
+                    if (std::memcmp(bytes + cOff, "RDEF", 4u) == 0 && cSize >= 28u) {
+                        uint32_t cbCount = 0u, cbOff = 0u;
+                        std::memcpy(&cbCount, pay + 0u, 4u);
+                        std::memcpy(&cbOff,   pay + 4u, 4u);
+                        const uint8_t verMajor = pay[17];
+                        const uint32_t varStride = (verMajor >= 5u) ? 40u : 24u;
+                        for (uint32_t bi = 0u; bi < cbCount && bi < 32u && !resolvedFromRdef; ++bi) {
+                            const size_t bPos = static_cast<size_t>(cbOff) + static_cast<size_t>(bi) * 24u;
+                            if (bPos + 24u > cSize) break;
+                            uint32_t vCount = 0u, vOff = 0u;
+                            std::memcpy(&vCount, pay + bPos + 8u,  4u);
+                            std::memcpy(&vOff,   pay + bPos + 12u, 4u);
+                            for (uint32_t vi = 0u; vi < vCount && vi < 128u; ++vi) {
+                                const size_t vPos = static_cast<size_t>(vOff) + static_cast<size_t>(vi) * varStride;
+                                if (vPos + 8u > cSize) break;
+                                uint32_t nameOff = 0u, startByte = 0u;
+                                std::memcpy(&nameOff,   pay + vPos + 0u, 4u);
+                                std::memcpy(&startByte, pay + vPos + 4u, 4u);
+                                if (nameOff < cSize && (cSize - nameOff) >= 6u &&
+                                    std::memcmp(pay + nameOff, "Bones", 6u) == 0 && (startByte % 16u) == 0u) {
+                                    layout.bonesRegBase = startByte / 16u;
+                                    resolvedFromRdef = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (std::memcmp(bytes + cOff, "DXIL", 4u) == 0 && cSize >= 9u) {
+                        static constexpr char kPrevWorldSym[] = "PrevWorld";
+                        for (size_t k = 0u; k + 9u <= cSize; ++k) {
+                            if (std::memcmp(pay + k, kPrevWorldSym, 9u) == 0) {
+                                layout.bonesRegBase = 28u;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
-        layout.bonesRegBase = (hasPrevWorld || vsBytecode.BytecodeLength >= 8000u) ? 28u : 24u;
     }
     uint32_t slotRunningOff[16]{};
     bool hasPos = false;

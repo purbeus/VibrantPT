@@ -2606,6 +2606,9 @@ void STDMETHODCALLTYPE D3D12Runtime::HookCopyDescriptorsSimple(
             dxr::ActorGeometryCapture::Instance().CopyCbvDescriptors(
                 DestDescriptorRangeStart.ptr, SrcDescriptorRangeStart.ptr, NumDescriptors, hook.mCbvDescriptorSize
             );
+            terrain::TerrainAtlasCapture::Instance().CopySrvDescriptors(
+                DestDescriptorRangeStart.ptr, SrcDescriptorRangeStart.ptr, NumDescriptors, hook.mCbvDescriptorSize
+            );
         } else if (DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_RTV && hook.mRtvDescriptorSize > 0u) {
             std::lock_guard<std::mutex> lock(hook.mMutex);
             for (UINT i = 0u; i < NumDescriptors; ++i) {
@@ -2780,6 +2783,29 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
     LARGE_INTEGER hd0{}, hd1{};
     if (profDraw) QueryPerformanceCounter(&hd0);
     if (g_InternalCallDepth == 0) {
+        if (!terrain::TerrainAtlasCapture::Instance().HasConfirmedAlbedo() &&
+            RenderDragonFrontend::Instance().IsCommandListSimpleTerrainChunk(self)) {
+            if (const auto* stPtr = hook.FindCmdListStateFast(self);
+                stPtr != nullptr && stPtr->cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
+                const auto& hm = LookupHeapMetaFast(stPtr->cbvSrvUavHeap);
+                const UINT64 heapSpanBytes = static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
+                // Verified RenderChunk.material.bin bindings: t0=s_LightMapTexture, t1=s_MatTexture (atlas.terrain), t2=s_SeasonsTexture
+                ID3D12Resource* foundAlb = nullptr;
+                for (UINT rp = 0u; rp < 16u && foundAlb == nullptr; ++rp) {
+                    if (stPtr->rootTables[rp].ptr < hm.gpuStart.ptr) continue;
+                    const UINT64 byteOff = stPtr->rootTables[rp].ptr - hm.gpuStart.ptr;
+                    if (byteOff >= heapSpanBytes) continue;
+                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
+                    const SIZE_T t1Cpu   = baseCpu + static_cast<SIZE_T>(1u) * hook.mCbvDescriptorSize;
+                    if (ID3D12Resource* tex = terrain::TerrainAtlasCapture::Instance().LookupSrvDescriptor(t1Cpu)) {
+                        foundAlb = tex;
+                    }
+                }
+                if (foundAlb != nullptr) {
+                    terrain::TerrainAtlasCapture::Instance().ConfirmBoundTerrainAtlases(foundAlb, nullptr, nullptr);
+                }
+            }
+        }
         const bool skip = RenderDragonFrontend::Instance().ShouldSkipDraw(self);
         if (RenderDragonDumper::Instance().IsRecording()) RenderDragonDumper::Instance().RecordDraw(self, skip);
         if (skip) {

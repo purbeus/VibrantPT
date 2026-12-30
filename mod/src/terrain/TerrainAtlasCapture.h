@@ -116,7 +116,12 @@ public:
         const D3D12_BOX*                  srcBox
     ) noexcept;
 
-    /// Optional explicit confirmation when terrain PSO draw inspection identifies bound atlas resources.
+    /// Lightweight CPU descriptor -> Texture2D resource map for deterministic terrain PSO SRV latching.
+    void CopySrvDescriptors(SIZE_T dstStart, SIZE_T srcStart, uint32_t count, uint32_t incSize) noexcept;
+    [[nodiscard]] ID3D12Resource* LookupSrvDescriptor(SIZE_T cpuDescPtr) const noexcept;
+    [[nodiscard]] bool HasConfirmedAlbedo() const noexcept { return mHasConfirmedAlbedo.load(std::memory_order_acquire); }
+
+    /// Deterministic latch called when a verified terrain PSO draw binds its atlas SRVs.
     void ConfirmBoundTerrainAtlases(
         ID3D12Resource* albedoRes,
         ID3D12Resource* mersRes   = nullptr,
@@ -215,7 +220,7 @@ private:
     static bool IsNormalOnlyFormat(DXGI_FORMAT fmt) noexcept;
     static DXGI_FORMAT SanitizeSrvFormat(DXGI_FORMAT resFmt, DXGI_FORMAT srvFmt) noexcept;
 
-    void EvaluateAndLatchLocked(ID3D12Resource* res, TrackedTexInfo& info) noexcept;
+    // Deterministic bound-SRV latching only (heuristic EvaluateAndLatchLocked removed).
     bool CreateFallbackDummyTextures(ID3D12Device* device) noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12Device>   mDevice;
@@ -230,6 +235,9 @@ private:
     uint64_t                                            mEventSeq = 1ull;
     std::atomic<uint64_t>                               mAtlasRevision{ 1ull };
     std::atomic<uint32_t>                               mTrackedCandidateCount{ 0u };
+    std::atomic<bool>                                   mHasConfirmedAlbedo{ false };
+    mutable std::shared_mutex                           mSrvDescMutex;
+    std::unordered_map<SIZE_T, ID3D12Resource*>         mCpuSrvMap;
 
     mutable std::shared_mutex                           mUvMutex;
     std::unordered_map<uint32_t, BlockAtlasUvEntry>     mBlockFaceUvMap; // key = (blockId << 3) | faceDir

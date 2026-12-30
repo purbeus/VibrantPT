@@ -1,4 +1,42 @@
 add_rules("mode.debug", "mode.release")
+if is_host("linux") then
+    toolchain("xwin-clang-cl")
+        set_kind("standalone")
+        set_toolset("cc", "clang-cl")
+        set_toolset("cxx", "clang-cl")
+        set_toolset("ld", "lld-link")
+        set_toolset("sh", "lld-link")
+        set_toolset("ar", "llvm-lib")
+        on_check(function (toolchain)
+            import("lib.detect.find_program")
+            local xwin = os.getenv("XWIN_DIR") or path.join(os.getenv("HOME"), ".xwin")
+            return os.isdir(path.join(xwin, "crt"))
+                and find_program("clang-cl") ~= nil
+                and find_program("lld-link") ~= nil
+        end)
+        on_load(function (toolchain)
+            local xwin = os.getenv("XWIN_DIR") or path.join(os.getenv("HOME"), ".xwin")
+            local cflags = {
+                "--target=x86_64-pc-windows-msvc",
+                "-Wno-msvc-not-found",
+                "-imsvc" .. path.join(xwin, "crt", "include"),
+                "-imsvc" .. path.join(xwin, "sdk", "include", "ucrt"),
+                "-imsvc" .. path.join(xwin, "sdk", "include", "um"),
+                "-imsvc" .. path.join(xwin, "sdk", "include", "shared"),
+                "-imsvc" .. path.join(xwin, "sdk", "include", "winrt"),
+            }
+            local ldflags = {
+                "/MACHINE:X64",
+                "/LIBPATH:" .. path.join(xwin, "crt", "lib", "x64"),
+                "/LIBPATH:" .. path.join(xwin, "sdk", "lib", "ucrt", "x64"),
+                "/LIBPATH:" .. path.join(xwin, "sdk", "lib", "um", "x64"),
+            }
+            toolchain:add("cxflags", cflags)
+            toolchain:add("ldflags", ldflags)
+            toolchain:add("shflags", ldflags)
+        end)
+    toolchain_end()
+end
 
 option("streamline_dir")
     set_default("$(projectdir)/../third_party/streamline")
@@ -164,7 +202,7 @@ target("VibrantPT")
             "-Wno-pragma-system-header-outside-header",
             {tools = {"clang_cl"}}
         )
-        set_toolchains("clang-cl")
+        set_toolchains(is_host("linux") and "xwin-clang-cl" or "clang-cl")
         add_syslinks("d3d12", "dxgi", "dxguid", "d3dcompiler", "user32", "kernel32", "gdi32", "advapi32", "shell32", "ole32", "windowscodecs")
     end
 

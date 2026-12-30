@@ -225,7 +225,6 @@ void TerrainAtlasCapture::OnCreateShaderResourceView(
     D3D12_CPU_DESCRIPTOR_HANDLE            destDescriptor
 ) noexcept {
     (void)device;
-    (void)destDescriptor;
     if (resource == nullptr) {
         return;
     }
@@ -270,7 +269,11 @@ void TerrainAtlasCapture::OnCreateShaderResourceView(
         info.srvFormat = info.resourceFormat;
     }
 
-    EvaluateAndLatchLocked(resource, info);
+    if (destDescriptor.ptr != 0u) {
+        std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
+        if (mCpuSrvMap.size() > 65536u) mCpuSrvMap.clear();
+        mCpuSrvMap[destDescriptor.ptr] = resource;
+    }
 }
 
 void TerrainAtlasCapture::OnCopyTextureRegion(
@@ -315,141 +318,26 @@ void TerrainAtlasCapture::OnCopyTextureRegion(
         }
     }
 
-    // Re-score once upload traffic distinguishes the live terrain atlas (especially flipbook tiles).
-    if (info.subRectCopies == 1u || info.subRectCopies == 8u || info.subRectCopies == 32u || info.fullCopies == 1u) {
-        EvaluateAndLatchLocked(dst->pResource, info);
+    // Upload counters tracked for diagnostics only (zero heuristic auto-latching).
+}
+
+void TerrainAtlasCapture::CopySrvDescriptors(SIZE_T dstStart, SIZE_T srcStart, uint32_t count, uint32_t incSize) noexcept {
+    if (dstStart == 0u || srcStart == 0u || count == 0u || incSize == 0u) return;
+    std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
+    if (mCpuSrvMap.empty()) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        auto it = mCpuSrvMap.find(srcStart + static_cast<SIZE_T>(i) * incSize);
+        if (it != mCpuSrvMap.end()) {
+            mCpuSrvMap[dstStart + static_cast<SIZE_T>(i) * incSize] = it->second;
+        }
     }
 }
 
-void TerrainAtlasCapture::EvaluateAndLatchLocked(ID3D12Resource* res, TrackedTexInfo& info) noexcept {
-    if (res == nullptr || info.isRenderTarget || info.isDepthStencil) {
-        return;
-    }
-
-    const DXGI_FORMAT fmt = SanitizeSrvFormat(info.resourceFormat, info.srvFormat);
-    if (!IsSupportedAtlasFormat(fmt)) {
-        return;
-    }
-
-    const bool isSrgb       = IsSrgbFormat(fmt);
-    const bool isNormalOnly = IsNormalOnlyFormat(fmt);
-
-    // Base geometry score shared by terrain atlases (512..4096, 2:1 or 1:1, mipmapped).
-    uint32_t baseScore = 0u;
-    if (info.width >= 1024u && info.height >= 512u) {
-        baseScore += 40u;
-    } else if (info.width >= 512u && info.height >= 256u) {
-        baseScore += 20u;
-    }
-    if (info.width >= 2048u && info.height >= 1024u) {
-        baseScore += 20u; // HD / Marketplace packs (e.g. Actions & Stuff, 2048x1024 / 2048x2048 / 4096x2048)
-    }
-    if (info.width == info.height * 2u) {
-        baseScore += 25u; // Signature Bedrock atlas.terrain 2:1 layout
-    } else if (info.width == info.height) {
-        baseScore += 18u; // Square terrain atlas layout
-    }
-    if (info.mipLevels >= 4u) {
-        baseScore += 25u; // Terrain atlases always carry a mipchain (4..12 mips); UI atlases typically have 1 mip
-    } else if (info.mipLevels >= 2u) {
-        baseScore += 10u;
-    }
-    if (!info.isUav) {
-        baseScore += 10u;
-    }
-
-    // Active sub-rect upload / animated flipbook boost (strongest discriminator for atlas.terrain).
-    const uint32_t copyBoost = (std::min)(info.subRectCopies * 2u, 40u) + (info.fullCopies > 0u ? 10u : 0u);
-
-    // 1. Albedo score
-    uint32_t albScore = 0u;
-    if (!isNormalOnly && info.width >= 512u && info.height >= 256u) {
-        albScore = baseScore + copyBoost + (isSrgb ? 25u : 10u);
-    }
-
-    // 2. MERS companion atlas score (linear RGBA8, matches latched albedo dims, distinct resource)
-    uint32_t mersScore = 0u;
-    const bool matchesAlbedoDims =
-        (mLatched.albedoResource != nullptr) &&
-        (mLatched.albedoResource != res) &&
-        (info.width == mLatched.albedoWidth) &&
-        (info.height == mLatched.albedoHeight);
-    if (!isSrgb && !isNormalOnly && (fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_BC7_UNORM)) {
-        if (matchesAlbedoDims) {
-            mersScore = baseScore + 45u + (info.fullCopies > 0u ? 15u : 0u);
-        }
-    }
-
-    // 3. Normal atlas score (BC5/RG8 or linear RGBA8 companion distinct from albedo & MERS)
-    uint32_t normScore = 0u;
-    const bool distinctFromAlbMers =
-        (res != mLatched.albedoResource) && (res != mLatched.mersResource);
-    if (distinctFromAlbMers && !isSrgb) {
-        if (isNormalOnly && (matchesAlbedoDims || (info.width >= 1024u && info.mipLevels >= 4u))) {
-            normScore = baseScore + 60u;
-        } else if (matchesAlbedoDims && mLatched.mersResource != nullptr) {
-            normScore = baseScore + 35u;
-        }
-    }
-
-    info.albedoScore = albScore;
-    info.mersScore   = mersScore;
-    info.normalScore = normScore;
-
-    bool changed = false;
-
-    // Require strong confidence (>= 75) to latch albedo atlas.terrain so random UI/font sheets are ignored.
-    if (albScore >= 75u && (mLatched.albedoResource == nullptr || albScore > mLatched.albedoScore ||
-        (res == mLatched.albedoResource && albScore >= mLatched.albedoScore))) {
-        if (mLatched.albedoResource != res || mLatched.albedoWidth != info.width || mLatched.albedoHeight != info.height) {
-            changed = true;
-        }
-        mLatched.albedoResource = res;
-        mLatched.albedoFormat   = fmt;
-        mLatched.albedoWidth    = info.width;
-        mLatched.albedoHeight   = info.height;
-        mLatched.albedoMips     = info.mipLevels;
-        mLatched.albedoScore    = albScore;
-        info.assignedRole       = AtlasRole::Albedo;
-    } else if (mersScore >= 85u && (mLatched.mersResource == nullptr || mersScore > mLatched.mersScore)) {
-        if (mLatched.mersResource != res) {
-            changed = true;
-        }
-        mLatched.mersResource = res;
-        mLatched.mersFormat   = fmt;
-        mLatched.mersWidth    = info.width;
-        mLatched.mersHeight   = info.height;
-        mLatched.mersScore    = mersScore;
-        info.assignedRole     = AtlasRole::Mers;
-    } else if (normScore >= 80u && (mLatched.normalResource == nullptr || normScore > mLatched.normalScore)) {
-        if (mLatched.normalResource != res) {
-            changed = true;
-        }
-        mLatched.normalResource = res;
-        mLatched.normalFormat   = fmt;
-        mLatched.normalWidth    = info.width;
-        mLatched.normalHeight   = info.height;
-        mLatched.normalScore    = normScore;
-        info.assignedRole       = AtlasRole::Normal;
-    }
-
-    if (changed) {
-        const uint64_t rev = mAtlasRevision.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-        mLatched.revision  = rev;
-        if (mDiagLogCount < 8u) {
-            ++mDiagLogCount;
-            char buf[256]{};
-            std::snprintf(
-                buf, sizeof(buf),
-                "[TERRAIN_ATLAS] latch rev=%llu alb=%ux%u(fmt=%u,s=%u) mers=%ux%u(s=%u) norm=%ux%u(s=%u)",
-                static_cast<unsigned long long>(rev),
-                mLatched.albedoWidth, mLatched.albedoHeight, static_cast<unsigned>(mLatched.albedoFormat), mLatched.albedoScore,
-                mLatched.mersWidth, mLatched.mersHeight, mLatched.mersScore,
-                mLatched.normalWidth, mLatched.normalHeight, mLatched.normalScore
-            );
-            core::AsyncLogger::Instance().LogCalibration(buf);
-        }
-    }
+ID3D12Resource* TerrainAtlasCapture::LookupSrvDescriptor(SIZE_T cpuDescPtr) const noexcept {
+    if (cpuDescPtr == 0u) return nullptr;
+    std::shared_lock<std::shared_mutex> slk(mSrvDescMutex);
+    auto it = mCpuSrvMap.find(cpuDescPtr);
+    return (it != mCpuSrvMap.end()) ? it->second : nullptr;
 }
 
 void TerrainAtlasCapture::ConfirmBoundTerrainAtlases(
@@ -510,8 +398,25 @@ void TerrainAtlasCapture::ConfirmBoundTerrainAtlases(
     applyRole(mersRes, AtlasRole::Mers);
     applyRole(normalRes, AtlasRole::Normal);
 
+    if (mLatched.albedoResource != nullptr) {
+        mHasConfirmedAlbedo.store(true, std::memory_order_release);
+    }
     if (changed) {
-        mLatched.revision = mAtlasRevision.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+        const uint64_t rev = mAtlasRevision.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+        mLatched.revision  = rev;
+        if (mDiagLogCount < 8u) {
+            ++mDiagLogCount;
+            char buf[256]{};
+            std::snprintf(
+                buf, sizeof(buf),
+                "[TERRAIN_ATLAS] confirmed rev=%llu alb=%ux%u(fmt=%u) mers=%ux%u norm=%ux%u",
+                static_cast<unsigned long long>(rev),
+                mLatched.albedoWidth, mLatched.albedoHeight, static_cast<unsigned>(mLatched.albedoFormat),
+                mLatched.mersWidth, mLatched.mersHeight,
+                mLatched.normalWidth, mLatched.normalHeight
+            );
+            core::AsyncLogger::Instance().LogCalibration(buf);
+        }
     }
 }
 
@@ -521,8 +426,13 @@ void TerrainAtlasCapture::OnWorldReset() noexcept {
     // reset latched pointers so we never dereference freed textures.
     mTrackedTextures.clear();
     mLatched = {};
+    mHasConfirmedAlbedo.store(false, std::memory_order_release);
     mTrackedCandidateCount.store(0u, std::memory_order_relaxed);
     mAtlasRevision.fetch_add(1ull, std::memory_order_acq_rel);
+    {
+        std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
+        mCpuSrvMap.clear();
+    }
 }
 
 void TerrainAtlasCapture::OnBeforeResize() noexcept {
