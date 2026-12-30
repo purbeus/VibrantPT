@@ -1044,13 +1044,7 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
                 ? ((meta.tileFlags & dxr::kSimpleMetaFlagCutout) != 0u)
                 : ((defaultSliceFlags & kTerrainQuadFlagCutout) != 0u);
 
-            // Lower exposed top water face (+Y at integer y+1.0) to exact Minecraft 14/16 (0.875) liquid level
-            if (isWaterQuad && nyS > 64 && (p0[1] - std::floor(p0[1] - 0.01f)) > 0.98f) {
-                p0[1] -= 0.125f;
-                p1[1] -= 0.125f;
-                p2[1] -= 0.125f;
-                p3[1] -= 0.125f;
-            }
+            // Water heights (0.875 source, sloped 1..7 flowing, 1.0 falling) are authored directly by StandaloneChunkStreamer.
 
             minY = (std::min)({ minY, p0[1], p1[1], p2[1], p3[1] });
             maxY = (std::max)({ maxY, p0[1], p1[1], p2[1], p3[1] });

@@ -447,14 +447,16 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
         return;
     } else if (isGlass) {
         float3 gN = (dot(N, V) < 0.0) ? -N : N;
-        bool isClearCenter = (c3.a <= 0.12);
-        float glassAlpha = isClearCenter ? 0.08 : saturate((c3.a / 0.45) * g_MaterialParams.z);
-        float3 reflOriginRel, R; float ndotv;
-        ComputeGlassReflFrameDT(worldPos, relPos, gN, V, 0.03, reflOriginRel, R, ndotv);
+        bool isClearCenter = (c3.a <= 0.10);
+        float glassAlpha = isClearCenter ? 0.06 : saturate((c3.a / 0.40) * g_MaterialParams.z);
+        // Smooth physical glass reflection (eliminates 16x16 chunky Tetris blocks on dark stained glass windows!)
+        float3 reflOriginRel = relPos + gN * 0.03;
+        float3 R = reflect(-V, gN);
+        float ndotv = max(dot(gN, V), 0.001);
         float3 F = F_Schlick(ndotv, float3(0.04, 0.04, 0.04)), reflCol = 0.0, transCol = 0.0;
         HitInfo rHit, tHit; float rDist = 64.0, tDist = 96.0;
         if (TraceClosestHit(reflOriginRel, R, 0.01, 64.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasAtlas, rHit)) {
-            float3 rw = SnapHitWorldDT(g_CameraPos.xyz + rHit.worldPos, rHit.worldNormal); float rSky;
+            float3 rw = g_CameraPos.xyz + rHit.worldPos; float rSky;
             float3 rAlb = hasAtlas ? rHit.albedo : (rHit.albedo * EvalProceduralTexelDetail(rw, rHit.worldNormal));
             reflCol = rAlb * LookupCacheAtWorldHit(rw, rHit.worldNormal, length(rHit.worldPos), rSky, IsFoliageMaterial(rHit.instanceFlags)) + DecodeHitEmissive(rHit.instanceFlags); rDist = rHit.t;
         } else { reflCol = EvaluateSkyEx(R, true, skySteps, sunsetW, cloudSss); }
@@ -464,9 +466,11 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
             transCol = tAlb * LookupCacheAtWorldHit(tw, tHit.worldNormal, length(tHit.worldPos), tSky, IsFoliageMaterial(tHit.instanceFlags)) + DecodeHitEmissive(tHit.instanceFlags); skyVis = tSky; tDist = tHit.t;
         } else { transCol = EvaluateSkyEx(-V, true, skySteps, sunsetW, cloudSss); skyVis = 1.0; }
         float pSky; float3 pIrr = max(SampleWorldCacheProbe(worldPos, gN, pSky), float3(0.06, 0.055, 0.05)); skyVis = max(skyVis, pSky);
-        float frameW = isClearCenter ? 0.0 : saturate((glassAlpha - 0.56) * 1.65);
-        float3 tint = isClearCenter ? float3(1.0, 1.0, 1.0) : lerp(float3(1,1,1), saturate(albedo * 1.65 + 0.14), saturate(glassAlpha * 0.72));
-        radiance = ApplyOutdoorFog(lerp(transCol * tint, albedo * pIrr, frameW * 0.62) * (1.0 - F) + reflCol * F, worldPos, distToCam, skyVis);
+        // Only border pixels (c3.a > 0.30) blend opaque frame; glass pane interior stays clean transparent Beer-Lambert tint
+        float frameW = (c3.a > 0.30) ? saturate((c3.a - 0.30) * 6.0) : 0.0;
+        float3 glassColor = pow(max(albedo, float3(0.08, 0.08, 0.08)), 0.55);
+        float3 tint = isClearCenter ? float3(1.0, 1.0, 1.0) : lerp(float3(1.0, 1.0, 1.0), glassColor, saturate(glassAlpha * 0.72));
+        radiance = ApplyOutdoorFog(lerp(transCol * tint, albedo * pIrr, frameW * 0.55) * (1.0 - F) + reflCol * F, worldPos, distToCam, skyVis);
         outHitDist = lerp(tDist, rDist, saturate(F.r * 3.0));
         outRough = 0.06;
         float3 volCol = SampleVolumetricBilateral(px, distToCam);

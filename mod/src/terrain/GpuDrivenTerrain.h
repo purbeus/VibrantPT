@@ -74,6 +74,7 @@ inline constexpr uint32_t kTerrainQuadExtraLanternBody = 1u << 2; // Exact lante
 inline constexpr uint32_t kTerrainQuadExtraLanternCap  = 1u << 3; // Exact lantern.png top cap UV (x=1..5, y=0..2)
 inline constexpr uint32_t kTerrainQuadExtraTorchFlame  = 1u << 4; // Exact torch_on.png flame head emissive gating (y >= 0.48)
 inline constexpr uint32_t kTerrainQuadExtraGlassClear  = 1u << 5; // Clear colorless glass (no tint, crisp specular reflection)
+inline constexpr uint32_t kTerrainQuadExtraChainUv     = 1u << 6; // Exact chain1.png/chain2.png 3x16 strip UV (x=0..3/16, y=0..1)
 
 /// Helper to pack an exact 4-corner quad into a 40-byte TerrainQuad.
 [[nodiscard]] inline TerrainQuad PackExactTerrainQuad(

@@ -32,6 +32,7 @@ static const uint TQUAD_EXTRA_LANTERN_BODY = 1u << 2; // Exact Minecraft lantern
 static const uint TQUAD_EXTRA_LANTERN_CAP  = 1u << 3; // Exact Minecraft lantern.png top cap UV (x=1..5, y=0..2)
 static const uint TQUAD_EXTRA_TORCH_FLAME  = 1u << 4; // Exact Minecraft torch_on.png flame emissive gate (v <= 8/16)
 static const uint TQUAD_EXTRA_GLASS_CLEAR  = 1u << 5; // Clear colorless glass (no tint, crisp specular reflection)
+static const uint TQUAD_EXTRA_CHAIN_UV     = 1u << 6; // Exact Minecraft chain1/chain2.png 3x16 strip UV (u=[0..3/16], v=[0..1])
 
 // 40-byte exact sub-block/diagonal quad (matches GpuDrivenTerrain.h 1:1)
 struct TerrainQuad {
@@ -211,7 +212,24 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     float3 qCenter  = 0.25f * (p0 + p1 + p2 + p3);
     float3 blkOrig  = floor(qCenter);
     float2 uv;
-    if ((tquadFlags8 & TQUAD_FLAG_CROSS_UV) != 0u) {
+    if ((extraFlags8 & TQUAD_EXTRA_CHAIN_UV) != 0u) {
+        // Exact Minecraft chain1.png / chain2.png 3x16 strip UV (pixels x=0..2, y=0..15) along quad narrow x long axis!
+        float3 qMin = min(min(p0, p1), min(p2, p3));
+        float3 qMax = max(max(p0, p1), max(p2, p3));
+        float3 qExt = max(qMax - qMin, float3(1e-4f, 1e-4f, 1e-4f));
+        float  vCoord, uCoord;
+        if (qExt.y >= qExt.x && qExt.y >= qExt.z) {
+            vCoord = 1.0f - saturate((localPos.y - qMin.y) / qExt.y);
+            uCoord = (qExt.x >= qExt.z) ? saturate((localPos.x - qMin.x) / qExt.x) : saturate((localPos.z - qMin.z) / qExt.z);
+        } else if (qExt.x >= qExt.z) {
+            vCoord = saturate((localPos.x - qMin.x) / qExt.x);
+            uCoord = (qExt.y >= qExt.z) ? saturate((localPos.y - qMin.y) / qExt.y) : saturate((localPos.z - qMin.z) / qExt.z);
+        } else {
+            vCoord = saturate((localPos.z - qMin.z) / qExt.z);
+            uCoord = (qExt.y >= qExt.x) ? saturate((localPos.y - qMin.y) / qExt.y) : saturate((localPos.x - qMin.x) / qExt.x);
+        }
+        uv = float2(uCoord * (3.0f / 16.0f), vCoord);
+    } else if ((tquadFlags8 & TQUAD_FLAG_CROSS_UV) != 0u) {
         // Horizontal span along XZ diagonal + upright vertical V
         float2 minXZ = min(min(p0.xz, p1.xz), min(p2.xz, p3.xz));
         float2 maxXZ = max(max(p0.xz, p1.xz), max(p2.xz, p3.xz));
@@ -395,8 +413,8 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
             c3Alpha = (texAlpha > 0.35f) ? 0.36f : 0.06f;
             if (texAlpha <= 0.35f) linearAlbedo = float3(0.95f, 0.97f, 1.0f);
         } else {
-            // Stained glass: smooth tint opacity from texture alpha (0.18 translucent body -> 0.40 border frame)
-            c3Alpha = lerp(0.16f, 0.40f, saturate(texAlpha));
+            // Stained glass: translucent tinted body (0.12..0.22) vs opaque 1-texel border frame (0.36)
+            c3Alpha = (texAlpha >= 0.72f) ? 0.36f : lerp(0.12f, 0.22f, saturate(texAlpha / 0.72f));
         }
     } else {
         if (skyLight >= 0.94f) {

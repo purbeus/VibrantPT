@@ -1665,11 +1665,12 @@ bool D3D12Runtime::RecordSimplePtSplice(
     }
 
     // Exact 3x3 / 2x2 sub-pixel sampling of native-4K unjittered G-buffer (1:1 parity with Vibrant Visuals mode:
-    // zero fractional jitter shimmer on 16x16 textures, zero entity silhouette jitter, native-4K albedo/bevel/texel-snap!)
+    // honors subpixelUnpackJitter=false default for rock-steady zero-jitter 4K final across UltraPerf..DLAA!)
     uint32_t subOx = 0u, subOy = 0u;
     bool useExactSubPx = false;
     if (useNative4kGbuf) {
-        if (!srOff && mStreamline->IsActiveUpscalerSupported() && !resetHist) {
+        if (postSettings.subpixelUnpackJitter &&
+            !srOff && mStreamline->IsActiveUpscalerSupported() && !resetHist) {
             if (outW == scaledW * 3u && outH == scaledH * 3u) {
                 static constexpr uint32_t kSub3[9][2] = {
                     {1u,1u}, {0u,0u}, {2u,2u}, {0u,2u}, {2u,0u}, {1u,0u}, {2u,1u}, {0u,1u}, {1u,2u}
