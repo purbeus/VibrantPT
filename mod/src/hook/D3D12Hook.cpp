@@ -2089,25 +2089,67 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                         WriteCalibrationLine("[RD_SPLICE_ERR] EnsureRdSpliceResources failed");
                     }
                 }
-                if (resizeSkipReason != nullptr && hook.mResizeSkipLogFrames > 0u && NumCommandLists >= 16u) {
-                    char rsk[256]{};
-                    std::snprintf(rsk, sizeof(rsk),
-                        "[RESIZE_SKIP] frame=%u reason=%s targets=%ux%u swap=%ux%u preHud=%d fwd=%p opaqueDraws=%u",
-                        hook.mFrameIndex, resizeSkipReason, targets.width, targets.height,
-                        hook.mFrameRes.outputWidth, hook.mFrameRes.outputHeight,
-                        hasPreHud ? 1 : 0, static_cast<void*>(targets.deferredHdr), targets.opaquePrepassDraws);
-                    WriteCalibrationLine(rsk);
+                static const char* sLastResizeSkipReason = nullptr;
+                static uint32_t    sLastResizeSkipTw     = 0u;
+                static uint32_t    sLastResizeSkipTh     = 0u;
+                static uint32_t    sLastResizeSkipSw     = 0u;
+                static uint32_t    sLastResizeSkipSh     = 0u;
+                static uint64_t    sLastResizeSkipEpoch  = 0ull;
+                const uint64_t     curSkipEpoch          = D3D12Runtime::WorldResetEpoch();
+                if (resizeSkipReason == nullptr) {
+                    sLastResizeSkipReason = nullptr;
+                } else if (hook.mResizeSkipLogFrames > 0u && NumCommandLists >= 16u) {
+                    const bool stateChanged = (sLastResizeSkipReason == nullptr) ||
+                        (std::strcmp(sLastResizeSkipReason, resizeSkipReason) != 0) ||
+                        (sLastResizeSkipTw != targets.width) || (sLastResizeSkipTh != targets.height) ||
+                        (sLastResizeSkipSw != hook.mFrameRes.outputWidth) || (sLastResizeSkipSh != hook.mFrameRes.outputHeight) ||
+                        (sLastResizeSkipEpoch != curSkipEpoch);
+                    if (stateChanged) {
+                        sLastResizeSkipReason = resizeSkipReason;
+                        sLastResizeSkipTw     = targets.width;
+                        sLastResizeSkipTh     = targets.height;
+                        sLastResizeSkipSw     = hook.mFrameRes.outputWidth;
+                        sLastResizeSkipSh     = hook.mFrameRes.outputHeight;
+                        sLastResizeSkipEpoch  = curSkipEpoch;
+                        char rsk[256]{};
+                        std::snprintf(rsk, sizeof(rsk),
+                            "[RESIZE_SKIP] frame=%u reason=%s targets=%ux%u swap=%ux%u preHud=%d fwd=%p opaqueDraws=%u",
+                            hook.mFrameIndex, resizeSkipReason, targets.width, targets.height,
+                            hook.mFrameRes.outputWidth, hook.mFrameRes.outputHeight,
+                            hasPreHud ? 1 : 0, static_cast<void*>(targets.deferredHdr), targets.opaquePrepassDraws);
+                        WriteCalibrationLine(rsk);
+                    }
                 }
             } else if (hook.mResizeSkipLogFrames > 0u && NumCommandLists >= 16u) {
+                static const char* sLastMissSkipReason = nullptr;
+                static uint32_t    sLastMissSkipTw     = 0u;
+                static uint32_t    sLastMissSkipTh     = 0u;
+                static uint32_t    sLastMissSkipSw     = 0u;
+                static uint32_t    sLastMissSkipSh     = 0u;
+                static uint64_t    sLastMissSkipEpoch  = 0ull;
+                const uint64_t     curMissEpoch        = D3D12Runtime::WorldResetEpoch();
                 const char* missReason = !camReady ? "noCam" : (!hasGbuf ? "noGbuf" : (!hasPreHud ? "noPreHud" : "noDoneCmds"));
-                char rsk[256]{};
-                std::snprintf(rsk, sizeof(rsk),
-                    "[RESIZE_SKIP] frame=%u reason=%s targets=%ux%u swap=%ux%u g0=%p d0=%p preHud=%p",
-                    hook.mFrameIndex, missReason, targets.width, targets.height,
-                    hook.mFrameRes.outputWidth, hook.mFrameRes.outputHeight,
-                    static_cast<void*>(targets.gbuf0Uint16), static_cast<void*>(targets.opaqueDepth),
-                    static_cast<void*>(targets.preHudLdr));
-                WriteCalibrationLine(rsk);
+                const bool missChanged = (sLastMissSkipReason == nullptr) ||
+                    (std::strcmp(sLastMissSkipReason, missReason) != 0) ||
+                    (sLastMissSkipTw != targets.width) || (sLastMissSkipTh != targets.height) ||
+                    (sLastMissSkipSw != hook.mFrameRes.outputWidth) || (sLastMissSkipSh != hook.mFrameRes.outputHeight) ||
+                    (sLastMissSkipEpoch != curMissEpoch);
+                if (missChanged) {
+                    sLastMissSkipReason = missReason;
+                    sLastMissSkipTw     = targets.width;
+                    sLastMissSkipTh     = targets.height;
+                    sLastMissSkipSw     = hook.mFrameRes.outputWidth;
+                    sLastMissSkipSh     = hook.mFrameRes.outputHeight;
+                    sLastMissSkipEpoch  = curMissEpoch;
+                    char rsk[256]{};
+                    std::snprintf(rsk, sizeof(rsk),
+                        "[RESIZE_SKIP] frame=%u reason=%s targets=%ux%u swap=%ux%u g0=%p d0=%p preHud=%p",
+                        hook.mFrameIndex, missReason, targets.width, targets.height,
+                        hook.mFrameRes.outputWidth, hook.mFrameRes.outputHeight,
+                        static_cast<void*>(targets.gbuf0Uint16), static_cast<void*>(targets.opaqueDepth),
+                        static_cast<void*>(targets.preHudLdr));
+                    WriteCalibrationLine(rsk);
+                }
             }
 
             // Co-Loaded Simple/Fancy Mode Path (Phase 2 BedrockLOD + Phase 5 SimpleGBufferFrontend):
@@ -2477,22 +2519,15 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                 // w49: Any unspliced world-scale batch must disarm skipping so preHudLdr can re-lock after resize
                 RenderDragonFrontend::Instance().SetLastFrameSpliced(false, false, false);
             }
-            // P0.2: Log [RD_SPLICE_DIAG] strictly ONCE per state/disarm transition (eliminates 300-frame menu spam)
             static uint32_t sLastDiagState = 0xFFFFFFFFu;
             static uint64_t sLastDiagEpoch = 0ull;
             const uint64_t  curDiagEpoch   = D3D12Runtime::WorldResetEpoch();
-            if (curDiagEpoch != sLastDiagEpoch) {
-                sLastDiagEpoch = curDiagEpoch;
-                sLastDiagState = 0xFFFFFFFFu;
-            }
-            const uint32_t diagState =
-                (hasGbuf ? 1u : 0u) |
-                (hasPreHud ? 2u : 0u) |
-                (camReady ? 4u : 0u) |
-                ((opaqueIdx >= 0) ? 8u : 0u) |
-                ((preHudIdx >= 0) ? 16u : 0u);
-            if (hook.mFrameIndex >= 60u && diagState != sLastDiagState) {
+            const uint32_t  diagState      =
+                (hasGbuf ? 1u : 0u) | (hasPreHud ? 2u : 0u) | (camReady ? 4u : 0u) |
+                ((opaqueIdx >= 0) ? 8u : 0u) | ((preHudIdx >= 0) ? 16u : 0u);
+            if (hook.mFrameIndex >= 60u && (diagState != sLastDiagState || curDiagEpoch != sLastDiagEpoch)) {
                 sLastDiagState = diagState;
+                sLastDiagEpoch = curDiagEpoch;
                 char diagBuf[256]{};
                 std::snprintf(
                     diagBuf, sizeof(diagBuf),
@@ -3505,6 +3540,11 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
                 // Bedrock reuses its RTV/DSV descriptor heaps and G-buffer textures on world reload.
                 dxr::ActorGeometryCapture::Instance().ResetAllCaptures();
                 worldResetCbToInvoke = hook.mWorldResetCb;
+                hook.mLastCpuPreDxrMs  = 0.0;
+                hook.mLastCpuDxrMs     = 0.0;
+                hook.mLastCpuPresentMs = 0.0;
+                g_RdLastSpliceFrame    = 0u;
+                core::FrameTelemetry::Instance().ResetPerFrameCpuTimers();
                 RenderDragonFrontend::Instance().SetLastFrameSpliced(false, false, false, false);
                 RenderDragonFrontend::Instance().ResetForMenuExit();
                 if (hook.mServices.logInfo != nullptr) {
@@ -3823,8 +3863,8 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
         }
     }
 
-    // Embedded Hitch Profiler (P0.1): gate strictly on active spliced gameplay and suppress Low Power State
-    // (window unfocused / backgrounded throttle where presentMs >= 80 ms and Reflex sleep ~0 ms).
+    // Embedded Hitch Profiler: gate strictly on active spliced gameplay, suppress Low Power State,
+    // and populate GPU/streamer/VRAM metrics from FrameTelemetry so CSV rows never log all-zero GPU times.
     bool hitchCamReady = false;
     double cPreSnap = 0.0, cDxrSnap = 0.0, cPresSnap = 0.0;
     uint32_t hTlasSnap = 0u, hEmitSnap = 0u;
@@ -3844,10 +3884,23 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
             hook.mLastCpuPresentMs = 0.0;
         }
     }
-    const bool hitchSplicedNow = RenderDragonFrontend::Instance().LastFrameWasSpliced();
+    const auto hitchTel = core::SettingsStore::Instance().Telemetry();
+    const bool hitchSplicedNow = RenderDragonFrontend::Instance().LastFrameWasSpliced() || ((g_RdLastSpliceFrame > 0u) && (curFrameIdx >= g_RdLastSpliceFrame) && ((curFrameIdx - g_RdLastSpliceFrame) <= 2u));
     const double hitchRfxMs = (hook.mStreamline != nullptr) ? hook.mStreamline->LastReflexSleepMs() : 0.0;
-    const double hitchP50Ms = core::SettingsStore::Instance().Telemetry().p50Ms;
-    const double gpuTotalMsHitch = tlasMs + dsMs + rayqueryMs + dlssRrMs + c2TransMs + postMs + finalMs;
+    const double hitchP50Ms = hitchTel.p50Ms;
+    const double hTlasMs    = (tlasMs     > 0.0) ? tlasMs     : hitchTel.tlasMs;
+    const double hB0Ms      = (b0Ms       > 0.0) ? b0Ms       : hitchTel.b0Ms;
+    const double hB1VisMs   = (b1VisMs    > 0.0) ? b1VisMs    : hitchTel.b1VisMs;
+    const double hB2TraceMs = (b2TraceMs  > 0.0) ? b2TraceMs  : hitchTel.b2TraceMs;
+    const double hB3ResMs   = (b3ResMs    > 0.0) ? b3ResMs    : hitchTel.b3ResMs;
+    const double hB4CompMs  = (b4CompMs   > 0.0) ? b4CompMs   : hitchTel.b4CompMs;
+    const double hRayqMs    = (rayqueryMs > 0.0) ? rayqueryMs : hitchTel.rayqueryMs;
+    const double hDlssMs    = (dlssRrMs   > 0.0) ? dlssRrMs   : hitchTel.dlssMs;
+    const double hC2Ms      = (c2TransMs  > 0.0) ? c2TransMs  : hitchTel.c2TransMs;
+    const double hPostMs    = (postMs     > 0.0) ? postMs     : hitchTel.postMs;
+    const double hFinalMs   = (finalMs    > 0.0) ? finalMs    : hitchTel.finalMs;
+    const double legacyGpuSum = tlasMs + dsMs + rayqueryMs + dlssRrMs + c2TransMs + postMs + finalMs;
+    const double gpuTotalMsHitch = (legacyGpuSum > 0.0) ? legacyGpuSum : hitchTel.totalVptGpuMs;
     const bool hitchLowPower = (hitchP50Ms >= 80.0) || (presentMs >= 80.0 && hitchRfxMs < 0.05 && gpuTotalMsHitch < 8.0);
     if (presentMs > 16.67 && hitchCamReady && hitchSplicedNow && !hitchLowPower) {
         const double cPre  = cPreSnap;
@@ -3857,27 +3910,30 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
         const uint32_t hEmit = hEmitSnap;
         ID3D12Device* hDev   = hDevSnap;
         static uint32_t sCachedVramUsedMb = 0u, sCachedVramBudgetMb = 0u, sVramPollTick = 0u;
-        if ((sVramPollTick++ & 31u) == 0u) {
+        if (hitchTel.vramBudgetMb == 0u && (sVramPollTick++ & 31u) == 0u) {
             QueryLocalVramMb(hDev, sCachedVramUsedMb, sCachedVramBudgetMb);
         }
-        const uint32_t hVramUsedMb = sCachedVramUsedMb, hVramBudgetMb = sCachedVramBudgetMb;
-        const double cStream = g_LastCpuStreamerMs.exchange(0.0, std::memory_order_relaxed);
-        const double gpuTotalMs = gpuTotalMsHitch;
+        const uint32_t hVramUsedMb   = (hitchTel.vramBudgetMb > 0u) ? hitchTel.vramUsageMb  : sCachedVramUsedMb;
+        const uint32_t hVramBudgetMb = (hitchTel.vramBudgetMb > 0u) ? hitchTel.vramBudgetMb : sCachedVramBudgetMb;
+        const double legacyStreamMs  = g_LastCpuStreamerMs.exchange(0.0, std::memory_order_relaxed);
+        const double cStream         = (legacyStreamMs > 0.0) ? legacyStreamMs : hitchTel.streamerMs;
+        const double gpuTotalMs      = gpuTotalMsHitch;
         const char* culprit = "HOST_SYNC/DWM";
         if (presentMs > 25.0 && (gpuTotalMs + cDxr + cStream) < presentMs * 0.55) {
             culprit = "HOST_GAMELOGIC";
         } else {
             double maxStage = 6.0;
-            if (rayqueryMs > maxStage) { maxStage = rayqueryMs; culprit = "GPU_RAYQUERY"; }
-            if (tlasMs     > maxStage) { maxStage = tlasMs;     culprit = "GPU_TLAS"; }
-            if (dlssRrMs   > maxStage) { maxStage = dlssRrMs;   culprit = "GPU_DLSS"; }
-            if (c2TransMs  > maxStage) { maxStage = c2TransMs;  culprit = "GPU_TRANSLUCENT"; }
-            if (postMs     > maxStage) { maxStage = postMs;     culprit = "GPU_POST"; }
-            if (finalMs    > maxStage) { maxStage = finalMs;    culprit = "GPU_FINAL"; }
-            if (cPre       > maxStage) { maxStage = cPre;       culprit = "CPU_PREDXR"; }
-            if (cDxr       > maxStage) { maxStage = cDxr;       culprit = "CPU_DXR"; }
-            if (cPres      > maxStage) { maxStage = cPres;      culprit = "CPU_PRESENT"; }
-            if (cStream    > maxStage) { maxStage = cStream;    culprit = "CPU_STREAMER"; }
+            if (hRayqMs          > maxStage) { maxStage = hRayqMs;          culprit = "GPU_RAYQUERY"; }
+            if (hTlasMs          > maxStage) { maxStage = hTlasMs;          culprit = "GPU_TLAS"; }
+            if (hDlssMs          > maxStage) { maxStage = hDlssMs;          culprit = "GPU_DLSS"; }
+            if (hC2Ms            > maxStage) { maxStage = hC2Ms;            culprit = "GPU_TRANSLUCENT"; }
+            if (hitchTel.glassMs > maxStage) { maxStage = hitchTel.glassMs; culprit = "GPU_GLASS"; }
+            if (hPostMs          > maxStage) { maxStage = hPostMs;          culprit = "GPU_POST"; }
+            if (hFinalMs         > maxStage) { maxStage = hFinalMs;         culprit = "GPU_FINAL"; }
+            if (cPre             > maxStage) { maxStage = cPre;             culprit = "CPU_PREDXR"; }
+            if (cDxr             > maxStage) { maxStage = cDxr;             culprit = "CPU_DXR"; }
+            if (cPres            > maxStage) { maxStage = cPres;            culprit = "CPU_PRESENT"; }
+            if (cStream          > maxStage) { maxStage = cStream;          culprit = "CPU_STREAMER"; }
         }
 
         // Route all vibrantpt_hitch.log writes exclusively through AsyncLogger (single worker thread, single FILE*)
@@ -3895,8 +3951,8 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
         std::snprintf(
             hBuf, sizeof(hBuf),
             "%u,%.2f,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%u,%u\n",
-            curFrameIdx, presentMs, culprit, tlasMs, dsMs, b0Ms, b1VisMs, b2TraceMs, b3ResMs, b4CompMs,
-            rayqueryMs, dlssRrMs, c2TransMs, postMs, finalMs,
+            curFrameIdx, presentMs, culprit, hTlasMs, dsMs, hB0Ms, hB1VisMs, hB2TraceMs, hB3ResMs, hB4CompMs,
+            hRayqMs, hDlssMs, hC2Ms, hPostMs, hFinalMs,
             cPre, cDxr, cPres, cStream, hTlas, hEmit, hVramUsedMb, hVramBudgetMb
         );
         core::AsyncLogger::Instance().LogHitch(hBuf);

@@ -179,6 +179,7 @@ private:
     bool                                    mSlotExecuted[kTimestampRingSlots]{};
     bool                                    mSlotHasFwdSplice[kTimestampRingSlots]{};
     uint32_t                                mSlotFrameIdx[kTimestampRingSlots]{};
+    uint32_t                                mSlotQueryMask[kTimestampRingSlots]{};
 
     LARGE_INTEGER                           mQpcFreq{};
     LARGE_INTEGER                           mPrevPresentQpc{};
