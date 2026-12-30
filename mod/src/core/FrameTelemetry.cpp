@@ -372,15 +372,6 @@ void FrameTelemetry::RecordCpuTimings(double preDxrMs, double dxrMs, double pres
     mLastCpuPresentMs = presentMs;
 }
 
-void FrameTelemetry::ResetPerFrameCpuTimers() noexcept {
-    mLastCpuPreDxrMs  = 0.0;
-    mLastCpuDxrMs     = 0.0;
-    mLastCpuPresentMs = 0.0;
-    mLastCpuReflexMs  = 0.0;
-    mLastStreamerMs.store(0.0, std::memory_order_relaxed);
-    mCpuHookQpcTicks.store(0, std::memory_order_relaxed);
-}
-
 void FrameTelemetry::RecordStreamerMs(double ms) noexcept {
     mLastStreamerMs.store(ms, std::memory_order_relaxed);
 }
@@ -685,7 +676,7 @@ void FrameTelemetry::OnPresent(
     }
     const bool isLowPowerFrame = (snap.p50Ms >= 80.0) ||
                                  (snap.presentMs >= 80.0 && snap.cpuReflexMs < 0.05 && snap.totalVptGpuMs < 8.0);
-    if (!isMenuOrPaused && slotHadGpu && !isLowPowerFrame && presentMs > 33.3 && frameIdx > 30u && (nowMs - mLastHitchLogMs) >= 250ull) {
+    if (!isMenuOrPaused && activeSpliced && slotHadGpu && !isLowPowerFrame && presentMs > 33.3 && frameIdx > 30u && (nowMs - mLastHitchLogMs) >= 250ull) {
         mLastHitchLogMs = nowMs;
         char buf[640]{};
         std::snprintf(
