@@ -102,6 +102,7 @@ bool FrameTelemetry::EnsureResources(ID3D12Device* device, ID3D12CommandQueue* q
     std::memset(mSlotExecuted, 0, sizeof(mSlotExecuted));
     std::memset(mSlotHasFwdSplice, 0, sizeof(mSlotHasFwdSplice));
     std::memset(mSlotFrameIdx, 0, sizeof(mSlotFrameIdx));
+    std::memset(mSlotQueryMask, 0, sizeof(mSlotQueryMask));
     return true;
 }
 
@@ -113,6 +114,7 @@ void FrameTelemetry::ReleaseResources() noexcept {
     std::memset(mSlotExecuted, 0, sizeof(mSlotExecuted));
     std::memset(mSlotHasFwdSplice, 0, sizeof(mSlotHasFwdSplice));
     std::memset(mSlotFrameIdx, 0, sizeof(mSlotFrameIdx));
+    std::memset(mSlotQueryMask, 0, sizeof(mSlotQueryMask));
     ReleaseCachedVramAdapter();
 }
 
@@ -296,6 +298,11 @@ void FrameTelemetry::FlushPeriodicPerfLog(const char* tag) noexcept {
         }
     }
 
+    const bool isLowPowerWin = (p50 >= 80.0) || (avgPres >= 80.0 && avgCpuRfx < 0.05 && avgVptGpu < 8.0);
+    const char* effTag = (tag != nullptr) ? tag : "VPT_PERF";
+    if (isLowPowerWin && std::strcmp(effTag, "VPT_PERF") == 0) {
+        effTag = "VPT_PERF_IDLE";
+    }
     char line[1024]{};
     std::snprintf(
         line, sizeof(line),
@@ -304,7 +311,7 @@ void FrameTelemetry::FlushPeriodicPerfLog(const char* tag) noexcept {
         "moj=%.2f(pre=%.2f mid=%.2f fwd=%.2f pst=%.2f) wait=%.2f | "
         "cpu(pre=%.2f dxr=%.2f prs=%.2f str=%.2f rfx=%.2f hk=%.2f gm=%.2f) | "
         "vram=%u/%uMB res=%ux%u->%ux%u scene(tlas=%u emit=%u actD=%u actT=%u)",
-        tag ? tag : "VPT_PERF",
+        effTag,
         mPerfWin.frames, avgFps, onePctLow, avgPres, p50, p95, p99, mPerfWin.maxPresentMs,
         mPerfWin.hitches33, mPerfWin.hitches50, bottleneck,
         avgGpuAll, avgVptGpu,
@@ -326,11 +333,13 @@ uint32_t FrameTelemetry::BeginSpliceSlot(uint32_t frameIdx, bool hasForwardSplic
     mSlotExecuted[slot] = true;
     mSlotHasFwdSplice[slot] = hasForwardSplice;
     mSlotFrameIdx[slot] = frameIdx;
+    mSlotQueryMask[slot] = 0u;
     return slot;
 }
 
 void FrameTelemetry::WriteTimestamp(ID3D12GraphicsCommandList* cmdList, uint32_t slot, uint32_t queryIdx) noexcept {
     if (!mTimestampHeap || cmdList == nullptr || slot >= kTimestampRingSlots || queryIdx >= kQueriesPerSlot) return;
+    mSlotQueryMask[slot] |= (1u << queryIdx);
     cmdList->EndQuery(mTimestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kQueriesPerSlot + queryIdx);
 }
 
@@ -346,6 +355,15 @@ void FrameTelemetry::ResolveSlice(ID3D12GraphicsCommandList* cmdList, uint32_t s
         mTimestampReadback.Get(),
         static_cast<UINT64>(baseIdx) * sizeof(UINT64)
     );
+}
+
+void FrameTelemetry::ResetPerFrameCpuTimers() noexcept {
+    mLastCpuPreDxrMs  = 0.0;
+    mLastCpuDxrMs     = 0.0;
+    mLastCpuPresentMs = 0.0;
+    mLastCpuReflexMs  = 0.0;
+    mLastStreamerMs.store(0.0, std::memory_order_relaxed);
+    mCpuHookQpcTicks.store(0, std::memory_order_relaxed);
 }
 
 void FrameTelemetry::RecordCpuTimings(double preDxrMs, double dxrMs, double presentMs) noexcept {
@@ -467,8 +485,12 @@ void FrameTelemetry::OnPresent(
     snap.cpuPreDxrMs    = mLastCpuPreDxrMs;
     snap.cpuDxrMs       = mLastCpuDxrMs;
     snap.cpuPresentMs   = mLastCpuPresentMs;
-    snap.streamerMs     = mLastStreamerMs.load(std::memory_order_relaxed);
+    snap.streamerMs     = mLastStreamerMs.exchange(0.0, std::memory_order_relaxed);
     snap.cpuReflexMs    = mLastCpuReflexMs;
+    mLastCpuPreDxrMs    = 0.0;
+    mLastCpuDxrMs       = 0.0;
+    mLastCpuPresentMs   = 0.0;
+    mLastCpuReflexMs    = 0.0;
     const int64_t hTicks = mCpuHookQpcTicks.exchange(0, std::memory_order_relaxed);
     snap.cpuHooksMs     = (mQpcFreq.QuadPart > 0 && hTicks > 0) ? (static_cast<double>(hTicks) * 1000.0 / static_cast<double>(mQpcFreq.QuadPart)) : 0.0;
     snap.cpuGameLogicMs = std::max(0.0, presentMs - snap.cpuPresentMs - snap.cpuReflexMs - snap.cpuPreDxrMs - snap.cpuDxrMs - snap.streamerMs - snap.cpuHooksMs);
@@ -497,16 +519,19 @@ void FrameTelemetry::OnPresent(
 
     // Readback oldest completed timestamp slot (mWriteCursor points to oldest slot)
     const uint32_t readSlot = mWriteCursor % kTimestampRingSlots;
-    if (IsBypassToVibrantVisuals() && !mSlotExecuted[readSlot]) {
+    const bool slotHadGpu = mSlotExecuted[readSlot];
+    if (!slotHadGpu) {
         snap.unpackMs = 0.0; snap.actorSkinMs = 0.0; snap.tlasMs = 0.0; snap.transUnpackMs = 0.0;
         snap.b0Ms = 0.0; snap.b1VisMs = 0.0; snap.b2TraceMs = 0.0; snap.b3ResMs = 0.0; snap.b1B3Ms = 0.0;
         snap.b4vMs = 0.0; snap.b4aMs = 0.0; snap.b4bMs = 0.0; snap.b4CompMs = 0.0; snap.rayqueryMs = 0.0;
         snap.dlssMs = 0.0; snap.c2TransMs = 0.0; snap.hdrBlitMs = 0.0; snap.glassMs = 0.0;
         snap.postMs = 0.0; snap.prehudMs = 0.0; snap.finalMs = 0.0; snap.mojangPreMs = 0.0;
-        snap.mojangMidMs = 0.0; snap.mojangFwdMs = 0.0; snap.mojangPostMs = 0.0; snap.totalVptGpuMs = 0.0; snap.presentWaitMs = presentMs;
+        snap.mojangMidMs = 0.0; snap.mojangFwdMs = 0.0; snap.mojangPostMs = 0.0; snap.totalVptGpuMs = 0.0;
+        snap.presentWaitMs = IsBypassToVibrantVisuals() ? presentMs : 0.0;
     }
-    if (mTimestampReadback && mGpuTimestampFreq > 0ull && mSlotExecuted[readSlot]) {
+    if (mTimestampReadback && mGpuTimestampFreq > 0ull && slotHadGpu) {
         const double invFreqMs = 1000.0 / static_cast<double>(mGpuTimestampFreq);
+        const uint32_t qMask = mSlotQueryMask[readSlot];
         D3D12_RANGE readRange{
             static_cast<SIZE_T>(readSlot * kQueriesPerSlot) * sizeof(UINT64),
             static_cast<SIZE_T>((readSlot + 1u) * kQueriesPerSlot) * sizeof(UINT64)
@@ -514,33 +539,38 @@ void FrameTelemetry::OnPresent(
         void* mapped = nullptr;
         if (SUCCEEDED(mTimestampReadback->Map(0u, &readRange, &mapped)) && mapped != nullptr) {
             const auto* ts = reinterpret_cast<const UINT64*>(mapped) + (readSlot * kQueriesPerSlot);
+            const auto deltaQ = [&](uint32_t qA, uint32_t qB) noexcept -> double {
+                const uint32_t need = (1u << qA) | (1u << qB);
+                if ((qMask & need) != need) return 0.0;
+                return DeltaMs(ts[qA], ts[qB], invFreqMs);
+            };
 
-            snap.unpackMs      = DeltaMs(ts[kQ_A1Start],       ts[kQ_A1End],         invFreqMs);
-            snap.actorSkinMs   = DeltaMs(ts[kQ_A2Start],       ts[kQ_PostActorSkin], invFreqMs);
-            snap.tlasMs        = DeltaMs(ts[kQ_PostActorSkin], ts[kQ_PostTlas],      invFreqMs);
-            snap.transUnpackMs = DeltaMs(ts[kQ_PostTlas],      ts[kQ_PostTransUnp],  invFreqMs);
-            snap.b0Ms          = DeltaMs(ts[kQ_PostTransUnp],  ts[kQ_PostB0],        invFreqMs);
-            snap.b1VisMs       = DeltaMs(ts[kQ_PostB0],        ts[kQ_PostB1],        invFreqMs);
-            snap.b2TraceMs     = DeltaMs(ts[kQ_PostB1],        ts[kQ_PostB2],        invFreqMs);
-            snap.b3ResMs       = DeltaMs(ts[kQ_PostB2],        ts[kQ_PostB3],        invFreqMs);
-            snap.b1B3Ms        = DeltaMs(ts[kQ_PostB0],        ts[kQ_PostB3],        invFreqMs);
-            snap.b4vMs         = DeltaMs(ts[kQ_PostB3],        ts[kQ_PostB4v],       invFreqMs);
-            snap.b4aMs         = DeltaMs(ts[kQ_PostB4v],       ts[kQ_PostB4a],       invFreqMs);
-            snap.b4bMs         = DeltaMs(ts[kQ_PostB4a],       ts[kQ_PostB4b],       invFreqMs);
+            snap.unpackMs      = deltaQ(kQ_A1Start,       kQ_A1End);
+            snap.actorSkinMs   = deltaQ(kQ_A2Start,       kQ_PostActorSkin);
+            snap.tlasMs        = deltaQ(kQ_PostActorSkin, kQ_PostTlas);
+            snap.transUnpackMs = deltaQ(kQ_PostTlas,      kQ_PostTransUnp);
+            snap.b0Ms          = deltaQ(kQ_PostTransUnp,  kQ_PostB0);
+            snap.b1VisMs       = deltaQ(kQ_PostB0,        kQ_PostB1);
+            snap.b2TraceMs     = deltaQ(kQ_PostB1,        kQ_PostB2);
+            snap.b3ResMs       = deltaQ(kQ_PostB2,        kQ_PostB3);
+            snap.b1B3Ms        = snap.b1VisMs + snap.b2TraceMs + snap.b3ResMs;
+            snap.b4vMs         = deltaQ(kQ_PostB3,        kQ_PostB4v);
+            snap.b4aMs         = deltaQ(kQ_PostB4v,       kQ_PostB4a);
+            snap.b4bMs         = deltaQ(kQ_PostB4a,       kQ_PostB4b);
             snap.b4CompMs      = snap.b4vMs + snap.b4aMs + snap.b4bMs;
             snap.rayqueryMs    = snap.b0Ms + snap.b1B3Ms + snap.b4CompMs;
-            snap.dlssMs        = DeltaMs(ts[kQ_PostB4b],       ts[kQ_PostDlss],      invFreqMs);
-            snap.c2TransMs     = DeltaMs(ts[kQ_PostDlss],      ts[kQ_PostC2],        invFreqMs);
-            snap.hdrBlitMs     = mSlotHasFwdSplice[readSlot] ? DeltaMs(ts[kQ_CPreStart], ts[kQ_CPreEnd], invFreqMs) : 0.0;
-            snap.glassMs       = DeltaMs(ts[kQ_CStart],        ts[kQ_PostGlass],     invFreqMs);
-            snap.postMs        = DeltaMs(ts[kQ_PostGlass],     ts[kQ_PostFinalPost], invFreqMs);
-            snap.prehudMs      = DeltaMs(ts[kQ_BStart],        ts[kQ_BEnd],          invFreqMs);
+            snap.dlssMs        = deltaQ(kQ_PostB4b,       kQ_PostDlss);
+            snap.c2TransMs     = deltaQ(kQ_PostDlss,      kQ_PostC2);
+            snap.hdrBlitMs     = mSlotHasFwdSplice[readSlot] ? deltaQ(kQ_CPreStart, kQ_CPreEnd) : 0.0;
+            snap.glassMs       = deltaQ(kQ_CStart,        kQ_PostGlass);
+            snap.postMs        = deltaQ(kQ_PostGlass,     kQ_PostFinalPost);
+            snap.prehudMs      = deltaQ(kQ_BStart,        kQ_BEnd);
             snap.finalMs       = snap.postMs;
 
-            snap.mojangPreMs   = DeltaMs(ts[kQ_A1End], ts[kQ_A2Start], invFreqMs);
-            snap.mojangMidMs   = mSlotHasFwdSplice[readSlot] ? DeltaMs(ts[kQ_PostC2], ts[kQ_CPreStart], invFreqMs) : 0.0;
-            snap.mojangFwdMs   = mSlotHasFwdSplice[readSlot] ? DeltaMs(ts[kQ_CPreEnd], ts[kQ_CStart], invFreqMs) : DeltaMs(ts[kQ_PostC2], ts[kQ_CStart], invFreqMs);
-            snap.mojangPostMs  = mSlotHasFwdSplice[readSlot] ? DeltaMs(ts[kQ_PostFinalPost], ts[kQ_BStart], invFreqMs) : DeltaMs(ts[kQ_PostC2], ts[kQ_BStart], invFreqMs);
+            snap.mojangPreMs   = deltaQ(kQ_A1End, kQ_A2Start);
+            snap.mojangMidMs   = mSlotHasFwdSplice[readSlot] ? deltaQ(kQ_PostC2, kQ_CPreStart) : 0.0;
+            snap.mojangFwdMs   = mSlotHasFwdSplice[readSlot] ? deltaQ(kQ_CPreEnd, kQ_CStart) : deltaQ(kQ_PostC2, kQ_CStart);
+            snap.mojangPostMs  = mSlotHasFwdSplice[readSlot] ? deltaQ(kQ_PostFinalPost, kQ_BStart) : deltaQ(kQ_PostC2, kQ_BStart);
 
             snap.totalVptGpuMs = snap.unpackMs + snap.actorSkinMs + snap.tlasMs + snap.transUnpackMs +
                                  snap.rayqueryMs + snap.dlssMs + snap.c2TransMs + snap.hdrBlitMs +
@@ -551,6 +581,7 @@ void FrameTelemetry::OnPresent(
             mTimestampReadback->Unmap(0u, &emptyRange);
         }
         mSlotExecuted[readSlot] = false;
+        mSlotQueryMask[readSlot] = 0u;
     }
 
     // Update 240-frame rolling history & compute P50/P95/P99/1%-low FPS (copy out of mutex; skip sort when idle)
@@ -641,7 +672,9 @@ void FrameTelemetry::OnPresent(
             FlushPeriodicPerfLog("VPT_PERF");
         }
     }
-    if (!isMenuOrPaused && presentMs > 33.3 && frameIdx > 30u && (nowMs - mLastHitchLogMs) >= 250ull) {
+    const bool isLowPowerFrame = (snap.p50Ms >= 80.0) ||
+                                 (snap.presentMs >= 80.0 && snap.cpuReflexMs < 0.05 && snap.totalVptGpuMs < 8.0);
+    if (!isMenuOrPaused && slotHadGpu && !isLowPowerFrame && presentMs > 33.3 && frameIdx > 30u && (nowMs - mLastHitchLogMs) >= 250ull) {
         mLastHitchLogMs = nowMs;
         char buf[640]{};
         std::snprintf(

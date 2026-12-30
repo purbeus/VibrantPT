@@ -3896,73 +3896,86 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
             }
         }
         if (periodicRetry) {
-            // w56: Lightweight 1/8-striped r<=10 storage-swap sweep (low CPU, still catches far deserialized chunks)
-            static uint32_t sSwapStripe = 0u;
-            const uint32_t stripe = (sSwapStripe++) & 7u;
-            int32_t dummyMinY = -64;
-            for (int dx = -kSwapRad; dx <= kSwapRad; ++dx) {
-                if ((static_cast<uint32_t>(dx + 16) & 7u) != stripe) continue;
-                for (int dz = -kSwapRad; dz <= kSwapRad; ++dz) {
-                    std::shared_ptr<void> lcChk = SafeGetExistingChunk(chunkSrc, camCx + dx, camCz + dz, mStructs.csGetExistingChunkVidx);
-                    if (!lcChk) continue;
-                    for (int dy = -3; dy <= 2; ++dy) {
-                        const int32_t sy = camCy + dy;
-                        if (sy < -4 || sy > 19) continue;
-                        const SubchunkKey ck{ camCx + dx, sy, camCz + dz };
-                        auto sit = g_BuiltStorPtr.find(ck);
-                        if (sit == g_BuiltStorPtr.end()) continue;
-                        const void* liveStor = ResolveSubChunkStorage(lcChk.get(), sy, mStructs, dummyMinY, 0u);
-                        if (liveStor != nullptr && liveStor != sit->second) {
-                            EnqueueSubchunk(ck.cx, ck.cy, ck.cz, true);
+            static int32_t  sLastRetryCamCx       = 0x7FFFFFFF;
+            static int32_t  sLastRetryCamCz       = 0x7FFFFFFF;
+            static uint32_t sStationaryRetryTicks = 0u;
+            const bool retryCamMoved = (camCx != sLastRetryCamCx || camCz != sLastRetryCamCz);
+            sLastRetryCamCx = camCx;
+            sLastRetryCamCz = camCz;
+            sStationaryRetryTicks = retryCamMoved ? 0u : (sStationaryRetryTicks + 1u);
+            const bool runPeriodicSweeps = retryCamMoved || (sStationaryRetryTicks <= 16u) || ((sStationaryRetryTicks & 7u) == 0u);
+            if (runPeriodicSweeps) {
+                LARGE_INTEGER swT0{}, swNow{};
+                QueryPerformanceCounter(&swT0);
+                auto sweepOverBudget = [&]() noexcept -> bool {
+                    if (mQpcToMs <= 0.0) return false;
+                    QueryPerformanceCounter(&swNow);
+                    return (static_cast<double>(swNow.QuadPart - swT0.QuadPart) * mQpcToMs) >= 0.40;
+                };
+                // w56: Lightweight 1/8-striped r<=10 storage-swap sweep (budget-capped <= 0.40ms)
+                static uint32_t sSwapStripe = 0u;
+                const uint32_t stripe = (sSwapStripe++) & 7u;
+                int32_t dummyMinY = -64;
+                for (int dx = -kSwapRad; dx <= kSwapRad && !sweepOverBudget(); ++dx) {
+                    if ((static_cast<uint32_t>(dx + 16) & 7u) != stripe) continue;
+                    for (int dz = -kSwapRad; dz <= kSwapRad; ++dz) {
+                        if (sweepOverBudget()) break;
+                        std::shared_ptr<void> lcChk = SafeGetExistingChunk(chunkSrc, camCx + dx, camCz + dz, mStructs.csGetExistingChunkVidx);
+                        if (!lcChk) continue;
+                        for (int dy = -3; dy <= 2; ++dy) {
+                            const int32_t sy = camCy + dy;
+                            if (sy < -4 || sy > 19) continue;
+                            const SubchunkKey ck{ camCx + dx, sy, camCz + dz };
+                            auto sit = g_BuiltStorPtr.find(ck);
+                            if (sit == g_BuiltStorPtr.end()) continue;
+                            const void* liveStor = ResolveSubChunkStorage(lcChk.get(), sy, mStructs, dummyMinY, 0u);
+                            if (liveStor != nullptr && liveStor != sit->second) {
+                                EnqueueSubchunk(ck.cx, ck.cy, ck.cz, true);
+                            }
                         }
                     }
                 }
-            }
-            // Live-LOD Subchunk-Mask Refresh Sweep (1/4-striped across r<=12):
-            // Catches chunks that previously aborted on sawPlaceholderSubchunk OR received new upper sky subchunks
-            // (e.g. airships / towers at Y=100..220 arriving after ground subchunks on Realms) so NO vertical slice is ever dropped!
-            if (interop::InteropHost::Instance().WantsLiveChunkSnapshots()) {
-                static uint32_t sLodSweepStripe = 0u;
-                const uint32_t lodStripe = (sLodSweepStripe++) & 3u;
-                const int lodSweepR = std::clamp(
-                    static_cast<int>(std::ceil(g_DetectedNativeChunks.load(std::memory_order_relaxed))),
-                    6, 12
-                );
-                for (int dx = -lodSweepR; dx <= lodSweepR; ++dx) {
-                    if ((static_cast<uint32_t>(dx + 32) & 3u) != lodStripe) continue;
-                    for (int dz = -lodSweepR; dz <= lodSweepR; ++dz) {
-                        const int32_t cx = camCx + dx;
-                        const int32_t cz = camCz + dz;
-                        std::shared_ptr<void> lcLod = SafeGetExistingChunk(chunkSrc, cx, cz, mStructs.csGetExistingChunkVidx);
-                        if (!lcLod) continue;
-                        uint32_t liveMask = 0u;
-                        for (int32_t sy = -4; sy <= 19; ++sy) {
-                            if (ResolveSubChunkStorage(lcLod.get(), sy, mStructs, dummyMinY, 0u) != nullptr ||
-                                ResolveSubChunkStorage(lcLod.get(), sy, mStructs, dummyMinY, 1u) != nullptr) {
-                                liveMask |= (1u << static_cast<uint32_t>(sy + 4));
-                            }
-                        }
-                        if (liveMask == 0u) continue;
-                        uint32_t newBits = 0u;
-                        {
-                            std::lock_guard<std::mutex> llk(g_LiveLodMutex);
-                            auto it = g_LiveLodSubchunkMask.find(Chunk2DKey{ cx, cz });
-                            if (it == g_LiveLodSubchunkMask.end()) {
-                                newBits = liveMask;
-                            } else {
-                                newBits = liveMask & ~it->second;
-                            }
-                        }
-                        if (newBits != 0u) {
-                            // Pass an exact newly-present subchunk bit so EnqueueLiveLodChunk accepts the upgrade cleanly
-                            int32_t hintCy = -999;
-                            for (int32_t sy = 19; sy >= -4; --sy) {
-                                if ((newBits & (1u << static_cast<uint32_t>(sy + 4))) != 0u) {
-                                    hintCy = sy;
-                                    break;
+                // Live-LOD Subchunk-Mask Refresh Sweep (1/16-striped across r<=12, budget-capped <= 0.40ms):
+                // Checks existingMask first so already-captured subchunks perform 0 SEH probes while still catching
+                // newly arrived Realms upper sky subchunks (airships / towers) without stationary CPU burn.
+                if (interop::InteropHost::Instance().WantsLiveChunkSnapshots() && !sweepOverBudget()) {
+                    static uint32_t sLodSweepStripe = 0u;
+                    const uint32_t lodStripe = (sLodSweepStripe++) & 15u;
+                    const int lodSweepR = std::clamp(
+                        static_cast<int>(std::ceil(g_DetectedNativeChunks.load(std::memory_order_relaxed))),
+                        6, 12
+                    );
+                    for (int dx = -lodSweepR; dx <= lodSweepR && !sweepOverBudget(); ++dx) {
+                        if ((static_cast<uint32_t>(dx + 32) & 15u) != lodStripe) continue;
+                        for (int dz = -lodSweepR; dz <= lodSweepR; ++dz) {
+                            if (sweepOverBudget()) break;
+                            const int32_t cx = camCx + dx;
+                            const int32_t cz = camCz + dz;
+                            uint32_t existingMask = 0u;
+                            {
+                                std::lock_guard<std::mutex> llk(g_LiveLodMutex);
+                                auto it = g_LiveLodSubchunkMask.find(Chunk2DKey{ cx, cz });
+                                if (it != g_LiveLodSubchunkMask.end()) {
+                                    existingMask = it->second;
                                 }
                             }
-                            EnqueueLiveLodChunk(cx, cz, false, hintCy);
+                            if ((existingMask & 0x00FFFFFFu) == 0x00FFFFFFu) continue;
+                            std::shared_ptr<void> lcLod = SafeGetExistingChunk(chunkSrc, cx, cz, mStructs.csGetExistingChunkVidx);
+                            if (!lcLod) continue;
+                            uint32_t newBits = 0u;
+                            int32_t  hintCy  = -999;
+                            for (int32_t sy = 19; sy >= -4; --sy) {
+                                const uint32_t bit = 1u << static_cast<uint32_t>(sy + 4);
+                                if ((existingMask & bit) != 0u) continue;
+                                if (ResolveSubChunkStorage(lcLod.get(), sy, mStructs, dummyMinY, 0u) != nullptr ||
+                                    ResolveSubChunkStorage(lcLod.get(), sy, mStructs, dummyMinY, 1u) != nullptr) {
+                                    newBits |= bit;
+                                    if (hintCy == -999) hintCy = sy;
+                                }
+                            }
+                            if (newBits != 0u) {
+                                EnqueueLiveLodChunk(cx, cz, false, hintCy);
+                            }
                         }
                     }
                 }

@@ -80,6 +80,7 @@ public:
     void ResolveSlice(ID3D12GraphicsCommandList* cmdList, uint32_t slot, uint32_t startQuery, uint32_t count) noexcept;
 
     void RecordCpuTimings(double preDxrMs, double dxrMs, double presentMs) noexcept;
+    void ResetPerFrameCpuTimers() noexcept;
     void RecordCpuReflexMs(double ms) noexcept { mLastCpuReflexMs = ms; }
     void AddCpuHookQpcTicks(int64_t ticks) noexcept { mCpuHookQpcTicks.fetch_add(ticks, std::memory_order_relaxed); }
     void RecordStreamerMs(double ms) noexcept;
@@ -177,6 +178,7 @@ private:
     bool                                    mSlotExecuted[kTimestampRingSlots]{};
     bool                                    mSlotHasFwdSplice[kTimestampRingSlots]{};
     uint32_t                                mSlotFrameIdx[kTimestampRingSlots]{};
+    uint32_t                                mSlotQueryMask[kTimestampRingSlots]{};
 
     LARGE_INTEGER                           mQpcFreq{};
     LARGE_INTEGER                           mPrevPresentQpc{};
