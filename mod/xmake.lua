@@ -152,6 +152,8 @@ rule("vibrantpt.dxil")
             { "terrain_depth_blit.hlsl",         "PSSimplePtComposite",      "ps_6_0", "TerrainSimplePtCompPSDXIL.h",       "kTerrainSimplePtCompPSDXIL" },
             { "terrain_depth_blit.hlsl",         "PSSimplePtCompositeMsaa",  "ps_6_0", "TerrainSimplePtCompMsaaPSDXIL.h",   "kTerrainSimplePtCompMsaaPSDXIL" },
             { "simple_gbuf_downsample.hlsl",     "CSSimpleGbufDownsample",   "cs_6_5", "SimpleGbufDownsampleDXIL.h",        "kSimpleGbufDownsampleDXIL" },
+            { "pt_denoise.hlsl",                 "CSPtDenoiseTemporal",      "cs_6_5", "PtDenoiseTemporalDXIL.h",           "kPtDenoiseTemporalDXIL" },
+            { "pt_denoise.hlsl",                 "CSPtDenoiseAtrous",        "cs_6_5", "PtDenoiseAtrousDXIL.h",             "kPtDenoiseAtrousDXIL" },
         }
 
         local compiled = 0

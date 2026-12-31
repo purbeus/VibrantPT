@@ -317,6 +317,15 @@ public:
 
     [[nodiscard]] bool IsFirstRun() const noexcept { return mFirstRun.load(std::memory_order_acquire); }
     void ApplyLowVramDefaultsIfFirstRun(uint32_t vramBudgetMb);
+    void ApplySeamlessHardwareProfile(
+        bool        hasDlssRr,
+        bool        hasCrossVendor,
+        bool        isHandheld,
+        bool        isWine,
+        const char* upscalerName,
+        void      (*logFn)(const char*) = nullptr
+    );
+    [[nodiscard]] std::string ActiveUpscalerLabel() const;
 
     /// Saves current settings immediately to vibrantpt_settings.json.
     bool Save() const;
@@ -373,6 +382,8 @@ private:
     bool                  mInitialized = false;
     std::atomic<bool>     mFirstRun{ false };
     std::atomic<bool>     mLowVramChecked{ false };
+    std::atomic<bool>     mAutoProfileApplied{ false };
+    std::string           mActiveUpscalerLabel = "Detecting...";
     std::atomic<uint64_t> mRevision{ 1ull };
     std::atomic<int>      mEyeMedium{ 0 };
     std::atomic<uint32_t> mBenchRequestFrames{ 0u };

@@ -1322,6 +1322,7 @@ uint32_t GpuDrivenTerrain::FlushUploads(
             } else {
                 slot = AcquireSubchunkSlotLocked();
                 if (slot == 0xFFFFFFFFu) {
+                    deferred.push_back(std::move(item));
                     continue;
                 }
             }

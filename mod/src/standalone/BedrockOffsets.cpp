@@ -372,6 +372,13 @@ bool BedrockOffsets::LoadAndScan(const std::filesystem::path& modDir) noexcept {
     }
 
     std::unordered_map<std::string, uintptr_t> discoveredRvas = preRvas;
+    if (mOffsetsVerified) {
+        for (const auto& [sym, rva] : preRvas) {
+            if (isRvaInText(rva)) {
+                mResolvedRvas[sym] = rva;
+            }
+        }
+    }
 
     if (!loadedFromTier2Cache) {
         for (const auto& [sym, pat] : signatures) {

@@ -1,4 +1,5 @@
 #include "dxr/AccelerationStructureManager.h"
+#include <cwchar>
 #include "core/SettingsStore.h"
 #include "interop/InteropHost.h"
 
@@ -127,14 +128,31 @@ bool AccelerationStructureManager::Initialize(ID3D12Device* device, const BlasBu
         return false;
     }
 
-    // VRAM-budget-aware pool sizing (keeps RTX 3050 Laptop 4GB comfortably inside local GDDR6 budget!)
+    // VRAM-budget + handheld APU aware pool sizing (RTX 3050 4GB & Steam Deck VanGogh/Sephiroth)
     uint32_t vramBudgetMb = 0u;
+    bool     isHandheldApu = false;
     {
+        wchar_t sdEnv[16]{};
+        if ((::GetEnvironmentVariableW(L"SteamDeck", sdEnv, 16u) > 0u && sdEnv[0] == L'1') ||
+            (::GetEnvironmentVariableW(L"STEAM_DECK", sdEnv, 16u) > 0u && sdEnv[0] == L'1')) {
+            isHandheldApu = true;
+        }
         Microsoft::WRL::ComPtr<IDXGIFactory4> fac;
         if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) && fac) {
             const LUID luid = device->GetAdapterLuid();
             Microsoft::WRL::ComPtr<IDXGIAdapter3> adp;
             if (SUCCEEDED(fac->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adp))) && adp) {
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(adp->GetDesc1(&desc))) {
+                    if ((desc.VendorId == 0x1002u && (desc.DeviceId == 0x1435u || desc.DeviceId == 0x163Fu)) ||
+                        std::wcsstr(desc.Description, L"Custom GPU 0405") != nullptr ||
+                        std::wcsstr(desc.Description, L"Custom GPU 0932") != nullptr ||
+                        std::wcsstr(desc.Description, L"VANGOGH") != nullptr ||
+                        std::wcsstr(desc.Description, L"VanGogh") != nullptr ||
+                        std::wcsstr(desc.Description, L"Sephiroth") != nullptr) {
+                        isHandheldApu = true;
+                    }
+                }
                 DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
                 if (SUCCEEDED(adp->QueryVideoMemoryInfo(0u, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
                     vramBudgetMb = static_cast<uint32_t>(vmi.Budget / (1024ull * 1024ull));
@@ -143,7 +161,7 @@ bool AccelerationStructureManager::Initialize(ID3D12Device* device, const BlasBu
         }
     }
     const auto initSettings = core::SettingsStore::Instance().Snapshot();
-    const bool isLowVram = initSettings.simulate4GbVram || (vramBudgetMb > 0u && vramBudgetMb <= 5120u);
+    const bool isLowVram = initSettings.simulate4GbVram || isHandheldApu || (vramBudgetMb > 0u && vramBudgetMb <= 5120u);
     interop::InteropHost::Instance().SetVramTier(isLowVram ? 1u : 0u);
     const uint32_t vertPoolBytes  = isLowVram ? (64u * 1024u * 1024u)  : (224u * 1024u * 1024u);
     const uint32_t idxPoolBytes   = isLowVram ? (32u * 1024u * 1024u)  : (96u * 1024u * 1024u);
@@ -661,8 +679,10 @@ void AccelerationStructureManager::BuildTLASOnDirectList(
             }
         }
 
-        // 1. Build pending subchunks nearest to cameraPos within budget
-        if (!mPendingSubchunks.empty() && buildsDone < mConfig.maxBlasBuildsPerFrame) {
+        // 1. Build pending subchunks nearest to cameraPos within budget (boosted during warm-up <1024 or backlog >32)
+        const bool     inColdWarmup    = (mSubchunks.size() < 1024u) || (mPendingSubchunks.size() > 32u);
+        const uint32_t frameBuildLimit = inColdWarmup ? std::max(mConfig.maxBlasBuildsPerFrame, 8u) : mConfig.maxBlasBuildsPerFrame;
+        if (!mPendingSubchunks.empty() && buildsDone < frameBuildLimit) {
             mRankedPendingScratch.clear();
             for (const auto& [k, item] : mPendingSubchunks) {
                 const float dx = (item.mesh.chunkOrigin[0] + 8.0f) - camX;
@@ -676,8 +696,8 @@ void AccelerationStructureManager::BuildTLASOnDirectList(
             });
 
             for (const auto& r : mRankedPendingScratch) {
-                const uint32_t maxNewAllocsThisFrame = (mConfig.maxTlasInstances <= 4096u) ? 1u : 2u;
-                if (buildsDone >= mConfig.maxBlasBuildsPerFrame ||
+                const uint32_t maxNewAllocsThisFrame = inColdWarmup ? 6u : ((mConfig.maxTlasInstances <= 4096u) ? 2u : 3u);
+                if (buildsDone >= frameBuildLimit ||
                     scratchOffset >= mConfig.maxScratchBytesPerFrame ||
                     (buildsDone > 0u && newBlasAllocsDone >= maxNewAllocsThisFrame)) {
                     break;

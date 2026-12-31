@@ -51,6 +51,7 @@ void D3D12Runtime::ReleaseRdSpliceResources() noexcept {
     mActiveStyleFinalPostPso.Reset();
     mRetiredStylePsos.clear();
     mAppliedStyleShaderGen = 0ull;
+    g_PtDenoiserPass.OnResize();
     mRdOutputW = 0u;
     mRdOutputH = 0u;
     mRdDepthFmt = DXGI_FORMAT_UNKNOWN;
@@ -612,8 +613,15 @@ bool D3D12Runtime::RecordRdSpliceLists(
         );
     }
 
-    // 4. Stage C: DLSS-RR into hdrTarget (or CopyResource fallback if srOff / !dlssOk and 1:1)
+    // 4. Stage C: RR-free Demodulated SVGF (bypassed when DLSS-RR active) -> DLSS-RR / FSR / XeSS
     mStateTracker->TransitionRenderDragonPreDLSSRR(mainList);
+    if (core::SettingsStore::Instance().Snapshot().lightingPipeline == 0 &&
+        (mStreamline == nullptr || !mStreamline->IsDLSSRRSupported())) {
+        g_PtDenoiserPass.Dispatch(
+            mainList, mDevice, execRes, mStateTracker->RoughnessResource(),
+            camSnap, frameIdx, resetHist
+        );
+    }
     const bool dlssOk = srOff ? false : mStreamline->Evaluate(
         mainList,
         execRes,
@@ -1769,8 +1777,15 @@ bool D3D12Runtime::RecordSimplePtSplice(
         doTel ? tel.QueryHeap() : nullptr, rqTsBase
     );
 
-    // 6. Stage 3: NVIDIA DLSS-RR Denoising & Upscaling (scaledW x scaledH -> outW x outH RGBA16F)
+    // 6. Stage 3: RR-free Demodulated SVGF (bypassed when DLSS-RR active) -> DLSS-RR / FSR / XeSS
     mStateTracker->TransitionRenderDragonPreDLSSRR(cmdList);
+    if (postSettings.lightingPipeline == 0 &&
+        (mStreamline == nullptr || !mStreamline->IsDLSSRRSupported())) {
+        g_PtDenoiserPass.Dispatch(
+            cmdList, mDevice, execRes, mStateTracker->RoughnessResource(),
+            mSimplePtCam, frameIdx, resetHist
+        );
+    }
     const bool dlssOk = srOff ? false : mStreamline->Evaluate(
         cmdList, execRes,
         mStateTracker->RoughnessResource(),

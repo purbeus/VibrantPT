@@ -864,4 +864,70 @@ void SettingsStore::ApplyLowVramDefaultsIfFirstRun(uint32_t vramBudgetMb) {
     Save();
 }
 
+void SettingsStore::ApplySeamlessHardwareProfile(
+    bool        hasDlssRr,
+    bool        hasCrossVendor,
+    bool        isHandheld,
+    bool        isWine,
+    const char* upscalerName,
+    void      (*logFn)(const char*)
+) {
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (upscalerName != nullptr && upscalerName[0] != '\0') {
+            mActiveUpscalerLabel = upscalerName;
+        }
+    }
+    if (mAutoProfileApplied.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    // Windows NVIDIA RTX with DLSS-RR: preserve 100% of existing desktop/laptop defaults & user settings.
+    if (hasDlssRr) {
+        return;
+    }
+    VibrantPtSettings next{};
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        next = mSettings;
+        if (isHandheld) {
+            ApplyQualityPreset(next, 0); // Handheld 15W / 4GB-class budget
+            next.halfRateGi = false;     // Full-rate 1-spp for clean RR-free SVGF denoising
+            next.postAaMode = 1;         // Silhouette AA pairs cleanly with FSR/XeSS
+        }
+        // Keep full Path Traced pipeline (0); RR-free Demodulated SVGF denoises before FSR/XeSS.
+        next.lightingPipeline = 0;
+        next.enableRtDlssSr   = hasCrossVendor;
+        next.enableDlssRr     = hasCrossVendor;
+        // On Steam Deck / WineGDK, auto-arm Simple-Mode PT (automatically yields if Vibrant Visuals is active).
+        if (isHandheld || isWine) {
+            next.enableSimpleFrontend    = true;
+            next.enableSimplePathTracing = true;
+        }
+        ClampSettings(next);
+        mSettings = next;
+        mStripVanillaVertexAO.store(mSettings.stripVanillaVertexAO, std::memory_order_relaxed);
+    }
+    mRevision.fetch_add(1ull, std::memory_order_release);
+    if (logFn != nullptr) {
+        char buf[256]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            "[VPT_AUTO_PROFILE] dlssRr=0 crossVendor=%d(%s) handheld=%d wine=%d -> pipe=%d dlssMode=%d simplePt=%d",
+            hasCrossVendor ? 1 : 0,
+            (upscalerName != nullptr) ? upscalerName : "Native",
+            isHandheld ? 1 : 0,
+            isWine ? 1 : 0,
+            next.lightingPipeline,
+            next.dlssMode,
+            (next.enableSimpleFrontend && next.enableSimplePathTracing) ? 1 : 0
+        );
+        logFn(buf);
+    }
+}
+
+std::string SettingsStore::ActiveUpscalerLabel() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mActiveUpscalerLabel;
+}
+
 } // namespace vibrantpt::core

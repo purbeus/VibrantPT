@@ -28,6 +28,7 @@ uint32_t                        g_RdLastSpliceFrame       = 0u;
 dxr::FinalPostPass              g_FinalPostPass{};
 dxr::GBufferDownsamplePass      g_DownsamplePass{};
 dxr::RenderDragonUnpackPass     g_RdUnpackPass{};
+dxr::PtDenoiserPass             g_PtDenoiserPass{};
 std::vector<DeferredOpaqueDepth> g_DeferredOpaqueDepths;
 uint32_t                        g_ReloadCooldownFrames      = 0u;
 uint64_t                        g_LastHdrRgba16fBurstFrame = 0ull;

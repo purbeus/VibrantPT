@@ -121,7 +121,11 @@ bool StreamlineManager::Initialize(const std::wstring& pluginDirectory, void (*l
     if (logFn) logFn("[VibrantPT] Streamline::Initialize checking GetFileAttributesW");
     const DWORD attrs = GetFileAttributesW(dllPath);
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
-        if (logFn) logFn("[VibrantPT] Streamline::Initialize sl.interposer.dll absent -> passthrough");
+        if (mCrossVendor.Initialize(pluginDirectory, mLogFn)) {
+            mInitialized = true;
+            return true;
+        }
+        if (logFn) logFn("[VibrantPT] Streamline::Initialize sl.interposer.dll & cross-vendor DLLs absent -> passthrough");
         return false;
     }
 
@@ -181,7 +185,10 @@ bool StreamlineManager::Initialize(const std::wstring& pluginDirectory, void (*l
     mInitialized = true;
     return true;
 #else
-    (void)pluginDirectory;
+    if (mCrossVendor.Initialize(pluginDirectory, mLogFn)) {
+        mInitialized = true;
+        return true;
+    }
     return false;
 #endif
 }
@@ -191,12 +198,17 @@ bool StreamlineManager::AttachD3D12Device(ID3D12Device* device, IDXGIAdapter* ad
         return false;
     }
     if (mDeviceAttached) {
-        return mDlssRrSupported;
+        return mDlssRrSupported || mCrossVendor.IsSupported();
     }
 
 #ifdef VIBRANTPT_HAS_STREAMLINE
+    if (mInterposerModule == nullptr || mFnSetD3DDevice == nullptr) {
+        mDeviceAttached = true;
+        return mCrossVendor.AttachD3D12Device(device, adapter);
+    }
     if (SL_FAILED(res, mFnSetD3DDevice(device))) {
-        return false;
+        mDeviceAttached = true;
+        return mCrossVendor.AttachD3D12Device(device, adapter);
     }
     mDeviceAttached = true;
 
@@ -267,10 +279,15 @@ bool StreamlineManager::AttachD3D12Device(ID3D12Device* device, IDXGIAdapter* ad
             }
         }
     }
-    return mDlssRrSupported;
+    if (!mDlssRrSupported && !mDlssSrSupported) {
+        if (mCrossVendor.Initialize(mPluginDirectory, mLogFn)) {
+            (void)mCrossVendor.AttachD3D12Device(device, adapter);
+        }
+    }
+    return mDlssRrSupported || mCrossVendor.IsSupported();
 #else
-    (void)adapter;
-    return false;
+    mDeviceAttached = true;
+    return mCrossVendor.AttachD3D12Device(device, adapter);
 #endif
 }
 
@@ -327,6 +344,10 @@ void StreamlineManager::QueryOptimalSettings(
     }
 #endif
 
+    if (mCrossVendor.IsSupported() && mMode != sl::DLSSMode::eOff) {
+        mCrossVendor.QueryOptimalSettings(static_cast<uint32_t>(mMode), outputWidth, outputHeight, outRenderWidth, outRenderHeight);
+        return;
+    }
     ComputeFallbackResolution(mMode, outputWidth, outputHeight, outRenderWidth, outRenderHeight);
 }
 
@@ -346,6 +367,14 @@ bool StreamlineManager::Evaluate(
     mLastSlResult  = 0;
 
     if (mUseSrMode ? !mDlssSrSupported : !mDlssRrSupported) {
+        if (mCrossVendor.IsSupported() && mMode != sl::DLSSMode::eOff) {
+            const bool ok = mCrossVendor.Evaluate(cmdList, frameRes, cam, jitter, frameIndex, resetHistory, static_cast<uint32_t>(mMode));
+            if (!ok) {
+                mLastErrorStep = mCrossVendor.LastErrorStep();
+                mLastSlResult  = mCrossVendor.LastErrorCode();
+            }
+            return ok;
+        }
         mLastErrorStep = "not_supported";
         return false;
     }
@@ -517,14 +546,16 @@ bool StreamlineManager::Evaluate(
 
     return true;
 #else
-    (void)cmdList;
-    (void)frameRes;
     (void)roughnessRes;
     (void)specHitDistRes;
-    (void)cam;
-    (void)jitter;
-    (void)frameIndex;
-    (void)resetHistory;
+    if (mCrossVendor.IsSupported() && mMode != sl::DLSSMode::eOff) {
+        const bool ok = mCrossVendor.Evaluate(cmdList, frameRes, cam, jitter, frameIndex, resetHistory, static_cast<uint32_t>(mMode));
+        if (!ok) {
+            mLastErrorStep = mCrossVendor.LastErrorStep();
+            mLastSlResult  = mCrossVendor.LastErrorCode();
+        }
+        return ok;
+    }
     return false;
 #endif
 }
@@ -551,6 +582,7 @@ void StreamlineManager::OnAfterPresent(UINT flags) {
 }
 
 void StreamlineManager::FreeViewportResources() {
+    mCrossVendor.FreeViewportResources();
 #ifdef VIBRANTPT_HAS_STREAMLINE
     mLastFreeRes1   = -999;
     mLastFreeOffRes = -999;
@@ -626,6 +658,7 @@ void StreamlineManager::MarkPclPresent(bool isStart, uint32_t frameIndex) noexce
 #endif
 }
 void StreamlineManager::Shutdown() {
+    mCrossVendor.Shutdown();
 #ifdef VIBRANTPT_HAS_STREAMLINE
     // During Bedrock process/mod shutdown the D3D12 device may already be destroyed;
     // avoid FreeViewportResources()/slShutdown() dereferencing stale device state in sl.common.dll.

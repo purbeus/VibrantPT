@@ -111,6 +111,15 @@ void ImGuiOverlay::SetVisible(bool visible) noexcept {
         return;
     }
     if (nowAny) {
+        RECT curClip{};
+        if (GetClipCursor(&curClip)) {
+            const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if ((curClip.right - curClip.left) < vw || (curClip.bottom - curClip.top) < vh) {
+                mSavedClipRect = curClip;
+                mHasSavedClip  = true;
+            }
+        }
         ClipCursor(nullptr);
         while (mAddedCursorShows < 8) {
             const int cnt = ShowCursor(TRUE);
@@ -125,6 +134,10 @@ void ImGuiOverlay::SetVisible(bool visible) noexcept {
             ShowCursor(FALSE);
             --mAddedCursorShows;
         }
+        if (mHasSavedClip) {
+            ClipCursor(&mSavedClipRect);
+            mHasSavedClip = false;
+        }
     }
 }
 
@@ -136,6 +149,15 @@ void ImGuiOverlay::SetLodVisible(bool visible) noexcept {
         return;
     }
     if (nowAny) {
+        RECT curClip{};
+        if (GetClipCursor(&curClip)) {
+            const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if ((curClip.right - curClip.left) < vw || (curClip.bottom - curClip.top) < vh) {
+                mSavedClipRect = curClip;
+                mHasSavedClip  = true;
+            }
+        }
         ClipCursor(nullptr);
         while (mAddedCursorShows < 8) {
             const int cnt = ShowCursor(TRUE);
@@ -147,6 +169,10 @@ void ImGuiOverlay::SetLodVisible(bool visible) noexcept {
         while (mAddedCursorShows > 0) {
             ShowCursor(FALSE);
             --mAddedCursorShows;
+        }
+        if (mHasSavedClip) {
+            ClipCursor(&mSavedClipRect);
+            mHasSavedClip = false;
         }
     }
 }
@@ -541,8 +567,10 @@ void ImGuiOverlay::DrawSettingsWindow() {
                     changed |= ImGui::Checkbox("Enable DLSS Super Resolution (OFF = 1:1 Native)", &s.enableRtDlssSr);
                     changed |= ImGui::Checkbox("Smooth Coplanar Texel Blend", &s.worldTexelSmooth);
                 }
-                const char* dlssModes[] = { "Ultra Performance", "Performance (1080p 3050)", "Balanced", "Quality", "DLAA (Native)" };
-                changed |= ImGui::Combo("DLSS Upscaling Mode", &s.dlssMode, dlssModes, 5);
+                const std::string activeUp = core::SettingsStore::Instance().ActiveUpscalerLabel();
+                ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.60f, 1.0f), "Active Upscaler: %s", activeUp.c_str());
+                const char* dlssModes[] = { "Ultra Performance", "Performance (1080p / Handheld)", "Balanced", "Quality", "Native AA (DLAA)" };
+                changed |= ImGui::Combo("Upscaling Quality Mode", &s.dlssMode, dlssModes, 5);
                 changed |= ImGui::Checkbox("Enable DLSS Ray Reconstruction", &s.enableDlssRr);
 
                 const char* rrPresets[] = { "Preset D (Fast Transformer)", "Preset E (Balanced Transformer)", "Preset F (HQ Transformer)", "Default (Driver Auto)" };

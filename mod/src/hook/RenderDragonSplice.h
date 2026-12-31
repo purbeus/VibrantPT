@@ -5,6 +5,7 @@
 #include "dxr/FinalPostPass.h"
 #include "dxr/GBufferDownsamplePass.h"
 #include "dxr/RenderDragonUnpackPass.h"
+#include "dxr/PtDenoiserPass.h"
 
 namespace vibrantpt::hook {
 
@@ -28,6 +29,7 @@ extern uint32_t                        g_RdLastSpliceFrame;
 extern dxr::FinalPostPass              g_FinalPostPass;
 extern dxr::GBufferDownsamplePass      g_DownsamplePass;
 extern dxr::RenderDragonUnpackPass     g_RdUnpackPass;
+extern dxr::PtDenoiserPass             g_PtDenoiserPass;
 struct DeferredOpaqueDepth {
     Microsoft::WRL::ComPtr<ID3D12Resource> res;
     uint32_t                               framesLeft = 4u;

@@ -2,6 +2,7 @@
 
 #include "ContractABI.h"
 #include "camera/HaltonJitter.h"
+#include "dlss/CrossVendorUpscaler.h"
 
 #include <cstdint>
 #include <d3d12.h>
@@ -106,7 +107,19 @@ public:
     [[nodiscard]] bool IsDLSSSRSupported() const noexcept { return mDlssSrSupported; }
     void SetUseSrMode(bool useSr) noexcept { mUseSrMode = useSr; }
     [[nodiscard]] bool UseSrMode() const noexcept { return mUseSrMode; }
-    [[nodiscard]] bool IsActiveUpscalerSupported() const noexcept { return mUseSrMode ? mDlssSrSupported : mDlssRrSupported; }
+    [[nodiscard]] bool IsCrossVendorSupported() const noexcept { return mCrossVendor.IsSupported(); }
+    [[nodiscard]] const char* ActiveUpscalerName() const noexcept {
+        if (!mUseSrMode && mDlssRrSupported) return "NVIDIA DLSS-RR";
+        if (mUseSrMode && mDlssSrSupported)  return "NVIDIA DLSS-SR";
+        if (mCrossVendor.IsSupported())      return mCrossVendor.BackendName();
+        return "Native";
+    }
+    [[nodiscard]] const char* CrossVendorProviderVersion() const noexcept {
+        return mCrossVendor.ProviderVersion();
+    }
+    [[nodiscard]] bool IsActiveUpscalerSupported() const noexcept {
+        return (mUseSrMode ? mDlssSrSupported : mDlssRrSupported) || mCrossVendor.IsSupported();
+    }
     [[nodiscard]] const char* LastErrorStep() const noexcept { return mLastErrorStep; }
     [[nodiscard]] int LastSlResult() const noexcept { return mLastSlResult; }
     [[nodiscard]] int LastFreeRes1() const noexcept { return mLastFreeRes1; }
@@ -142,6 +155,7 @@ private:
     bool         mUseSrMode       = false;
     bool         mReflexSupported = false;
     bool         mPclSupported    = false;
+    CrossVendorUpscaler mCrossVendor;
 
 #ifdef VIBRANTPT_HAS_STREAMLINE
     HMODULE mInterposerModule = nullptr;

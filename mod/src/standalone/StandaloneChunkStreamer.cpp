@@ -1889,7 +1889,11 @@ bool BuildSubchunkMeshFromChunks(
     int32_t minY = -64;
     const void* storC       = ResolveSubChunkStorage(lcC.get(), key.cy, st, minY, 0u);
     const void* storCExtra  = ResolveSubChunkStorage(lcC.get(), key.cy, st, minY, 1u);
-    if (storC == nullptr && storCExtra == nullptr) return true;
+    if (storC == nullptr && storCExtra == nullptr) {
+        std::lock_guard<std::mutex> vlk(g_VoxelCacheMutex);
+        g_BuiltStorPtr[key] = nullptr;
+        return true;
+    }
 
     int32_t dummyMin = 0;
     const void* storPY = ResolveSubChunkStorage(lcC.get(),  key.cy + 1, st, dummyMin);
@@ -2734,7 +2738,7 @@ bool BuildSubchunkMeshFromChunks(
 }
 
 void MeshWorkerLoop() noexcept {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     for (;;) {
         PendingMeshJob job{};
         {
@@ -4491,11 +4495,14 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
     }
     {
         std::lock_guard<std::mutex> lk(g_QueueMutex);
+        ++g_EmptyRetryTick;
         while (!g_NearResetRetryQueue.empty() && g_NearResetRetryQueue.front().dueTick <= g_TicksSinceWorldReset) {
             const SubchunkKey rk = g_NearResetRetryQueue.front().key;
             g_NearResetRetryQueue.pop_front();
+            if (std::abs(rk.cx - camCx) > kRad || std::abs(rk.cz - camCz) > kRad) continue;
             if (g_BuiltSet.find(rk) == g_BuiltSet.end() && g_QueuedSet.find(rk) == g_QueuedSet.end() &&
                 g_DirtyQueue.size() < 8192u) {
+                g_EmptyRetryFrame.erase(rk);
                 g_QueuedSet.insert(rk);
                 g_DirtyQueue.push_front(rk);
             }
@@ -4503,7 +4510,7 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
     }
 
     bool periodicRetry = false;
-    const uint32_t retryInterval = isLowPower ? 600u : 300u;
+    const uint32_t retryInterval = isLowPower ? 600u : (rtCfg.enableSimpleFrontend ? 45u : 180u);
     if (!movedChunk && (++sReseedTickCounter >= retryInterval)) {
         sReseedTickCounter = 0u;
         std::lock_guard<std::mutex> lk(g_QueueMutex);
@@ -4617,9 +4624,9 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                         if (sweepOverBudget()) break;
                         std::shared_ptr<void> lcChk = SafeGetExistingChunk(chunkSrc, camCx + dx, camCz + dz, mStructs.csGetExistingChunkVidx);
                         if (!lcChk) continue;
-                        for (int dy = -3; dy <= 2; ++dy) {
-                            const int32_t sy = camCy + dy;
-                            if (sy < -4 || sy > 19) continue;
+                        const int32_t swMinSy = std::max(-4, std::min(camCy - 5, 2));
+                        const int32_t swMaxSy = std::min(19, camCy + 3);
+                        for (int32_t sy = swMinSy; sy <= swMaxSy; ++sy) {
                             const SubchunkKey ck{ camCx + dx, sy, camCz + dz };
                             const void* prevStor = nullptr;
                             {
@@ -4681,11 +4688,28 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                 }
             }
         }
-        if (movedChunk || (periodicRetry && g_TicksSinceWorldReset < 600u)) {
+        if (movedChunk || periodicRetry) {
             const int32_t minSy = std::max(-4, std::min(camCy - 6, 2));
             const int32_t maxSy = std::min(19, camCy + 4);
             std::lock_guard<std::mutex> lk(g_QueueMutex);
-            ++g_EmptyRetryTick;
+            // Clear stale empty/retry blacklists BEFORE spiral enqueue so newly arrived subchunks mesh immediately
+            if (movedChunk) {
+                for (auto it = g_SettledEmptySet.begin(); it != g_SettledEmptySet.end(); ) {
+                    if (std::abs(it->cx - camCx) <= kRad && std::abs(it->cz - camCz) <= kRad) it = g_SettledEmptySet.erase(it);
+                    else ++it;
+                }
+                for (auto it = g_EmptyBuildCounts.begin(); it != g_EmptyBuildCounts.end(); ) {
+                    if (std::abs(it->first.cx - camCx) <= kRad && std::abs(it->first.cz - camCz) <= kRad) it = g_EmptyBuildCounts.erase(it);
+                    else ++it;
+                }
+                for (auto it = g_EmptyRetryFrame.begin(); it != g_EmptyRetryFrame.end(); ) {
+                    if (g_EmptyRetryTick >= it->second || (std::abs(it->first.cx - camCx) <= 4 && std::abs(it->first.cz - camCz) <= 4)) {
+                        it = g_EmptyRetryFrame.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
             auto canQueue = [&](const SubchunkKey& sk) noexcept -> bool {
                 if (g_BuiltSet.find(sk) != g_BuiltSet.end() || g_QueuedSet.find(sk) != g_QueuedSet.end() ||
                     g_SettledEmptySet.find(sk) != g_SettledEmptySet.end()) return false;
@@ -4733,16 +4757,7 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
                     }
                 }
             }
-            // Clear stale empty/settled blacklists near the moving camera so newly loaded chunks during fast flight ALWAYS mesh!
             if (movedChunk) {
-                for (auto it = g_SettledEmptySet.begin(); it != g_SettledEmptySet.end(); ) {
-                    if (std::abs(it->cx - camCx) <= 8 && std::abs(it->cz - camCz) <= 8) it = g_SettledEmptySet.erase(it);
-                    else ++it;
-                }
-                for (auto it = g_EmptyBuildCounts.begin(); it != g_EmptyBuildCounts.end(); ) {
-                    if (std::abs(it->first.cx - camCx) <= 8 && std::abs(it->first.cz - camCz) <= 8) it = g_EmptyBuildCounts.erase(it);
-                    else ++it;
-                }
                 // Prioritize approaching subchunks closest to the camera ahead of stale behind-camera queue entries
                 if (g_DirtyQueue.size() > 32u) {
                     std::sort(g_DirtyQueue.begin(), g_DirtyQueue.end(), [&](const SubchunkKey& a, const SubchunkKey& b) noexcept {
@@ -4769,9 +4784,15 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
         inFlightJobs = g_MeshJobs.size();
     }
     const uint64_t curWorkerEp = g_MeshWorkerEpoch.load(std::memory_order_acquire);
-    const uint32_t maxDispatchBatch = rtCfg.enableSimpleFrontend ? 96u : 48u;
-    const size_t   maxInFlightJobs  = rtCfg.enableSimpleFrontend ? 256u : 128u;
-    const double   maxDispMs        = rtCfg.enableSimpleFrontend ? 0.45 : 0.16;
+    size_t builtCntNow = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_QueueMutex);
+        builtCntNow = g_BuiltSet.size();
+    }
+    const bool     sfColdStart      = rtCfg.enableSimpleFrontend && (builtCntNow < 1280u);
+    const uint32_t maxDispatchBatch = sfColdStart ? 224u : (rtCfg.enableSimpleFrontend ? 96u : 48u);
+    const size_t   maxInFlightJobs  = sfColdStart ? 512u : (rtCfg.enableSimpleFrontend ? 256u : 128u);
+    const double   maxDispMs        = sfColdStart ? 1.60 : (rtCfg.enableSimpleFrontend ? 0.45 : 0.16);
     uint32_t dispatched = 0u;
     while (dispatched < maxDispatchBatch && (inFlightJobs + dispatched) < maxInFlightJobs) {
         SubchunkKey key{};
@@ -4790,8 +4811,11 @@ void StandaloneChunkStreamer::Tick(const float camPos[3]) noexcept {
             // Unloaded chunk != empty subchunk: NEVER blacklist in g_EmptyBuildCounts; retry gently when Bedrock finishes streaming it!
             g_LastBuildErr.store(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(g_QueueMutex);
-            const uint32_t jitter = (static_cast<uint32_t>(key.cx * 73856093 ^ key.cy * 19349663 ^ key.cz * 83492791)) & 31u;
-            g_EmptyRetryFrame[key] = g_EmptyRetryTick + 24u + jitter;
+            const uint32_t jitter = (static_cast<uint32_t>(key.cx * 73856093 ^ key.cy * 19349663 ^ key.cz * 83492791)) & 15u;
+            g_EmptyRetryFrame[key] = g_EmptyRetryTick + 12u + jitter;
+            if (g_NearResetRetryQueue.size() < 2048u) {
+                g_NearResetRetryQueue.push_back(NearResetRetryItem{ key, g_TicksSinceWorldReset + 15u });
+            }
         } else {
             PendingMeshJob job{};
             job.key         = key;

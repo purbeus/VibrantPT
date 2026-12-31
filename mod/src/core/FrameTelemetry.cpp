@@ -172,14 +172,20 @@ void FrameTelemetry::LogHardwareAndSettingsIfNeeded(
             ramAvailMb = static_cast<uint32_t>(ms.ullAvailPhys / (1024ull * 1024ull));
         }
         const auto s = SettingsStore::Instance().Snapshot();
-        const bool isLowVram = s.simulate4GbVram || (budgMb > 0u && budgMb <= 5120u);
+        const bool isHandheld = (venId == 0x1002u && (devId == 0x1435u || devId == 0x163Fu)) ||
+                                (std::strstr(gpuName, "Custom GPU 0405") != nullptr) ||
+                                (std::strstr(gpuName, "Custom GPU 0932") != nullptr) ||
+                                (std::strstr(gpuName, "VANGOGH") != nullptr) ||
+                                (std::strstr(gpuName, "VanGogh") != nullptr) ||
+                                (std::strstr(gpuName, "Sephiroth") != nullptr);
+        const bool isLowVram = s.simulate4GbVram || isHandheld || (budgMb > 0u && budgMb <= 5120u);
         char hwBuf[512]{};
         std::snprintf(
             hwBuf, sizeof(hwBuf),
             "[VPT_HW] gpu=\"%s\" ven=0x%04X dev=0x%04X dedVram=%uMB vram=%u/%uMB sharedSys=%uMB ramAvail=%u/%uMB cpuCores=%u tier=%s",
             gpuName, venId, devId, dedVramMb, usedMb, budgMb, sharedSysMb, ramAvailMb, ramTotalMb,
             static_cast<unsigned>(si.dwNumberOfProcessors),
-            isLowVram ? "LowVram4GB" : "Desktop8GB+"
+            isHandheld ? "Handheld15W" : (isLowVram ? "LowVram4GB" : "Desktop8GB+")
         );
         AsyncLogger::Instance().LogCalibration(hwBuf);
     }

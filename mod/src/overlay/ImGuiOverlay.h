@@ -73,6 +73,8 @@ private:
     std::atomic<WNDPROC>                              mOrigWndProc{ nullptr };
     bool                                              mInitialized = false;
     int                                               mAddedCursorShows = 0;
+    RECT mSavedClipRect{};
+    bool mHasSavedClip = false;
     std::atomic<bool>                                 mVisible{ false };
     std::atomic<bool>                                 mLodVisible{ false };
 };

@@ -1,4 +1,5 @@
 #include "hook/D3D12Hook.h"
+#include <cwchar>
 #include "hook/RenderDragonSplice.h"
 #include "interop/BedrockHostApiV3.h"
 #include "interop/InteropHost.h"
@@ -4043,13 +4044,66 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookPresent(
                     fac->EnumAdapters(0, &adapter);
                 }
             }
-            if (hook.mStreamline->AttachD3D12Device(hook.mDevice, adapter.Get())) {
+            const bool attached = hook.mStreamline->AttachD3D12Device(hook.mDevice, adapter.Get());
+            if (attached) {
                 if (hook.mServices.logInfo) {
-                    hook.mServices.logInfo("[VibrantPT] Streamline DLSS-RR attached to D3D12 device");
+                    char ubuf[192]{};
+                    std::snprintf(ubuf, sizeof(ubuf), "[VibrantPT] Upscaler attached to D3D12 device: %s (%s)",
+                                  hook.mStreamline->ActiveUpscalerName(),
+                                  hook.mStreamline->IsDLSSRRSupported() ? "DLSS-RR" : hook.mStreamline->CrossVendorProviderVersion());
+                    hook.mServices.logInfo(ubuf);
                 }
             } else if (hook.mServices.logWarn) {
-                hook.mServices.logWarn("[VibrantPT] Streamline DLSS-RR not supported or AttachD3D12Device failed");
+                hook.mServices.logWarn("[VibrantPT] No hardware upscaler attached; running Native");
             }
+            // Seamless device & upscaler auto-profile (100% no-op on Windows NVIDIA RTX with DLSS-RR)
+            bool isWineEnv = false;
+            if (HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
+                isWineEnv = (::GetProcAddress(ntdll, "wine_get_version") != nullptr);
+            }
+            bool isHandheldEnv = false;
+            wchar_t sdEnv[16]{};
+            if ((::GetEnvironmentVariableW(L"SteamDeck", sdEnv, 16u) > 0u && sdEnv[0] == L'1') ||
+                (::GetEnvironmentVariableW(L"STEAM_DECK", sdEnv, 16u) > 0u && sdEnv[0] == L'1')) {
+                isHandheldEnv = true;
+            }
+            if (!isHandheldEnv && hook.mDevice != nullptr) {
+                Microsoft::WRL::ComPtr<IDXGIFactory4> fac4;
+                if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&fac4))) && fac4) {
+                    const LUID luid = hook.mDevice->GetAdapterLuid();
+                    Microsoft::WRL::ComPtr<IDXGIAdapter1> adp1;
+                    DXGI_ADAPTER_DESC1 ad{};
+                    if (SUCCEEDED(fac4->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adp1))) && adp1 && SUCCEEDED(adp1->GetDesc1(&ad))) {
+                        if ((ad.VendorId == 0x1002u && (ad.DeviceId == 0x1435u || ad.DeviceId == 0x163Fu)) ||
+                            std::wcsstr(ad.Description, L"Custom GPU 0405") != nullptr ||
+                            std::wcsstr(ad.Description, L"Custom GPU 0932") != nullptr ||
+                            std::wcsstr(ad.Description, L"VANGOGH") != nullptr ||
+                            std::wcsstr(ad.Description, L"VanGogh") != nullptr ||
+                            std::wcsstr(ad.Description, L"Sephiroth") != nullptr) {
+                            isHandheldEnv = true;
+                        }
+                    }
+                }
+            }
+            char upLabel[96]{};
+            if (hook.mStreamline->IsDLSSRRSupported()) {
+                std::snprintf(upLabel, sizeof(upLabel), "NVIDIA DLSS-RR");
+            } else if (hook.mStreamline->IsCrossVendorSupported()) {
+                std::snprintf(upLabel, sizeof(upLabel), "%s (%s)",
+                              hook.mStreamline->ActiveUpscalerName(),
+                              hook.mStreamline->CrossVendorProviderVersion());
+            } else {
+                std::snprintf(upLabel, sizeof(upLabel), "Native (No Upscaler)");
+            }
+            core::SettingsStore::Instance().ApplySeamlessHardwareProfile(
+                hook.mStreamline->IsDLSSRRSupported(),
+                hook.mStreamline->IsCrossVendorSupported(),
+                isHandheldEnv,
+                isWineEnv,
+                upLabel,
+                hook.mServices.logInfo
+            );
+            SyncSettingsStoreToStreamline(hook.mStreamline);
         }
         if (needQueryOptimal) {
             uint32_t rw = 0u;
