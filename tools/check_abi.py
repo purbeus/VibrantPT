@@ -15,9 +15,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 CPP_ABI_PATH = REPO_ROOT / "mod" / "src" / "ContractABI.h"
 CPP_FINAL_POST_PATH = REPO_ROOT / "mod" / "src" / "dxr" / "FinalPostPass.cpp"
+CPP_GPU_TERRAIN_H = REPO_ROOT / "mod" / "src" / "terrain" / "GpuDrivenTerrain.h"
+CPP_SIMPLE_FE_H = REPO_ROOT / "mod" / "src" / "hook" / "SimpleGBufferFrontend.h"
+CPP_ACTOR_CAP_CPP = REPO_ROOT / "mod" / "src" / "dxr" / "ActorGeometryCapture.cpp"
 HLSL_ABI_PATH = REPO_ROOT / "mod" / "shaders" / "contract_abi.hlsli"
 HLSL_TEXEL_KEY_PATH = REPO_ROOT / "mod" / "shaders" / "texel_key.hlsli"
 HLSL_FINAL_POST_PATH = REPO_ROOT / "mod" / "shaders" / "final_post.hlsl"
+HLSL_TERRAIN_RENDER_PATH = REPO_ROOT / "mod" / "shaders" / "terrain_render.hlsl"
+HLSL_ACTOR_SKIN_PATH = REPO_ROOT / "mod" / "shaders" / "actor_skin.hlsl"
 
 _BIN_OPS = {
     ast.Add: operator.add,
@@ -105,10 +110,10 @@ def parse_hlsl_constants(paths: list[Path]) -> dict[str, int]:
 def parse_cpp_static_assert_size(path: Path, struct_name: str) -> int | None:
     text = strip_comments(path.read_text(encoding="utf-8"))
     pat = re.compile(
-        rf"static_assert\s*\(\s*sizeof\s*\(\s*{re.escape(struct_name)}\s*\)\s*==\s*(\d+)[uUlL]*\s*,"
+        rf"static_assert\s*\(\s*sizeof\s*\(\s*{re.escape(struct_name)}\s*\)\s*==\s*([^,]+),"
     )
     m = pat.search(text)
-    return int(m.group(1)) if m else None
+    return eval_int_expr(m.group(1)) if m else None
 
 
 HLSL_TYPE_BYTES = {
@@ -220,17 +225,21 @@ def main() -> int:
             else:
                 verified_flags += 1
 
-    # 2. Verify shared structs / cbuffers
+    # 2. Verify shared structs / cbuffers (core + v2.0.0 Simple Mode GPU-driven terrain & actor ABI)
     struct_checks = [
-        ("FrameConstants", CPP_ABI_PATH, "cbuffer", "FrameConstantsCB", HLSL_ABI_PATH),
-        ("TexelCacheParams", CPP_ABI_PATH, "cbuffer", "TexelCacheParamsCB", HLSL_TEXEL_KEY_PATH),
-        ("FinalPostCBData", CPP_FINAL_POST_PATH, "cbuffer", "FinalPostCB", HLSL_FINAL_POST_PATH),
-        ("EmissiveLight", CPP_ABI_PATH, "struct", "EmissiveLight", HLSL_ABI_PATH),
-        ("InstanceMetadata", CPP_ABI_PATH, "struct", "InstanceMetadata", HLSL_ABI_PATH),
+        ("FrameConstants", CPP_ABI_PATH, "cbuffer", "FrameConstantsCB", HLSL_ABI_PATH, 16),
+        ("TexelCacheParams", CPP_ABI_PATH, "cbuffer", "TexelCacheParamsCB", HLSL_TEXEL_KEY_PATH, 16),
+        ("FinalPostCBData", CPP_FINAL_POST_PATH, "cbuffer", "FinalPostCB", HLSL_FINAL_POST_PATH, 16),
+        ("EmissiveLight", CPP_ABI_PATH, "struct", "EmissiveLight", HLSL_ABI_PATH, 16),
+        ("InstanceMetadata", CPP_ABI_PATH, "struct", "InstanceMetadata", HLSL_ABI_PATH, 16),
+        ("TerrainFrameCBData", CPP_GPU_TERRAIN_H, "cbuffer", "TerrainFrameCB", HLSL_TERRAIN_RENDER_PATH, 16),
+        ("TerrainQuad", CPP_GPU_TERRAIN_H, "struct", "TerrainQuad", HLSL_TERRAIN_RENDER_PATH, 4),
+        ("ActorGbufVertexCpu", CPP_SIMPLE_FE_H, "struct", "ActorGbufVertex", HLSL_TERRAIN_RENDER_PATH, 16),
+        ("ActorSkinConstants", CPP_ACTOR_CAP_CPP, "cbuffer", "ActorSkinConstants", HLSL_ACTOR_SKIN_PATH, 4),
     ]
 
     summary_parts: list[str] = []
-    for cpp_struct, cpp_path, hlsl_kind, hlsl_name, hlsl_path in struct_checks:
+    for cpp_struct, cpp_path, hlsl_kind, hlsl_name, hlsl_path, align_req in struct_checks:
         cpp_sz = parse_cpp_static_assert_size(cpp_path, cpp_struct)
         if cpp_sz is None:
             errors.append(f"Missing static_assert(sizeof({cpp_struct}) == ...) in {cpp_path.name}")
@@ -241,10 +250,14 @@ def main() -> int:
             errors.append(str(exc))
             continue
 
-        if cpp_sz % 16 != 0:
-            errors.append(f"C++ {cpp_struct} size {cpp_sz} is not 16-byte aligned")
-        if hlsl_sz % 16 != 0:
-            errors.append(f"HLSL {hlsl_name} size {hlsl_sz} is not 16-byte aligned")
+        # Root-constant cbuffers (align_req == 4) do not require 16-byte tail padding in C++
+        if align_req == 4 and hlsl_kind == "cbuffer" and (cpp_sz % 4 == 0) and ((cpp_sz + 15) & ~15) == hlsl_sz:
+            hlsl_sz = cpp_sz
+
+        if cpp_sz % align_req != 0:
+            errors.append(f"C++ {cpp_struct} size {cpp_sz} is not {align_req}-byte aligned")
+        if hlsl_sz % align_req != 0:
+            errors.append(f"HLSL {hlsl_name} size {hlsl_sz} is not {align_req}-byte aligned")
         if cpp_sz != hlsl_sz:
             errors.append(
                 f"Struct size mismatch: C++ {cpp_struct}={cpp_sz} B vs HLSL {hlsl_name}={hlsl_sz} B"

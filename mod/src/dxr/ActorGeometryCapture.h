@@ -40,12 +40,14 @@ struct ActorPsoLayout {
     bool     hasColor      = false;
     uint32_t uvAnimRegOff     = 0xFFFFFFFFu; // 61 (Simple Actor*), 55 (Simple Entity)
     bool     isEntityMat      = false;       // true for Entity.material.bin (chests, signs, paintings, shulkers)
-    bool     allowUnifiedGbuf = false;       // true ONLY for single-texture Actor/ActorBase/Entity (excludes Banner/Tint/Pattern/Glint/MultiTex)
+    bool     allowUnifiedGbuf = false;       // true for Actor, ActorBase, Entity, ActorTint, ActorGlint
+    uint8_t  actorMatKind     = 0u;          // 0=Actor/ActorBase, 1=Entity, 2=ActorTint, 3=ActorGlint
     bool     valid            = false;
 };
 
 struct CapturedActorDraw {
     D3D12_GPU_VIRTUAL_ADDRESS              cb0GpuVa          = 0ull;
+    D3D12_GPU_VIRTUAL_ADDRESS              cb1GpuVa          = 0ull; // Live FragmentUniforms CBV (OverlayColor, MatColor, MultiplicativeTintColor, GlintColor)
     D3D12_GPU_VIRTUAL_ADDRESS              vbGpuVa           = 0ull;
     uint32_t                               vbStride          = 0u;
     uint32_t                               vbSizeBytes       = 0u;
@@ -67,18 +69,28 @@ struct CapturedActorDraw {
     DXGI_FORMAT                            albedoFmt         = DXGI_FORMAT_UNKNOWN;
     uint32_t                               albedoWidth       = 0u;
     uint32_t                               albedoHeight      = 0u;
+    uint16_t                               albedoMipLevels   = 1u;
+    Microsoft::WRL::ComPtr<ID3D12Resource> secondaryTex;     // t1: dye mask (ActorTint) or glint texture (ActorGlint)
+    DXGI_FORMAT                            secondaryFmt      = DXGI_FORMAT_UNKNOWN;
+    uint16_t                               secondaryMipLevels = 1u;
     ActorPsoLayout                         layout{};
 };
 
 /// Per-draw GPU-skinned G-buffer batch for SimpleGBufferFrontend unified actor rasterization (Track 2 Phase B).
 struct SkinnedActorGbufBatch {
-    uint32_t                               firstVertex  = 0u;
-    uint32_t                               vertexCount  = 0u;
+    uint32_t                               firstVertex        = 0u;
+    uint32_t                               vertexCount        = 0u;
+    D3D12_GPU_VIRTUAL_ADDRESS              cb1GpuVa           = 0ull;
     Microsoft::WRL::ComPtr<ID3D12Resource> albedoTex;
-    DXGI_FORMAT                            albedoFmt    = DXGI_FORMAT_UNKNOWN;
-    uint32_t                               albedoWidth  = 0u;
-    uint32_t                               albedoHeight = 0u;
-    bool                                   isEntityMat  = false;
+    DXGI_FORMAT                            albedoFmt          = DXGI_FORMAT_UNKNOWN;
+    uint32_t                               albedoWidth        = 0u;
+    uint32_t                               albedoHeight       = 0u;
+    uint16_t                               albedoMipLevels    = 1u;
+    Microsoft::WRL::ComPtr<ID3D12Resource> secondaryTex;
+    DXGI_FORMAT                            secondaryFmt       = DXGI_FORMAT_UNKNOWN;
+    uint16_t                               secondaryMipLevels = 1u;
+    bool                                   isEntityMat        = false;
+    uint8_t                                actorMatKind       = 0u;
 };
 
 struct ActorBlasResult {
@@ -108,7 +120,8 @@ public:
         const D3D12_SHADER_BYTECODE&   vsBytecode,
         uint32_t                       defaultModelRegBase = 8u,
         uint32_t                       defaultBonesRegBase = 24u,
-        bool                           allowUnifiedGbuf    = false
+        bool                           allowUnifiedGbuf    = false,
+        uint8_t                        actorMatKind        = 0u
     ) noexcept;
     bool LookupActorPsoLayout(ID3D12PipelineState* pso, ActorPsoLayout& outLayout) const noexcept;
 

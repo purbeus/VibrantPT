@@ -246,8 +246,14 @@ private:
     std::atomic<uint64_t>                               mAtlasRevision{ 1ull };
     std::atomic<uint32_t>                               mTrackedCandidateCount{ 0u };
     std::atomic<bool>                                   mHasConfirmedAlbedo{ false };
-    mutable std::shared_mutex                           mSrvDescMutex;
-    std::unordered_map<SIZE_T, ID3D12Resource*>         mCpuSrvMap;
+    // 16-shard lock-striped CPU SRV descriptor -> SrvTexMeta cache (zero global lock contention on worker threads!)
+    static constexpr size_t kSrvShards = 16u;
+    struct alignas(64) SrvShard {
+        mutable std::shared_mutex                  mutex;
+        std::unordered_map<SIZE_T, SrvTexMeta>     map;
+    };
+    SrvShard                                            mSrvShards[kSrvShards];
+    static size_t SrvShardIdx(SIZE_T ptr) noexcept { return (ptr >> 6u) & (kSrvShards - 1u); }
 
     mutable std::shared_mutex                           mUvMutex;
     std::unordered_map<uint32_t, BlockAtlasUvEntry>     mBlockFaceUvMap; // key = (blockId << 3) | faceDir

@@ -115,14 +115,18 @@ Texture2D<float4>                 g_BlockAlbedoAtlas : register(t2, space0); // 
 Texture2D<float4>                 g_BlockMersAtlas   : register(t3, space0); // 64 cols x g_HasMersAtlas rows (16x16 tiles)
 Texture2D<float4>                 g_LiveTerrainAtlas : register(t4, space0);
 
-// Actor G-buffer vertex pool (space1) + per-batch actor albedo texture (space2)
-StructuredBuffer<ActorGbufVertex> g_ActorVerts     : register(t0, space1);
-Texture2D<float4>                 g_ActorAlbedoTex : register(t0, space2);
+// Actor G-buffer vertex pool (space1) + per-batch actor albedo/secondary textures (space2) + live Mojang cb1
+StructuredBuffer<ActorGbufVertex> g_ActorVerts        : register(t0, space1);
+Texture2D<float4>                 g_ActorAlbedoTex    : register(t0, space2);
+Texture2D<float4>                 g_ActorSecondaryTex : register(t1, space2);
 cbuffer ActorBatchCB : register(b1, space1) {
     uint g_ActorHasTex;
     uint g_ActorTexW;
     uint g_ActorTexH;
-    uint g_ActorBatchFlags; // bit0=isEntityMat
+    uint g_ActorBatchFlags; // bits[0..2]=actorMatKind (0=Actor,1=Entity,2=ActorTint,3=ActorGlint), bit3=hasCb1, bit4=hasSecondaryTex
+};
+cbuffer MojangActorFragCB : register(b2, space1) {
+    float4 g_FragRegs[20]; // Live FragmentUniforms (OverlayColor, MatColor, MultiplicativeTintColor, GlintColor)
 };
 
 SamplerState g_PointClamp  : register(s0, space0);
@@ -514,9 +518,10 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
     if (sampleMers) {
         float2 mersUv = atlasUv;
         if (isLiveAtlas) {
-            uint liveW = 1024u, liveH = 1024u;
-            g_LiveTerrainAtlas.GetDimensions(liveW, liveH);
-            float2 tileLocalUv = frac(safeUv * float2(float(max(liveW, 16u)) * (1.0f / 16.0f), float(max(liveH, 16u)) * (1.0f / 16.0f)));
+            // Unpack live atlas dimensions from g_HasNormalAtlas (lo16=width, hi16=height) — zero per-pixel GetDimensions()!
+            uint liveW = max(g_HasNormalAtlas & 0xFFFFu, 16u);
+            uint liveH = max((g_HasNormalAtlas >> 16u) & 0xFFFFu, 16u);
+            float2 tileLocalUv = frac(safeUv * float2(float(liveW) * (1.0f / 16.0f), float(liveH) * (1.0f / 16.0f)));
             uint mTileX = tileId16 & 63u;
             uint mTileY = tileId16 >> 6u;
             mersUv = (float2(float(mTileX), float(mTileY)) + clamp(tileLocalUv, 0.001f, 0.999f)) * float2(1.0f / 64.0f, rcp(float(g_HasMersAtlas)));
@@ -593,8 +598,14 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
         }
     }
 
-    // 3. Exact geometric world normal
-    float3 worldN = normalize(inp.worldNormal);
+    // 3. Exact geometric world normal (NaN/degenerate guarded)
+    float  wnLenSq = dot(inp.worldNormal, inp.worldNormal);
+    float3 worldN  = (wnLenSq > 1e-6f && !any(isnan(inp.worldNormal)) && !any(isinf(inp.worldNormal)))
+        ? (inp.worldNormal * rsqrt(wnLenSq))
+        : float3(0.0f, 1.0f, 0.0f);
+    if (any(isnan(linearAlbedo)) || any(isinf(linearAlbedo))) {
+        linearAlbedo = float3(0.5f, 0.5f, 0.5f);
+    }
 
     // 4. ContractABI material bitflags + exact composite.hlsl colortex3.a semantics:
     //    - Water:   MAT_FLAG_WATER_TRANSMISSIVE + c3.a == 0.0          -> composite.hlsl isWater = true
@@ -704,7 +715,13 @@ TransGBufferOut PSTerrainTranslucent(VSTerrainOut inp) {
         linearAlbedo = ((tquadFlags & TQUAD_FLAG_BIOME_TINT) != 0u) ? (texLinear * inp.tintLinear) : texLinear;
     }
 
-    float3 worldN = (dot(inp.worldNormal, inp.worldNormal) > 1e-6f) ? normalize(inp.worldNormal) : float3(0.0f, 1.0f, 0.0f);
+    float  tnLenSq = dot(inp.worldNormal, inp.worldNormal);
+    float3 worldN  = (tnLenSq > 1e-6f && !any(isnan(inp.worldNormal)) && !any(isinf(inp.worldNormal)))
+        ? (inp.worldNormal * rsqrt(tnLenSq))
+        : float3(0.0f, 1.0f, 0.0f);
+    if (any(isnan(linearAlbedo)) || any(isinf(linearAlbedo))) {
+        linearAlbedo = float3(0.5f, 0.5f, 0.5f);
+    }
     bool isWater  = (tquadFlags & TQUAD_FLAG_WATER) != 0u;
     bool isPortal = (ipbr8 == 4u);
     bool isGel    = (ipbr8 == 53u);
@@ -790,17 +807,19 @@ VSActorOut VSActorGBuffer(uint vertexId : SV_VertexID) {
 }
 
 GBufferOut PSActorGBuffer(VSActorOut inp) {
+    float2 safeUv = (any(isnan(inp.uv0)) || any(isinf(inp.uv0))) ? float2(0.0f, 0.0f) : inp.uv0;
     float4 texSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
     if (g_ActorHasTex != 0u) {
-        texSample = g_ActorAlbedoTex.Sample(g_PointClamp, inp.uv0);
+        texSample = g_ActorAlbedoTex.Sample(g_PointClamp, safeUv);
         clip(texSample.a - 0.5f);
     }
     if (inp.albedoLinear.a < 0.1f) {
         discard;
     }
 
-    float3 worldN = (dot(inp.worldNormal, inp.worldNormal) > 1e-6f)
-        ? normalize(inp.worldNormal)
+    float  anLenSq = dot(inp.worldNormal, inp.worldNormal);
+    float3 worldN  = (anLenSq > 1e-6f && !any(isnan(inp.worldNormal)) && !any(isinf(inp.worldNormal)))
+        ? (inp.worldNormal * rsqrt(anLenSq))
         : float3(0.0f, 1.0f, 0.0f);
 
     float roughness  = clamp(float(inp.packedPbr & 0xFFu) * (1.0f / 255.0f), 0.04f, 1.0f);
@@ -808,9 +827,61 @@ GBufferOut PSActorGBuffer(VSActorOut inp) {
     float emissive   = float((inp.packedPbr >> 16u) & 0xFFu) * (1.0f / 255.0f);
     float subsurface = float((inp.packedPbr >> 24u) & 0xFFu) * (1.0f / 255.0f);
 
-    uint entityId16 = inp.blockOrEntId & 0xFFFFu;
-    uint actorFlags = (inp.blockOrEntId >> 16u) & 0xFFFFu;
-    bool isEntity   = ((actorFlags & 2u) != 0u) || ((g_ActorBatchFlags & 1u) != 0u);
+    uint entityId16  = inp.blockOrEntId & 0xFFFFu;
+    uint actorFlags  = (inp.blockOrEntId >> 16u) & 0xFFFFu;
+    uint matKind     = g_ActorBatchFlags & 7u; // 0=Actor/ActorBase, 1=Entity, 2=ActorTint, 3=ActorGlint
+    bool hasCb1      = (g_ActorBatchFlags & 8u) != 0u;
+    bool hasSecTex   = (g_ActorBatchFlags & 16u) != 0u;
+    bool isEntity    = (matKind == 1u) || ((actorFlags & 2u) != 0u);
+
+    // Exact DXIL-verified FragmentUniforms (cb1) compositing:
+    //   - Actor.material.bin:      OverlayColor @ reg 9, MatColor @ reg 16
+    //   - ActorTint.material.bin:  OverlayColor @ reg 8, MatColor @ reg 16, MultiplicativeTintColor @ reg 17, t1=dye mask
+    //   - ActorGlint.material.bin: OverlayColor @ reg 9, GlintColor @ reg 16, MatColor @ reg 17, t1=glint texture
+    //   - Entity.material.bin:     OverlayColor @ reg 0, MatColor0 @ reg 2
+    float3 srgbCol = texSample.rgb;
+    if (hasCb1) {
+        uint matReg = (matKind == 1u) ? 2u : ((matKind == 3u) ? 17u : 16u);
+        float4 matCol = g_FragRegs[matReg];
+        if (!any(isnan(matCol)) && !any(isinf(matCol)) && matCol.a > 0.01f && dot(matCol.rgb, matCol.rgb) > 1e-4f) {
+            srgbCol *= saturate(matCol.rgb);
+        }
+
+        if (matKind == 2u && hasSecTex) {
+            // ActorTint exact DXIL equation: col.rgb = lerp(col.rgb, t1.rgb * MultiplicativeTintColor.rgb, t1.a)
+            float4 mask = g_ActorSecondaryTex.Sample(g_PointClamp, safeUv);
+            float4 tint = g_FragRegs[17u];
+            if (!any(isnan(tint)) && !any(isinf(tint))) {
+                srgbCol = lerp(srgbCol, mask.rgb * saturate(tint.rgb), saturate(mask.a));
+            }
+        } else if (matKind == 3u) {
+            // ActorGlint: subtle animated enchantment shimmer modulated by GlintColor (cb1[16]) + optional t1
+            float4 glintCol = g_FragRegs[16u];
+            float3 gRgb = (!any(isnan(glintCol)) && !any(isinf(glintCol)) && dot(glintCol.rgb, glintCol.rgb) > 1e-4f)
+                ? saturate(glintCol.rgb)
+                : float3(0.45f, 0.22f, 0.72f);
+            float gTime = float(g_FrameIndex & 0xFFFFu) * 0.008f;
+            float glintMask = 0.35f;
+            if (hasSecTex) {
+                float2 gUv1 = frac(safeUv * 2.0f + float2(gTime, gTime * 0.65f));
+                float2 gUv2 = frac(safeUv * 2.0f + float2(-gTime * 0.8f, gTime * 0.5f));
+                float3 g1 = g_ActorSecondaryTex.Sample(g_LinearClamp, gUv1).rgb;
+                float3 g2 = g_ActorSecondaryTex.Sample(g_LinearClamp, gUv2).rgb;
+                glintMask = saturate(dot(g1 + g2, float3(0.333f, 0.333f, 0.333f)) * 0.55f);
+            } else {
+                glintMask = 0.25f + 0.25f * sin((safeUv.x + safeUv.y) * 18.0f + gTime * 12.0f);
+            }
+            srgbCol  = saturate(srgbCol + gRgb * (glintMask * 0.55f));
+            emissive = max(emissive, glintMask * 0.38f);
+        }
+
+        // Hurt-flash / damage OverlayColor across all unified actor & entity materials
+        uint ovReg = (matKind == 1u) ? 0u : ((matKind == 2u) ? 8u : 9u);
+        float4 ovCol = g_FragRegs[ovReg];
+        if (!any(isnan(ovCol)) && !any(isinf(ovCol)) && ovCol.a > 0.01f && ovCol.a <= 1.0f) {
+            srgbCol = lerp(srgbCol, saturate(ovCol.rgb), saturate(ovCol.a));
+        }
+    }
 
     // Ender chest glowing teal eye & metallic copper chest/trim PBR classification
     if (g_ActorHasTex != 0u && isEntity) {
@@ -835,7 +906,10 @@ GBufferOut PSActorGBuffer(VSActorOut inp) {
         matFlags |= MAT_FLAG_FIRST_PERSON_HAND;
     }
 
-    float3 linearAlbedo = saturate(SrgbToLinear(texSample.rgb) * inp.albedoLinear.rgb);
+    float3 linearAlbedo = saturate(SrgbToLinear(srgbCol) * inp.albedoLinear.rgb);
+    if (any(isnan(linearAlbedo)) || any(isinf(linearAlbedo))) {
+        linearAlbedo = float3(0.5f, 0.5f, 0.5f);
+    }
     float3 f0           = lerp(float3(0.04f, 0.04f, 0.04f), linearAlbedo, metalness);
     float2 mv           = ComputeUvMotionVector(inp.currUnjClip, inp.prevClip);
 

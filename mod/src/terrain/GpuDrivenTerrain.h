@@ -54,6 +54,7 @@ inline constexpr uint32_t kSubchunkFlagActive         = 1u << 0;
 inline constexpr uint32_t kSubchunkFlagHasCutout      = 1u << 1;
 inline constexpr uint32_t kSubchunkFlagHasWater       = 1u << 2;
 inline constexpr uint32_t kSubchunkFlagCustomFallback = 1u << 3; // Custom Marketplace minecraft:geometry blocks present
+inline constexpr uint32_t kSubchunkFlagHasGlass       = 1u << 4; // Glass / Nether portal translucent quads present
 
 /// TerrainQuad::packedNormFlags[24..31] bit flags (matches terrain_render.hlsl TQUAD_FLAG_*).
 inline constexpr uint32_t kTerrainQuadFlagCutout    = 1u << 0;
@@ -332,6 +333,9 @@ public:
     [[nodiscard]] bool HasTranslucentPipeline() const noexcept {
         return mTerrainOpaquePso != nullptr && mTerrainTransPso != nullptr;
     }
+    [[nodiscard]] uint32_t ActiveTranslucentSubchunks() const noexcept {
+        return mActiveTranslucentSubchunks.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] TerrainGpuStats Stats() const noexcept;
     [[nodiscard]] ID3D12Resource* QuadArenaResource() const noexcept { return mQuadArenaBuf.Get(); }
     [[nodiscard]] ID3D12Resource* SubchunkDescResource() const noexcept { return mSubchunkDescBuf.Get(); }
@@ -525,6 +529,8 @@ private:
     QuadRangeAllocator                                                             mQuadAllocator;
     std::unordered_map<dxr::SubchunkKey, SubchunkSlotRecord, dxr::SubchunkKeyHash> mSubchunkMap;
     std::unordered_set<dxr::SubchunkKey, dxr::SubchunkKeyHash>                     mCustomFallbackSet;
+    std::unordered_set<dxr::SubchunkKey, dxr::SubchunkKeyHash>                     mTranslucentSubchunkSet;
+    std::atomic<uint32_t>                                                          mActiveTranslucentSubchunks{ 0u };
     std::vector<uint32_t>                                                          mFreeSlots;
     std::vector<PendingSubchunkUpload>                                             mPendingUploads;
     std::vector<RetiredQuadRange>                                                  mRetiredQuads;

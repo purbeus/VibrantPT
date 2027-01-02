@@ -158,11 +158,19 @@ bool TerrainAtlasCapture::IsNormalOnlyFormat(DXGI_FORMAT fmt) noexcept {
 DXGI_FORMAT TerrainAtlasCapture::SanitizeSrvFormat(DXGI_FORMAT resFmt, DXGI_FORMAT srvFmt) noexcept {
     const DXGI_FORMAT effective = (srvFmt != DXGI_FORMAT_UNKNOWN) ? srvFmt : resFmt;
     switch (effective) {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_BC3_TYPELESS:      return DXGI_FORMAT_BC3_UNORM;
-    case DXGI_FORMAT_BC7_TYPELESS:      return DXGI_FORMAT_BC7_UNORM;
-    default:                            return effective;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8_TYPELESS:           return DXGI_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_R8G8_TYPELESS:         return DXGI_FORMAT_R8G8_UNORM;
+    case DXGI_FORMAT_BC1_TYPELESS:          return DXGI_FORMAT_BC1_UNORM;
+    case DXGI_FORMAT_BC2_TYPELESS:          return DXGI_FORMAT_BC2_UNORM;
+    case DXGI_FORMAT_BC3_TYPELESS:          return DXGI_FORMAT_BC3_UNORM;
+    case DXGI_FORMAT_BC4_TYPELESS:          return DXGI_FORMAT_BC4_UNORM;
+    case DXGI_FORMAT_BC5_TYPELESS:          return DXGI_FORMAT_BC5_UNORM;
+    case DXGI_FORMAT_BC7_TYPELESS:          return DXGI_FORMAT_BC7_UNORM;
+    default:                                return effective;
     }
 }
 
@@ -177,32 +185,29 @@ void TerrainAtlasCapture::OnCreateCommittedResource(
         return;
     }
 
+    // Track 2D textures down to 8x8 so 64x64 / 64x32 mob, chest, sign, and painting textures resolve in
+    // LookupSrvDescriptorMeta (terrain atlas latching remains strictly gated to >= 512x256).
     const uint32_t w = static_cast<uint32_t>(desc.Width);
     const uint32_t h = desc.Height;
-    if (w < 256u || h < 256u || w > 16384u || h > 16384u) {
+    if (w < 8u || h < 8u || w > 16384u || h > 16384u) {
         return;
     }
-    if (!IsPowerOfTwo(w) || !IsPowerOfTwo(h)) {
-        return;
-    }
-    // Terrain atlases can be 1:1, 2:1, or 4:1 (e.g., 1024x1024, 2048x1024, 4096x1024 with large packs)
-    const bool validAspect = (w <= h * 4u) && (h <= w * 4u);
-    if (!validAspect || !IsSupportedAtlasFormat(desc.Format)) {
+    if (!IsSupportedAtlasFormat(desc.Format)) {
         return;
     }
 
     const bool isRt  = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
     const bool isDsv = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
     const bool isUav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-    // Mojang creates atlas.terrain (1024x1024 / 2048x1024) with ALLOW_RENDER_TARGET (flags=0x1) for GPU flipbook/mip blits;
-    // IsPowerOfTwo(w) && IsPowerOfTwo(h) already excludes all screen-sized scene RTs.
     if (isDsv || isUav) {
+        return;
+    }
+    if (isRt && (!IsPowerOfTwo(w) || !IsPowerOfTwo(h))) {
         return;
     }
 
     std::unique_lock<std::shared_mutex> lk(mTexMutex);
-    if (mTrackedTextures.size() > 2048u) {
-        // Bound map growth during long sessions with resource-pack reloads
+    if (mTrackedTextures.size() > 8192u) {
         mTrackedTextures.clear();
         mLatched = {};
     }
@@ -229,8 +234,9 @@ void TerrainAtlasCapture::OnCreateShaderResourceView(
     (void)device;
     auto eraseSrvSlot = [&]() noexcept {
         if (destDescriptor.ptr != 0u) {
-            std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
-            mCpuSrvMap.erase(destDescriptor.ptr);
+            auto& sh = mSrvShards[SrvShardIdx(destDescriptor.ptr)];
+            std::unique_lock<std::shared_mutex> slk(sh.mutex);
+            sh.map.erase(destDescriptor.ptr);
         }
     };
     if (resource == nullptr) {
@@ -242,50 +248,60 @@ void TerrainAtlasCapture::OnCreateShaderResourceView(
         return;
     }
 
-    std::unique_lock<std::shared_mutex> lk(mTexMutex);
-    auto it = mTrackedTextures.find(resource);
-    if (it == mTrackedTextures.end()) {
-        // Resource created before hook install — inspect descriptor once on SRV creation.
-        const D3D12_RESOURCE_DESC rd = resource->GetDesc();
-        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-            rd.DepthOrArraySize != 1u ||
-            rd.SampleDesc.Count > 1u ||
-            (rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0) {
-            eraseSrvSlot();
-            return;
+    SrvTexMeta cachedMeta{};
+    {
+        std::unique_lock<std::shared_mutex> lk(mTexMutex);
+        auto it = mTrackedTextures.find(resource);
+        if (it == mTrackedTextures.end()) {
+            const D3D12_RESOURCE_DESC rd = resource->GetDesc();
+            if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                rd.DepthOrArraySize != 1u ||
+                rd.SampleDesc.Count > 1u ||
+                (rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0) {
+                eraseSrvSlot();
+                return;
+            }
+            const uint32_t w = static_cast<uint32_t>(rd.Width);
+            const uint32_t h = rd.Height;
+            const bool isRt = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+            if (w < 8u || h < 8u || w > 16384u || h > 16384u || !IsSupportedAtlasFormat(rd.Format) ||
+                (isRt && (!IsPowerOfTwo(w) || !IsPowerOfTwo(h)))) {
+                eraseSrvSlot();
+                return;
+            }
+            TrackedTexInfo info{};
+            info.width          = w;
+            info.height         = h;
+            info.mipLevels      = rd.MipLevels;
+            info.arraySize      = rd.DepthOrArraySize;
+            info.resourceFormat = rd.Format;
+            info.isRenderTarget = isRt;
+            info.isUav          = false;
+            info.firstSeenSeq   = ++mEventSeq;
+            it = mTrackedTextures.emplace(resource, info).first;
+            mTrackedCandidateCount.store(static_cast<uint32_t>(mTrackedTextures.size()), std::memory_order_relaxed);
         }
-        const uint32_t w = static_cast<uint32_t>(rd.Width);
-        const uint32_t h = rd.Height;
-        const bool validAspect = (w <= h * 4u) && (h <= w * 4u);
-        if (w < 256u || h < 256u || !IsPowerOfTwo(w) || !IsPowerOfTwo(h) || !validAspect ||
-            !IsSupportedAtlasFormat(rd.Format)) {
-            eraseSrvSlot();
-            return;
-        }
-        TrackedTexInfo info{};
-        info.width          = w;
-        info.height         = h;
-        info.mipLevels      = rd.MipLevels;
-        info.arraySize      = rd.DepthOrArraySize;
-        info.resourceFormat = rd.Format;
-        info.isRenderTarget = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
-        info.isUav          = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-        info.firstSeenSeq   = ++mEventSeq;
-        it = mTrackedTextures.emplace(resource, info).first;
-        mTrackedCandidateCount.store(static_cast<uint32_t>(mTrackedTextures.size()), std::memory_order_relaxed);
-    }
 
-    TrackedTexInfo& info = it->second;
-    if (desc != nullptr && desc->Format != DXGI_FORMAT_UNKNOWN) {
-        info.srvFormat = desc->Format;
-    } else if (info.srvFormat == DXGI_FORMAT_UNKNOWN) {
-        info.srvFormat = info.resourceFormat;
+        TrackedTexInfo& info = it->second;
+        if (desc != nullptr && desc->Format != DXGI_FORMAT_UNKNOWN) {
+            info.srvFormat = desc->Format;
+        } else if (info.srvFormat == DXGI_FORMAT_UNKNOWN) {
+            info.srvFormat = info.resourceFormat;
+        }
+        cachedMeta.resource   = resource;
+        cachedMeta.width      = info.width;
+        cachedMeta.height     = info.height;
+        cachedMeta.mipLevels  = info.mipLevels;
+        cachedMeta.format     = SanitizeSrvFormat(info.resourceFormat, info.srvFormat);
+        cachedMeta.seenSeq    = info.firstSeenSeq;
+        cachedMeta.isRtDsvUav = info.isDepthStencil || info.isUav;
     }
 
     if (destDescriptor.ptr != 0u) {
-        std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
-        if (mCpuSrvMap.size() > 65536u) mCpuSrvMap.clear();
-        mCpuSrvMap[destDescriptor.ptr] = resource;
+        auto& sh = mSrvShards[SrvShardIdx(destDescriptor.ptr)];
+        std::unique_lock<std::shared_mutex> slk(sh.mutex);
+        if (sh.map.size() > 8192u) sh.map.clear();
+        sh.map[destDescriptor.ptr] = cachedMeta;
     }
 }
 
@@ -336,39 +352,45 @@ void TerrainAtlasCapture::OnCopyTextureRegion(
 
 void TerrainAtlasCapture::CopySrvDescriptors(SIZE_T dstStart, SIZE_T srcStart, uint32_t count, uint32_t incSize) noexcept {
     if (dstStart == 0u || srcStart == 0u || count == 0u || incSize == 0u) return;
-    std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
-    if (mCpuSrvMap.empty()) return;
     for (uint32_t i = 0u; i < count; ++i) {
-        const SIZE_T dstPtr = dstStart + static_cast<SIZE_T>(i) * incSize;
-        auto it = mCpuSrvMap.find(srcStart + static_cast<SIZE_T>(i) * incSize);
-        if (it != mCpuSrvMap.end()) {
-            mCpuSrvMap[dstPtr] = it->second;
+        const SIZE_T sPtr = srcStart + static_cast<SIZE_T>(i) * incSize;
+        const SIZE_T dPtr = dstStart + static_cast<SIZE_T>(i) * incSize;
+        SrvTexMeta found{};
+        bool hasVal = false;
+        {
+            const auto& shSrc = mSrvShards[SrvShardIdx(sPtr)];
+            std::shared_lock<std::shared_mutex> slk(shSrc.mutex);
+            if (auto it = shSrc.map.find(sPtr); it != shSrc.map.end()) {
+                found  = it->second;
+                hasVal = true;
+            }
+        }
+        auto& shDst = mSrvShards[SrvShardIdx(dPtr)];
+        std::unique_lock<std::shared_mutex> dlk(shDst.mutex);
+        if (hasVal) {
+            if (shDst.map.size() > 8192u) shDst.map.clear();
+            shDst.map[dPtr] = found;
         } else {
-            mCpuSrvMap.erase(dstPtr);
+            shDst.map.erase(dPtr);
         }
     }
 }
 
 ID3D12Resource* TerrainAtlasCapture::LookupSrvDescriptor(SIZE_T cpuDescPtr) const noexcept {
     if (cpuDescPtr == 0u) return nullptr;
-    std::shared_lock<std::shared_mutex> slk(mSrvDescMutex);
-    auto it = mCpuSrvMap.find(cpuDescPtr);
-    return (it != mCpuSrvMap.end()) ? it->second : nullptr;
+    const auto& sh = mSrvShards[SrvShardIdx(cpuDescPtr)];
+    std::shared_lock<std::shared_mutex> slk(sh.mutex);
+    auto it = sh.map.find(cpuDescPtr);
+    return (it != sh.map.end()) ? it->second.resource : nullptr;
 }
 
 bool TerrainAtlasCapture::LookupSrvDescriptorMeta(SIZE_T cpuDescPtr, SrvTexMeta& outMeta) const noexcept {
-    ID3D12Resource* res = LookupSrvDescriptor(cpuDescPtr);
-    if (res == nullptr) return false;
-    std::shared_lock<std::shared_mutex> lk(mTexMutex);
-    auto it = mTrackedTextures.find(res);
-    if (it == mTrackedTextures.end()) return false;
-    outMeta.resource   = res;
-    outMeta.width      = it->second.width;
-    outMeta.height     = it->second.height;
-    outMeta.mipLevels  = it->second.mipLevels;
-    outMeta.format     = SanitizeSrvFormat(it->second.resourceFormat, it->second.srvFormat);
-    outMeta.seenSeq    = it->second.firstSeenSeq;
-    outMeta.isRtDsvUav = it->second.isDepthStencil || it->second.isUav;
+    if (cpuDescPtr == 0u) return false;
+    const auto& sh = mSrvShards[SrvShardIdx(cpuDescPtr)];
+    std::shared_lock<std::shared_mutex> slk(sh.mutex);
+    auto it = sh.map.find(cpuDescPtr);
+    if (it == sh.map.end() || it->second.resource == nullptr) return false;
+    outMeta = it->second;
     return true;
 }
 

@@ -253,7 +253,8 @@ void ActorGeometryCapture::RegisterActorPso(
     const D3D12_SHADER_BYTECODE&   vsBytecode,
     uint32_t                       defaultModelRegBase,
     uint32_t                       defaultBonesRegBase,
-    bool                           allowUnifiedGbuf
+    bool                           allowUnifiedGbuf,
+    uint8_t                        actorMatKind
 ) noexcept {
     if (pso == nullptr || inputLayout.pInputElementDescs == nullptr || inputLayout.NumElements == 0u) return;
 
@@ -261,8 +262,9 @@ void ActorGeometryCapture::RegisterActorPso(
     // Deterministic CBV register assignment (from verified .material.bin digest or DXBC RDEF) + ISG1 rwMask.
     layout.modelRegBase     = defaultModelRegBase;
     layout.bonesRegBase     = defaultBonesRegBase;
-    layout.isEntityMat      = (defaultModelRegBase == 2u);
+    layout.isEntityMat      = (defaultModelRegBase == 2u) || (actorMatKind == 1u);
     layout.allowUnifiedGbuf = allowUnifiedGbuf;
+    layout.actorMatKind     = actorMatKind;
     layout.uvAnimRegOff     = (defaultModelRegBase == 10u) ? 61u : ((defaultModelRegBase == 2u) ? 55u : 0xFFFFFFFFu);
     bool isg1Found      = false;
     bool isg1UsesBone   = false;
@@ -697,13 +699,19 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
 
         if (emitGbuf) {
             SkinnedActorGbufBatch batch{};
-            batch.firstVertex  = gbufTrisUsed * 3u;
-            batch.vertexCount  = triCounts[k] * 3u;
-            batch.albedoTex    = d.albedoTex;
-            batch.albedoFmt    = d.albedoFmt;
-            batch.albedoWidth  = d.albedoWidth;
-            batch.albedoHeight = d.albedoHeight;
-            batch.isEntityMat  = d.layout.isEntityMat;
+            batch.firstVertex        = gbufTrisUsed * 3u;
+            batch.vertexCount        = triCounts[k] * 3u;
+            batch.cb1GpuVa           = d.cb1GpuVa;
+            batch.albedoTex          = d.albedoTex;
+            batch.albedoFmt          = d.albedoFmt;
+            batch.albedoWidth        = d.albedoWidth;
+            batch.albedoHeight       = d.albedoHeight;
+            batch.albedoMipLevels    = d.albedoMipLevels;
+            batch.secondaryTex       = d.secondaryTex;
+            batch.secondaryFmt       = d.secondaryFmt;
+            batch.secondaryMipLevels = d.secondaryMipLevels;
+            batch.isEntityMat        = d.layout.isEntityMat;
+            batch.actorMatKind       = d.layout.actorMatKind;
             mLastGbufBatches.push_back(std::move(batch));
             gbufTrisUsed += triCounts[k];
         }

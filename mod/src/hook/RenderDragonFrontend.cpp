@@ -50,8 +50,10 @@ thread_local std::atomic<uint32_t>*     tl_SimpleDraws   = nullptr;
 std::atomic<ID3D12GraphicsCommandList*> g_HandForwardCmdList{ nullptr };
 std::unordered_set<std::string>         g_SkipMatDigests;
 std::unordered_set<std::string>         g_ActorPrepassDigests;
-std::unordered_set<std::string>         g_SimpleActorStdDigests;       // Single-texture Actor.material.bin (unified G-buffer eligible)
-std::unordered_set<std::string>         g_SimpleActorMultiDigests;     // Multi-layer/tinted ActorBanner/Tint/Pattern/Glint/MultiTexture (BLAS only; lit by simple_entity_relight)
+std::unordered_set<std::string>         g_SimpleActorStdDigests;       // Single-texture Actor.material.bin (kind=0, unified G-buffer)
+std::unordered_set<std::string>         g_SimpleActorTintDigests;      // Dyed/tinted ActorTint.material.bin (kind=2, unified G-buffer + cb1/t1)
+std::unordered_set<std::string>         g_SimpleActorGlintDigests;     // Enchanted ActorGlint.material.bin (kind=3, unified G-buffer + cb1/t1)
+std::unordered_set<std::string>         g_SimpleActorMultiDigests;     // Multi-pass/3-tex ActorBanner/Pattern/PatternGlint/MultiTexture (BLAS only)
 std::unordered_set<std::string>         g_SimpleActorBaseDigests;
 std::unordered_set<std::string>         g_SimpleEntityDigests;
 std::unordered_set<std::string>         g_SimpleWeatherDigests;
@@ -156,6 +158,8 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     std::unordered_set<std::string> skipCand, keepUsed, actorCand, nonActorUsed, waterCand, nonWaterUsed, selCand, nonSelUsed;
     std::unordered_set<std::string> simpleChunkCand, nonSimpleChunkUsed;
     std::unordered_set<std::string> simpleActStdCand, nonSimpleActStdUsed;
+    std::unordered_set<std::string> simpleActTintCand, nonSimpleActTintUsed;
+    std::unordered_set<std::string> simpleActGlintCand, nonSimpleActGlintUsed;
     std::unordered_set<std::string> simpleActMultiCand, nonSimpleActMultiUsed;
     std::unordered_set<std::string> simpleActBaseCand, nonSimpleActBaseUsed;
     std::unordered_set<std::string> simpleEntCand, nonSimpleEntUsed;
@@ -189,12 +193,12 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                                     fn == "RenderChunkBillboard.material.bin" ||
                                     fn == "TextureShiftRenderChunk.material.bin");
         const bool isSimpleActStd   = (fn == "Actor.material.bin");
+        const bool isSimpleActTint  = (fn == "ActorTint.material.bin");
+        const bool isSimpleActGlint = (fn == "ActorGlint.material.bin");
         const bool isSimpleActMulti = (fn == "ActorBanner.material.bin" ||
-                                       fn == "ActorGlint.material.bin" ||
                                        fn == "ActorMultiTexture.material.bin" ||
                                        fn == "ActorPattern.material.bin" ||
-                                       fn == "ActorPatternGlint.material.bin" ||
-                                       fn == "ActorTint.material.bin");
+                                       fn == "ActorPatternGlint.material.bin");
         const bool isSimpleActBase  = (fn == "ActorBase.material.bin");
         const bool isSimpleEnt     = (fn == "Entity.material.bin");
         const bool isSimpleWeather = (fn == "Weather.material.bin");
@@ -235,6 +239,8 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                         if (isSelMat) selCand.insert(d); else nonSelUsed.insert(d);
                         if (isSimpleChunk) simpleChunkCand.insert(d); else nonSimpleChunkUsed.insert(d);
                         if (isSimpleActStd) simpleActStdCand.insert(d); else nonSimpleActStdUsed.insert(d);
+                        if (isSimpleActTint) simpleActTintCand.insert(d); else nonSimpleActTintUsed.insert(d);
+                        if (isSimpleActGlint) simpleActGlintCand.insert(d); else nonSimpleActGlintUsed.insert(d);
                         if (isSimpleActMulti) simpleActMultiCand.insert(d); else nonSimpleActMultiUsed.insert(d);
                         if (isSimpleActBase) simpleActBaseCand.insert(d); else nonSimpleActBaseUsed.insert(d);
                         if (isSimpleEnt) simpleEntCand.insert(d); else nonSimpleEntUsed.insert(d);
@@ -252,6 +258,8 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     for (const auto& d : selCand)       { if (nonSelUsed.find(d) == nonSelUsed.end()) g_SelOutlineDigests.insert(d); }
     for (const auto& d : simpleChunkCand) { if (nonSimpleChunkUsed.find(d) == nonSimpleChunkUsed.end()) g_SimpleTerrainChunkDigests.insert(d); }
     for (const auto& d : simpleActStdCand)   { if (nonSimpleActStdUsed.find(d) == nonSimpleActStdUsed.end())     g_SimpleActorStdDigests.insert(d); }
+    for (const auto& d : simpleActTintCand)  { if (nonSimpleActTintUsed.find(d) == nonSimpleActTintUsed.end())   g_SimpleActorTintDigests.insert(d); }
+    for (const auto& d : simpleActGlintCand) { if (nonSimpleActGlintUsed.find(d) == nonSimpleActGlintUsed.end()) g_SimpleActorGlintDigests.insert(d); }
     for (const auto& d : simpleActMultiCand) { if (nonSimpleActMultiUsed.find(d) == nonSimpleActMultiUsed.end()) g_SimpleActorMultiDigests.insert(d); }
     for (const auto& d : simpleActBaseCand)  { if (nonSimpleActBaseUsed.find(d) == nonSimpleActBaseUsed.end())   g_SimpleActorBaseDigests.insert(d); }
     for (const auto& d : simpleEntCand)     { if (nonSimpleEntUsed.find(d) == nonSimpleEntUsed.end())         g_SimpleEntityDigests.insert(d); }
@@ -311,13 +319,16 @@ bool IsSimpleTerrainChunkShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHA
     if (vs.pShaderBytecode && vs.BytecodeLength >= 32u && g_SimpleTerrainChunkDigests.count(ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength))) return true;
     return false;
 }
-bool ClassifySimpleActorVsShader(const D3D12_SHADER_BYTECODE& vs, uint32_t& outModelReg, uint32_t& outBonesReg, bool& outAllowUnifiedGbuf) noexcept {
+bool ClassifySimpleActorVsShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps, uint32_t& outModelReg, uint32_t& outBonesReg, bool& outAllowUnifiedGbuf, uint8_t& outMatKind) noexcept {
     if (vs.pShaderBytecode == nullptr || vs.BytecodeLength < 32u) return false;
-    const std::string h = ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength);
-    if (g_SimpleActorStdDigests.count(h) > 0u)   { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  return true; }
-    if (g_SimpleActorMultiDigests.count(h) > 0u) { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = false; return true; }
-    if (g_SimpleActorBaseDigests.count(h) > 0u)  { outModelReg = 8u;  outBonesReg = 24u; outAllowUnifiedGbuf = true;  return true; }
-    if (g_SimpleEntityDigests.count(h) > 0u)     { outModelReg = 2u;  outBonesReg = 22u; outAllowUnifiedGbuf = true;  return true; }
+    const std::string vh = ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength);
+    const std::string ph = (ps.pShaderBytecode != nullptr && ps.BytecodeLength >= 32u) ? ExtractDxbcHex16(ps.pShaderBytecode, ps.BytecodeLength) : std::string{};
+    if (g_SimpleActorTintDigests.count(vh) > 0u || (!ph.empty() && g_SimpleActorTintDigests.count(ph) > 0u))   { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  outMatKind = 2u; return true; }
+    if (g_SimpleActorGlintDigests.count(vh) > 0u || (!ph.empty() && g_SimpleActorGlintDigests.count(ph) > 0u)) { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  outMatKind = 3u; return true; }
+    if (g_SimpleActorStdDigests.count(vh) > 0u)   { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  outMatKind = 0u; return true; }
+    if (g_SimpleActorMultiDigests.count(vh) > 0u) { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = false; outMatKind = 0u; return true; }
+    if (g_SimpleActorBaseDigests.count(vh) > 0u)  { outModelReg = 8u;  outBonesReg = 24u; outAllowUnifiedGbuf = true;  outMatKind = 0u; return true; }
+    if (g_SimpleEntityDigests.count(vh) > 0u)     { outModelReg = 2u;  outBonesReg = 22u; outAllowUnifiedGbuf = true;  outMatKind = 1u; return true; }
     return false;
 }
 bool IsSimpleWeatherShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps) noexcept {
@@ -548,6 +559,7 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
     }
     uint32_t simpleActModelReg = 8u, simpleActBonesReg = 24u;
     bool simpleActAllowUnified = false;
+    uint8_t simpleActMatKind = 0u;
     const bool isLineWorldPso = (desc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE &&
                                  desc->DSVFormat != DXGI_FORMAT_UNKNOWN && desc->NumRenderTargets == 1u &&
                                  (desc->RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT || desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_FLOAT));
@@ -612,11 +624,11 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
             }
         }
     } else if (desc->NumRenderTargets == 1u && desc->DSVFormat != DXGI_FORMAT_UNKNOWN &&
-               ClassifySimpleActorVsShader(desc->VS, simpleActModelReg, simpleActBonesReg, simpleActAllowUnified)) {
+               ClassifySimpleActorVsShader(desc->VS, desc->PS, simpleActModelReg, simpleActBonesReg, simpleActAllowUnified, simpleActMatKind)) {
         cls = PsoClass::SimpleActor;
         mClassifiedActorPsos.fetch_add(1u, std::memory_order_relaxed);
         dxr::ActorGeometryCapture::Instance().RegisterActorPso(
-            pso, desc->InputLayout, desc->VS, simpleActModelReg, simpleActBonesReg, simpleActAllowUnified
+            pso, desc->InputLayout, desc->VS, simpleActModelReg, simpleActBonesReg, simpleActAllowUnified, simpleActMatKind
         );
     } else if (desc->NumRenderTargets == 3u &&
                desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_UINT &&

@@ -806,6 +806,7 @@ struct DecodedBlockStates {
     uint8_t facingDir      = 1u; // 0=down, 1=up, 2=north(-Z), 3=south(+Z), 4=west(-X), 5=east(+X)
     bool    hasFacingDir   = false;
     uint8_t candles        = 0u; // 0..3 -> 1..4 candles / pickles
+    uint8_t candleCount    = 0u; // 0..3 -> 1..4 candles (explicit NBT "candles" state)
     bool    itemFrameMapBit = false;
     bool    itemFramePhotoBit = false;
     uint8_t multiFaceBits  = 0u; // multi_face_direction_bits (bit0=down,1=up,2=north,3=south,4=west,5=east)
@@ -1081,7 +1082,11 @@ bool TryReadBlockStatesSafe(const void* blkPtr, DecodedBlockStates& out) noexcep
         }
         if (const uint8_t* cn = FindCompoundMapValueNoSeh(statesVar, "candles"); cn != nullptr) {
             const int32_t v = *reinterpret_cast<const int32_t*>(cn + 8u);
-            if (v >= 0 && v <= 3) { out.candles = static_cast<uint8_t>(v); out.validStates = true; }
+            if (v >= 0 && v <= 3) {
+                out.candles     = static_cast<uint8_t>(v);
+                out.candleCount = static_cast<uint8_t>(v);
+                out.validStates = true;
+            }
         } else if (const uint8_t* cc = FindCompoundMapValueNoSeh(statesVar, "cluster_count"); cc != nullptr) {
             const int32_t v = *reinterpret_cast<const int32_t*>(cc + 8u);
             if (v >= 0 && v <= 3) { out.candles = static_cast<uint8_t>(v); out.validStates = true; }
@@ -1852,10 +1857,12 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         }
     }
     bool isLitCandle = false;
+    uint8_t candleCount = 0u;
     if (has("candle")) {
         DecodedBlockStates cndStates{};
-        if (TryReadBlockStatesSafe(blkPtr, cndStates) && cndStates.hasLitBit) {
-            isLitCandle = cndStates.litBit;
+        if (TryReadBlockStatesSafe(blkPtr, cndStates)) {
+            candleCount = cndStates.candleCount;
+            isLitCandle = cndStates.hasLitBit ? cndStates.litBit : (lightEmission > 0u);
         } else {
             isLitCandle = (lightEmission > 0u);
         }
@@ -1898,7 +1905,23 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         }
         const uint8_t effEmit = (lightEmission > 0u) ? lightEmission : 15u;
         const bool isSolidOrLiq = (info.voxelClass == 1u || info.voxelClass == 3u);
-        const RevoxEmitterSpec spec = LookupRevoxEmitter(typeName, effEmit, isSolidOrLiq);
+        RevoxEmitterSpec spec = LookupRevoxEmitter(typeName, effEmit, isSolidOrLiq);
+        if (has("candle") && isLitCandle) {
+            // Gameplay candle flame switch: 1-2 candles (0..1) = warm flame, 3-4 candles (2..3) = dyed flame
+            const bool useDyedFlame = (candleCount >= 2u);
+            if (!useDyedFlame) {
+                spec.srgb[0] = 1.00f;
+                spec.srgb[1] = 0.65f;
+                spec.srgb[2] = 0.45f;
+            }
+            static std::atomic<uint32_t> s_CandleLogCount{ 0u };
+            if (s_CandleLogCount.fetch_add(1u, std::memory_order_relaxed) < 4u && g_LogFn != nullptr) {
+                char cbuf[256]{};
+                std::snprintf(cbuf, sizeof(cbuf), "[STANDALONE_CANDLE] name=%s candles=%u dyed=%d",
+                              nameBuf, static_cast<unsigned>(candleCount + 1u), useDyedFlame ? 1 : 0);
+                g_LogFn(cbuf);
+            }
+        }
         info.isEmissive  = 1u;
         info.isSmallEmit = spec.smallEmitter ? 1u : 0u;
         const bool isBeaconBeamSrc = has("beacon");
@@ -2423,6 +2446,7 @@ void HarvestTerrainMeshFromTessellatorSafe(const ActiveBuildAoCtx& ctx, void* te
         const bool isCutout     = (info.voxelClass == 2u || info.voxelClass == 6u || info.voxelClass == 7u || isTileCutout || isLayerAlpha);
 
         if (isWater)  scFlags |= terrain::kSubchunkFlagHasWater;
+        if (isGlass || isPortal) scFlags |= terrain::kSubchunkFlagHasGlass;
         if (isCutout) scFlags |= terrain::kSubchunkFlagHasCutout;
 
         const uint32_t rawCol = (b0 < mv.colorCount) ? mv.colors[b0] : 0xFFFFFFFFu;

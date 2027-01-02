@@ -148,7 +148,7 @@ bool SimpleGBufferFrontend::Initialize(ID3D12Device* device, uint32_t initialWid
     std::lock_guard<std::mutex> lk(mMutex);
     if (mInitialized.load(std::memory_order_acquire) && mDevice.Get() == device) {
         if (initialWidth > 0u && initialHeight > 0u && (initialWidth != mWidth || initialHeight != mHeight)) {
-            EnsureRenderTargets(initialWidth, initialHeight);
+            EnsureRenderTargetsLocked(initialWidth, initialHeight);
         }
         return true;
     }
@@ -200,7 +200,7 @@ bool SimpleGBufferFrontend::Initialize(ID3D12Device* device, uint32_t initialWid
     }
 
     if (initialWidth > 0u && initialHeight > 0u) {
-        EnsureRenderTargets(initialWidth, initialHeight);
+        EnsureRenderTargetsLocked(initialWidth, initialHeight);
     }
 
     mInitialized.store(true, std::memory_order_release);
@@ -229,6 +229,10 @@ void SimpleGBufferFrontend::Shutdown() noexcept {
     mInitialized.store(false, std::memory_order_release);
 
     DestroyRenderTargets();
+    {
+        std::lock_guard<std::mutex> wlk(mWeatherMutex);
+        mWeatherDrawsByList.clear();
+    }
     for (uint32_t i = 0u; i < kFrameSlots; ++i) {
         mBoundActorTextures[i].clear();
         if (mActorVbUpload[i] != nullptr) { mActorVbUpload[i]->Unmap(0u, nullptr); mActorVbUpload[i].Reset(); }
@@ -247,6 +251,8 @@ void SimpleGBufferFrontend::Shutdown() noexcept {
     mActorRootSig.Reset();
     mActorTexSrvHeap.Reset();
     mActorDummyWhiteTex.Reset();
+    mActorDummyZeroTex.Reset();
+    mActorDummyFragCb.Reset();
     mActorSrvHeap.Reset();
     mDsvHeap.Reset();
     mRtvHeap.Reset();
@@ -259,12 +265,12 @@ bool SimpleGBufferFrontend::CreateActorPipeline(ID3D12Device* device) noexcept {
 #if VPT_HAS_ACTOR_GBUF_VS_DXIL && VPT_HAS_ACTOR_GBUF_PS_DXIL
     D3D12_DESCRIPTOR_RANGE texRange{};
     texRange.RangeType                         = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    texRange.NumDescriptors                    = 1u;
+    texRange.NumDescriptors                    = 2u; // t0=g_ActorAlbedoTex, t1=g_ActorSecondaryTex
     texRange.BaseShaderRegister                = 0u;
-    texRange.RegisterSpace                     = 2u; // t0, space2 (g_ActorAlbedoTex)
+    texRange.RegisterSpace                     = 2u;
     texRange.OffsetInDescriptorsFromTableStart = 0u;
 
-    D3D12_ROOT_PARAMETER params[4]{};
+    D3D12_ROOT_PARAMETER params[5]{};
     params[0].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[0].Descriptor.ShaderRegister = 0u;
     params[0].Descriptor.RegisterSpace  = 0u; // b0, space0 (TerrainFrameCB)
@@ -286,6 +292,11 @@ bool SimpleGBufferFrontend::CreateActorPipeline(ID3D12Device* device) noexcept {
     params[3].Constants.Num32BitValues = 4u;
     params[3].ShaderVisibility         = D3D12_SHADER_VISIBILITY_PIXEL;
 
+    params[4].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[4].Descriptor.ShaderRegister = 2u;
+    params[4].Descriptor.RegisterSpace  = 1u; // b2, space1 (MojangActorFragCB — live FragmentUniforms cb1!)
+    params[4].ShaderVisibility          = D3D12_SHADER_VISIBILITY_PIXEL;
+
     D3D12_STATIC_SAMPLER_DESC samps[2]{};
     samps[0].Filter           = D3D12_FILTER_MIN_MAG_MIP_POINT;
     samps[0].AddressU         = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -300,7 +311,7 @@ bool SimpleGBufferFrontend::CreateActorPipeline(ID3D12Device* device) noexcept {
     samps[1].ShaderRegister   = 1u;
 
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters     = 4u;
+    rsDesc.NumParameters     = 5u;
     rsDesc.pParameters       = params;
     rsDesc.NumStaticSamplers = 2u;
     rsDesc.pStaticSamplers   = samps;
@@ -349,7 +360,7 @@ bool SimpleGBufferFrontend::CreateActorPipeline(ID3D12Device* device) noexcept {
 
     D3D12_DESCRIPTOR_HEAP_DESC texHeapDesc{};
     texHeapDesc.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    texHeapDesc.NumDescriptors = kFrameSlots * kMaxActorTexBatches;
+    texHeapDesc.NumDescriptors = kFrameSlots * kMaxActorTexBatches * 2u; // 2 SRVs (t0 + t1) per batch
     texHeapDesc.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(&texHeapDesc, IID_PPV_ARGS(mActorTexSrvHeap.ReleaseAndGetAddressOf())))) {
         mActorPso.Reset();
@@ -357,9 +368,16 @@ bool SimpleGBufferFrontend::CreateActorPipeline(ID3D12Device* device) noexcept {
         return false;
     }
 
-    // 1x1 dummy texture for untextured actor fallback
+    // 1x1 dummy textures + 512-byte zeroed fallback FragmentUniforms CBV
     CreateTex2D(device, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, mActorDummyWhiteTex);
+    CreateTex2D(device, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, mActorDummyZeroTex);
+    uint8_t* dummyCbMapped = nullptr;
+    if (CreateUploadBuf(device, 512ull, mActorDummyFragCb, &dummyCbMapped) && dummyCbMapped != nullptr) {
+        std::memset(dummyCbMapped, 0, 512u);
+        mActorDummyFragCb->Unmap(0u, nullptr);
+    }
 
     const uint64_t vbBytes = static_cast<uint64_t>(kMaxActorVertices) * sizeof(ActorGbufVertexCpu);
     for (uint32_t i = 0u; i < kFrameSlots; ++i) {
@@ -638,9 +656,25 @@ ID3D12PipelineState* SimpleGBufferFrontend::GetOrCreateSimpleCompPso(
 
 bool SimpleGBufferFrontend::EnsureRenderTargets(uint32_t width, uint32_t height, bool allocTranslucent) noexcept {
     std::lock_guard<std::mutex> lk(mMutex);
+    return EnsureRenderTargetsLocked(width, height, allocTranslucent);
+}
+
+bool SimpleGBufferFrontend::EnsureRenderTargetsLocked(uint32_t width, uint32_t height, bool allocTranslucent) noexcept {
     if (mDevice == nullptr || width == 0u || height == 0u) return false;
     const bool transReady = !allocTranslucent || (mTransC6 != nullptr && mTransC7 != nullptr && mTransDepthD32f != nullptr);
     if (mWidth == width && mHeight == height && mColortex1 != nullptr && mDepthD32f != nullptr && transReady) {
+        // Reclaim translucent + weather RTs cleanly via deferred release when switching down to LowVram4GB
+        if (!allocTranslucent) {
+            auto deferFree = [&](Microsoft::WRL::ComPtr<ID3D12Resource>& r) noexcept {
+                if (r != nullptr) {
+                    mDeferredRtReleases.emplace_back(std::move(r), 6u);
+                }
+            };
+            deferFree(mTransC6);
+            deferFree(mTransC7);
+            deferFree(mTransDepthD32f);
+            deferFree(mWeatherDepthD24S8);
+        }
         return true;
     }
 
@@ -1048,85 +1082,78 @@ bool SimpleGBufferFrontend::ExecuteFrame(
         cmdList->SetGraphicsRootShaderResourceView(1u, gpuActorVerts->GetGPUVirtualAddress());
         cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        const uint32_t heapBase = slot * kMaxActorTexBatches;
+        const uint32_t heapBase = slot * kMaxActorTexBatches * 2u;
         const uint32_t batchCount = static_cast<uint32_t>(
             std::min<size_t>(gpuBatches.size(), kMaxActorTexBatches)
         );
-        mBoundActorTextures[slot].reserve(batchCount);
+        const D3D12_GPU_VIRTUAL_ADDRESS dummyCb1Va = mActorDummyFragCb ? mActorDummyFragCb->GetGPUVirtualAddress() : 0ull;
+        mBoundActorTextures[slot].reserve(batchCount * 2u);
         for (uint32_t bi = 0u; bi < batchCount; ++bi) {
             const auto& b = gpuBatches[bi];
             if (b.vertexCount < 3u) continue;
-            ID3D12Resource* tex = (b.albedoTex != nullptr) ? b.albedoTex.Get() : mActorDummyWhiteTex.Get();
-            if (tex == nullptr) continue;
-            const D3D12_RESOURCE_DESC td = tex->GetDesc();
-            if (td.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || td.SampleDesc.Count != 1u) {
-                tex = mActorDummyWhiteTex.Get();
-                if (tex == nullptr) continue;
-            }
-            const bool usingRealTex = (tex == b.albedoTex.Get());
-            const DXGI_FORMAT srvFmt = usingRealTex
-                ? resolveActorSrvFmt(b.albedoFmt != DXGI_FORMAT_UNKNOWN ? b.albedoFmt : td.Format)
+            ID3D12Resource* tex0 = (b.albedoTex != nullptr) ? b.albedoTex.Get() : mActorDummyWhiteTex.Get();
+            if (tex0 == nullptr) continue;
+            const bool usingRealTex0 = (tex0 == b.albedoTex.Get());
+            // Zero per-batch GetDesc(): SrvTexMeta already validated TEXTURE2D + SampleCount==1 + concrete format + mipLevels
+            const DXGI_FORMAT srvFmt0 = usingRealTex0
+                ? resolveActorSrvFmt(b.albedoFmt != DXGI_FORMAT_UNKNOWN ? b.albedoFmt : DXGI_FORMAT_R8G8B8A8_UNORM)
                 : DXGI_FORMAT_R8G8B8A8_UNORM;
-            if (srvFmt == DXGI_FORMAT_UNKNOWN) continue;
-            if (usingRealTex) {
+            if (srvFmt0 == DXGI_FORMAT_UNKNOWN) continue;
+            if (usingRealTex0) {
                 mBoundActorTextures[slot].push_back(b.albedoTex);
             }
 
-            D3D12_CPU_DESCRIPTOR_HANDLE hCpu = mActorTexSrvHeap->GetCPUDescriptorHandleForHeapStart();
-            hCpu.ptr += static_cast<SIZE_T>(heapBase + bi) * mCbvSrvInc;
+            ID3D12Resource* tex1 = (b.secondaryTex != nullptr) ? b.secondaryTex.Get() : mActorDummyZeroTex.Get();
+            const bool usingRealTex1 = (tex1 != nullptr && tex1 == b.secondaryTex.Get());
+            const DXGI_FORMAT srvFmt1 = usingRealTex1
+                ? resolveActorSrvFmt(b.secondaryFmt != DXGI_FORMAT_UNKNOWN ? b.secondaryFmt : DXGI_FORMAT_R8G8B8A8_UNORM)
+                : DXGI_FORMAT_R8G8B8A8_UNORM;
+            if (usingRealTex1) {
+                mBoundActorTextures[slot].push_back(b.secondaryTex);
+            }
+
+            D3D12_CPU_DESCRIPTOR_HANDLE hCpu0 = mActorTexSrvHeap->GetCPUDescriptorHandleForHeapStart();
+            hCpu0.ptr += static_cast<SIZE_T>(heapBase + bi * 2u) * mCbvSrvInc;
+            D3D12_CPU_DESCRIPTOR_HANDLE hCpu1 = hCpu0;
+            hCpu1.ptr += static_cast<SIZE_T>(mCbvSrvInc);
             D3D12_GPU_DESCRIPTOR_HANDLE hGpu = mActorTexSrvHeap->GetGPUDescriptorHandleForHeapStart();
-            hGpu.ptr += static_cast<UINT64>(heapBase + bi) * mCbvSrvInc;
+            hGpu.ptr += static_cast<UINT64>(heapBase + bi * 2u) * mCbvSrvInc;
 
-            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
-            sd.Format                    = srvFmt;
-            sd.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
-            sd.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            sd.Texture2D.MostDetailedMip = 0u;
-            sd.Texture2D.MipLevels       = (usingRealTex && td.MipLevels > 0u) ? td.MipLevels : 1u;
-            mDevice->CreateShaderResourceView(tex, &sd, hCpu);
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd0{};
+            sd0.Format                    = srvFmt0;
+            sd0.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd0.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd0.Texture2D.MostDetailedMip = 0u;
+            sd0.Texture2D.MipLevels       = (usingRealTex0 && b.albedoMipLevels > 0u) ? b.albedoMipLevels : 1u;
+            mDevice->CreateShaderResourceView(tex0, &sd0, hCpu0);
 
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd1{};
+            sd1.Format                    = (srvFmt1 != DXGI_FORMAT_UNKNOWN) ? srvFmt1 : DXGI_FORMAT_R8G8B8A8_UNORM;
+            sd1.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd1.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd1.Texture2D.MostDetailedMip = 0u;
+            sd1.Texture2D.MipLevels       = (usingRealTex1 && b.secondaryMipLevels > 0u) ? b.secondaryMipLevels : 1u;
+            mDevice->CreateShaderResourceView(tex1 ? tex1 : tex0, &sd1, hCpu1);
+
+            const bool hasCb1 = (b.cb1GpuVa != 0ull);
+            const uint32_t batchFlags = (static_cast<uint32_t>(b.actorMatKind) & 7u) |
+                                        (hasCb1 ? 8u : 0u) |
+                                        (usingRealTex1 ? 16u : 0u);
             uint32_t batchConst[4] = {
-                usingRealTex ? 1u : 0u,
+                usingRealTex0 ? 1u : 0u,
                 b.albedoWidth,
                 b.albedoHeight,
-                b.isEntityMat ? 1u : 0u
+                batchFlags
             };
             cmdList->SetGraphicsRootDescriptorTable(2u, hGpu);
             cmdList->SetGraphicsRoot32BitConstants(3u, 4u, batchConst, 0u);
+            cmdList->SetGraphicsRootConstantBufferView(4u, hasCb1 ? b.cb1GpuVa : dummyCb1Va);
             cmdList->DrawInstanced(b.vertexCount, 1u, b.firstVertex, 0u);
         }
     }
 
-    // 3. Dedicated Translucent G-Buffer pass (water, glass, portals) depth-tested against opaque terrain + actors
+    // 3. Dedicated Translucent G-Buffer pass (water, glass, portals) + Pass 4 Weather
     if (doSplitTrans) {
-        // Seed translucent Reverse-Z depth from opaque depth (terrain + actors) so walls & mobs occlude behind them.
-        D3D12_RESOURCE_BARRIER cpPre[2]{};
-        cpPre[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        cpPre[0].Transition.pResource   = mDepthD32f.Get();
-        cpPre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        cpPre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-        cpPre[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        cpPre[1]                        = cpPre[0];
-        cpPre[1].Transition.pResource   = mTransDepthD32f.Get();
-        cpPre[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
-        cmdList->ResourceBarrier(2u, cpPre);
-        cmdList->CopyResource(mTransDepthD32f.Get(), mDepthD32f.Get());
-        std::swap(cpPre[0].Transition.StateBefore, cpPre[0].Transition.StateAfter);
-        std::swap(cpPre[1].Transition.StateBefore, cpPre[1].Transition.StateAfter);
-        cmdList->ResourceBarrier(2u, cpPre);
-
-        D3D12_CPU_DESCRIPTOR_HANDLE transRtvs[2]{ rtvBase, rtvBase };
-        transRtvs[0].ptr += static_cast<SIZE_T>(7u) * mRtvInc;
-        transRtvs[1].ptr += static_cast<SIZE_T>(8u) * mRtvInc;
-        cmdList->ClearRenderTargetView(transRtvs[0], clearZero, 0u, nullptr);
-        cmdList->ClearRenderTargetView(transRtvs[1], clearZero, 0u, nullptr);
-        D3D12_CPU_DESCRIPTOR_HANDLE transDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
-        transDsv.ptr += static_cast<SIZE_T>(2u) * mDsvInc;
-
-        // Pass 4: Replay captured Simple-mode Weather.material.bin rain/snow curtains into mTransC6 ONLY
-        // STRICTLY BEFORE RenderTranslucent so water/glass/portals cleanly overwrite mTransC6 with exact
-        // clear-glass c6.a (zero milky windows in rain), while non-translucent sky/opaque pixels keep
-        // c7.a == 0.0 -> CSTranslucent isRainOnly composites rain/snow at 0 DXR rays!
         std::vector<CapturedWeatherDraw> weatherDraws;
         {
             std::lock_guard<std::mutex> wlk(mWeatherMutex);
@@ -1137,75 +1164,106 @@ bool SimpleGBufferFrontend::ExecuteFrame(
             }
             mWeatherDrawsByList.clear();
         }
-        if (!weatherDraws.empty()) {
-            if (!mWeatherDepthD24S8) {
-                D3D12_CLEAR_VALUE dW{};
-                dW.Format               = DXGI_FORMAT_D24_UNORM_S8_UINT;
-                dW.DepthStencil.Depth   = mojangIsReverseZ ? 0.0f : 1.0f;
-                dW.DepthStencil.Stencil = 0u;
-                if (CreateTex2D(mDevice.Get(), mWidth, mHeight, DXGI_FORMAT_R24G8_TYPELESS,
-                                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dW, mWeatherDepthD24S8)) {
-                    D3D12_DEPTH_STENCIL_VIEW_DESC wdsv{};
-                    wdsv.Format        = DXGI_FORMAT_D24_UNORM_S8_UINT;
-                    wdsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-                    D3D12_CPU_DESCRIPTOR_HANDLE hw = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
-                    hw.ptr += static_cast<SIZE_T>(3u) * mDsvInc;
-                    mDevice->CreateDepthStencilView(mWeatherDepthD24S8.Get(), &wdsv, hw);
+        const bool hasTransWork = (mGpuTerrain.ActiveTranslucentSubchunks() > 0u) || !weatherDraws.empty();
+        D3D12_CPU_DESCRIPTOR_HANDLE transRtvs[2]{ rtvBase, rtvBase };
+        transRtvs[0].ptr += static_cast<SIZE_T>(7u) * mRtvInc;
+        transRtvs[1].ptr += static_cast<SIZE_T>(8u) * mRtvInc;
+        cmdList->ClearRenderTargetView(transRtvs[0], clearZero, 0u, nullptr);
+        cmdList->ClearRenderTargetView(transRtvs[1], clearZero, 0u, nullptr);
+
+        if (hasTransWork) {
+            // Seed translucent Reverse-Z depth from opaque depth (terrain + actors) so walls & mobs occlude behind them.
+            D3D12_RESOURCE_BARRIER cpPre[2]{};
+            cpPre[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            cpPre[0].Transition.pResource   = mDepthD32f.Get();
+            cpPre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            cpPre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            cpPre[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            cpPre[1]                        = cpPre[0];
+            cpPre[1].Transition.pResource   = mTransDepthD32f.Get();
+            cpPre[1].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+            cmdList->ResourceBarrier(2u, cpPre);
+            cmdList->CopyResource(mTransDepthD32f.Get(), mDepthD32f.Get());
+            std::swap(cpPre[0].Transition.StateBefore, cpPre[0].Transition.StateAfter);
+            std::swap(cpPre[1].Transition.StateBefore, cpPre[1].Transition.StateAfter);
+            cmdList->ResourceBarrier(2u, cpPre);
+
+            D3D12_CPU_DESCRIPTOR_HANDLE transDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
+            transDsv.ptr += static_cast<SIZE_T>(2u) * mDsvInc;
+
+            // Pass 4: Replay captured Simple-mode Weather.material.bin rain/snow curtains into mTransC6 ONLY
+            // STRICTLY BEFORE RenderTranslucent so water/glass/portals cleanly overwrite mTransC6 with exact
+            // clear-glass c6.a (zero milky windows in rain), while non-translucent sky/opaque pixels keep
+            // c7.a == 0.0 -> CSTranslucent isRainOnly composites rain/snow at 0 DXR rays!
+            if (!weatherDraws.empty()) {
+                if (!mWeatherDepthD24S8) {
+                    D3D12_CLEAR_VALUE dW{};
+                    dW.Format               = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                    dW.DepthStencil.Depth   = mojangIsReverseZ ? 0.0f : 1.0f;
+                    dW.DepthStencil.Stencil = 0u;
+                    if (CreateTex2D(mDevice.Get(), mWidth, mHeight, DXGI_FORMAT_R24G8_TYPELESS,
+                                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dW, mWeatherDepthD24S8)) {
+                        D3D12_DEPTH_STENCIL_VIEW_DESC wdsv{};
+                        wdsv.Format        = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                        wdsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                        D3D12_CPU_DESCRIPTOR_HANDLE hw = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
+                        hw.ptr += static_cast<SIZE_T>(3u) * mDsvInc;
+                        mDevice->CreateDepthStencilView(mWeatherDepthD24S8.Get(), &wdsv, hw);
+                    }
+                }
+                if (mWeatherDepthD24S8) {
+                    mGpuTerrain.BlitReverseZToD24S8(
+                        cmdList,
+                        mDepthD32f.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        mWidth, mHeight,
+                        mWeatherDepthD24S8.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        mWidth, mHeight,
+                        camera.NearPlane(), camera.FarPlane(),
+                        camera.NearPlane(), camera.FarPlane(),
+                        mojangIsReverseZ,
+                        frameSlot
+                    );
+                    D3D12_CPU_DESCRIPTOR_HANDLE weatherDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
+                    weatherDsv.ptr += static_cast<SIZE_T>(3u) * mDsvInc;
+
+                    D3D12_VIEWPORT wvp{ 0.0f, 0.0f, static_cast<float>(mWidth), static_cast<float>(mHeight), 0.0f, 1.0f };
+                    D3D12_RECT wsc{ 0, 0, static_cast<LONG>(mWidth), static_cast<LONG>(mHeight) };
+                    cmdList->RSSetViewports(1u, &wvp);
+                    cmdList->RSSetScissorRects(1u, &wsc);
+                    cmdList->OMSetRenderTargets(1u, &transRtvs[0], FALSE, &weatherDsv);
+                    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    for (const auto& wd : weatherDraws) {
+                        if (wd.heapCount > 0u) {
+                            cmdList->SetDescriptorHeaps(wd.heapCount, wd.heaps);
+                        }
+                        cmdList->SetGraphicsRootSignature(wd.rootSig);
+                        cmdList->SetPipelineState(wd.companionPso);
+                        for (UINT rp = 0u; rp < 16u; ++rp) {
+                            if (wd.rootCbvs[rp] != 0ull) {
+                                cmdList->SetGraphicsRootConstantBufferView(rp, wd.rootCbvs[rp]);
+                            } else if (wd.rootTables[rp].ptr != 0ull) {
+                                cmdList->SetGraphicsRootDescriptorTable(rp, wd.rootTables[rp]);
+                            }
+                        }
+                        for (UINT vs = 0u; vs < 8u; ++vs) {
+                            if ((wd.vbValidMask & (1u << vs)) != 0u) {
+                                cmdList->IASetVertexBuffers(vs, 1u, &wd.vbViews[vs]);
+                            }
+                        }
+                        if (wd.isIndexed) {
+                            cmdList->IASetIndexBuffer(&wd.ibView);
+                            cmdList->DrawIndexedInstanced(wd.countPerInst, wd.instCount, wd.startIdxOrV, wd.baseVertex, wd.startInst);
+                        } else {
+                            cmdList->DrawInstanced(wd.countPerInst, wd.instCount, wd.startIdxOrV, wd.startInst);
+                        }
+                    }
                 }
             }
-            if (mWeatherDepthD24S8) {
-                // 100% D24_UNORM_S8_UINT PSO-to-DSV format match on BOTH Standard-Z and Reverse-Z
-                mGpuTerrain.BlitReverseZToD24S8(
-                    cmdList,
-                    mDepthD32f.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                    mWidth, mHeight,
-                    mWeatherDepthD24S8.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                    mWidth, mHeight,
-                    camera.NearPlane(), camera.FarPlane(),
-                    camera.NearPlane(), camera.FarPlane(),
-                    mojangIsReverseZ,
-                    frameSlot
-                );
-                D3D12_CPU_DESCRIPTOR_HANDLE weatherDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
-                weatherDsv.ptr += static_cast<SIZE_T>(3u) * mDsvInc;
 
-                D3D12_VIEWPORT wvp{ 0.0f, 0.0f, static_cast<float>(mWidth), static_cast<float>(mHeight), 0.0f, 1.0f };
-                D3D12_RECT wsc{ 0, 0, static_cast<LONG>(mWidth), static_cast<LONG>(mHeight) };
-                cmdList->RSSetViewports(1u, &wvp);
-                cmdList->RSSetScissorRects(1u, &wsc);
-                cmdList->OMSetRenderTargets(1u, &transRtvs[0], FALSE, &weatherDsv);
-                cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                for (const auto& wd : weatherDraws) {
-                    if (wd.heapCount > 0u) {
-                        cmdList->SetDescriptorHeaps(wd.heapCount, wd.heaps);
-                    }
-                    cmdList->SetGraphicsRootSignature(wd.rootSig);
-                    cmdList->SetPipelineState(wd.companionPso);
-                    for (UINT rp = 0u; rp < 16u; ++rp) {
-                        if (wd.rootCbvs[rp] != 0ull) {
-                            cmdList->SetGraphicsRootConstantBufferView(rp, wd.rootCbvs[rp]);
-                        } else if (wd.rootTables[rp].ptr != 0ull) {
-                            cmdList->SetGraphicsRootDescriptorTable(rp, wd.rootTables[rp]);
-                        }
-                    }
-                    for (UINT vs = 0u; vs < 8u; ++vs) {
-                        if ((wd.vbValidMask & (1u << vs)) != 0u) {
-                            cmdList->IASetVertexBuffers(vs, 1u, &wd.vbViews[vs]);
-                        }
-                    }
-                    if (wd.isIndexed) {
-                        cmdList->IASetIndexBuffer(&wd.ibView);
-                        cmdList->DrawIndexedInstanced(wd.countPerInst, wd.instCount, wd.startIdxOrV, wd.baseVertex, wd.startInst);
-                    } else {
-                        cmdList->DrawInstanced(wd.countPerInst, wd.instCount, wd.startIdxOrV, wd.startInst);
-                    }
-                }
+            if (mGpuTerrain.ActiveTranslucentSubchunks() > 0u) {
+                mGpuTerrain.RenderTranslucent(cmdList, transRtvs, transDsv, mWidth, mHeight, frameSlot);
             }
         }
-
-        // RenderTranslucent immediately re-binds its own root sig, PSO, heaps, viewport, scissor, and RTVs/DSV,
-        // overwriting mTransC6/mTransC7 on water/glass/portals while leaving rain-only sky/opaque pixels intact.
-        mGpuTerrain.RenderTranslucent(cmdList, transRtvs, transDsv, mWidth, mHeight, frameSlot);
     } else {
         ClearCapturedWeather(); // Prevent stale weather draws when splitTranslucent is disabled
     }

@@ -2906,23 +2906,45 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
                             draw.instVbSizeBytes = st.vbViews[layout.instSlot].SizeInBytes;
                         }
                         for (UINT rp = 0u; rp < 16u; ++rp) {
-                            if (st.rootCbvs[rp] != 0ull) { draw.cb0GpuVa = st.rootCbvs[rp]; break; }
+                            if (st.rootCbvs[rp] != 0ull) {
+                                if (draw.cb0GpuVa == 0ull) {
+                                    draw.cb0GpuVa = st.rootCbvs[rp];
+                                } else if (draw.cb1GpuVa == 0ull && st.rootCbvs[rp] != draw.cb0GpuVa) {
+                                    draw.cb1GpuVa = st.rootCbvs[rp];
+                                    break;
+                                }
+                            }
                         }
                         if (st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
                             const auto& hm = LookupHeapMetaFast(st.cbvSrvUavHeap);
                             const UINT64 heapSpanBytes = static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
-                            if (draw.cb0GpuVa == 0ull) {
+                            if (draw.cb0GpuVa == 0ull || (isSimpleActor && draw.cb1GpuVa == 0ull)) {
                                 for (UINT rp = 0u; rp < 16u; ++rp) {
-                                    if (st.rootTables[rp].ptr >= hm.gpuStart.ptr && (st.rootTables[rp].ptr - hm.gpuStart.ptr) < heapSpanBytes) {
-                                        const SIZE_T cpuPtr = hm.cpuStart.ptr + static_cast<SIZE_T>(st.rootTables[rp].ptr - hm.gpuStart.ptr);
-                                        const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(cpuPtr);
-                                        if (va != 0ull) { draw.cb0GpuVa = va; draw.cbvFromTable = true; break; }
+                                    if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
+                                    const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
+                                    if (byteOff >= heapSpanBytes) continue;
+                                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
+                                    for (UINT cSlot = 0u; cSlot < 2u; ++cSlot) {
+                                        if (byteOff + static_cast<UINT64>(cSlot) * hook.mCbvDescriptorSize >= heapSpanBytes) break;
+                                        const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(
+                                            baseCpu + static_cast<SIZE_T>(cSlot) * hook.mCbvDescriptorSize);
+                                        if (va == 0ull) continue;
+                                        if (draw.cb0GpuVa == 0ull) {
+                                            draw.cb0GpuVa = va;
+                                            draw.cbvFromTable = true;
+                                        } else if (draw.cb1GpuVa == 0ull && va != draw.cb0GpuVa) {
+                                            draw.cb1GpuVa = va;
+                                            break;
+                                        }
                                     }
+                                    if (draw.cb0GpuVa != 0ull && (!isSimpleActor || draw.cb1GpuVa != 0ull)) break;
                                 }
                             }
                             if (isSimpleActor) {
                                 auto& atlasCap = terrain::TerrainAtlasCapture::Instance();
                                 uint64_t bestTexScore = 0ull;
+                                SIZE_T   bestBaseCpu  = 0u;
+                                UINT64   bestByteOff  = 0ull;
                                 for (UINT rp = 0u; rp < 16u; ++rp) {
                                     if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
                                     const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
@@ -2939,12 +2961,25 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
                                                                ((slotOff == 0u) ? (1ull << 40) : 0ull) +
                                                                (isTiny16 ? 0ull : (1ull << 38));
                                         if (score > bestTexScore) {
-                                            bestTexScore      = score;
-                                            draw.albedoTex    = meta.resource;
-                                            draw.albedoFmt    = meta.format;
-                                            draw.albedoWidth  = meta.width;
-                                            draw.albedoHeight = meta.height;
+                                            bestTexScore         = score;
+                                            bestBaseCpu          = baseCpu;
+                                            bestByteOff          = byteOff;
+                                            draw.albedoTex       = meta.resource;
+                                            draw.albedoFmt       = meta.format;
+                                            draw.albedoWidth     = meta.width;
+                                            draw.albedoHeight    = meta.height;
+                                            draw.albedoMipLevels = meta.mipLevels;
                                         }
+                                    }
+                                }
+                                if ((layout.actorMatKind == 2u || layout.actorMatKind == 3u) &&
+                                    bestBaseCpu != 0u && bestByteOff + hook.mCbvDescriptorSize < heapSpanBytes) {
+                                    terrain::TerrainAtlasCapture::SrvTexMeta meta1{};
+                                    if (atlasCap.LookupSrvDescriptorMeta(bestBaseCpu + hook.mCbvDescriptorSize, meta1) &&
+                                        meta1.resource != nullptr && !meta1.isRtDsvUav && meta1.resource != draw.albedoTex.Get()) {
+                                        draw.secondaryTex       = meta1.resource;
+                                        draw.secondaryFmt       = meta1.format;
+                                        draw.secondaryMipLevels = meta1.mipLevels;
                                     }
                                 }
                             }
@@ -3104,23 +3139,45 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
                             draw.instVbSizeBytes = st.vbViews[layout.instSlot].SizeInBytes;
                         }
                         for (UINT rp = 0u; rp < 16u; ++rp) {
-                            if (st.rootCbvs[rp] != 0ull) { draw.cb0GpuVa = st.rootCbvs[rp]; break; }
+                            if (st.rootCbvs[rp] != 0ull) {
+                                if (draw.cb0GpuVa == 0ull) {
+                                    draw.cb0GpuVa = st.rootCbvs[rp];
+                                } else if (draw.cb1GpuVa == 0ull && st.rootCbvs[rp] != draw.cb0GpuVa) {
+                                    draw.cb1GpuVa = st.rootCbvs[rp];
+                                    break;
+                                }
+                            }
                         }
                         if (st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
                             const auto& hm = LookupHeapMetaFast(st.cbvSrvUavHeap);
                             const UINT64 heapSpanBytes = static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
-                            if (draw.cb0GpuVa == 0ull) {
+                            if (draw.cb0GpuVa == 0ull || (isSimpleActor && draw.cb1GpuVa == 0ull)) {
                                 for (UINT rp = 0u; rp < 16u; ++rp) {
-                                    if (st.rootTables[rp].ptr >= hm.gpuStart.ptr && (st.rootTables[rp].ptr - hm.gpuStart.ptr) < heapSpanBytes) {
-                                        const SIZE_T cpuPtr = hm.cpuStart.ptr + static_cast<SIZE_T>(st.rootTables[rp].ptr - hm.gpuStart.ptr);
-                                        const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(cpuPtr);
-                                        if (va != 0ull) { draw.cb0GpuVa = va; draw.cbvFromTable = true; break; }
+                                    if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
+                                    const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
+                                    if (byteOff >= heapSpanBytes) continue;
+                                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
+                                    for (UINT cSlot = 0u; cSlot < 2u; ++cSlot) {
+                                        if (byteOff + static_cast<UINT64>(cSlot) * hook.mCbvDescriptorSize >= heapSpanBytes) break;
+                                        const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(
+                                            baseCpu + static_cast<SIZE_T>(cSlot) * hook.mCbvDescriptorSize);
+                                        if (va == 0ull) continue;
+                                        if (draw.cb0GpuVa == 0ull) {
+                                            draw.cb0GpuVa = va;
+                                            draw.cbvFromTable = true;
+                                        } else if (draw.cb1GpuVa == 0ull && va != draw.cb0GpuVa) {
+                                            draw.cb1GpuVa = va;
+                                            break;
+                                        }
                                     }
+                                    if (draw.cb0GpuVa != 0ull && (!isSimpleActor || draw.cb1GpuVa != 0ull)) break;
                                 }
                             }
                             if (isSimpleActor) {
                                 auto& atlasCap = terrain::TerrainAtlasCapture::Instance();
                                 uint64_t bestTexScore = 0ull;
+                                SIZE_T   bestBaseCpu  = 0u;
+                                UINT64   bestByteOff  = 0ull;
                                 for (UINT rp = 0u; rp < 16u; ++rp) {
                                     if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
                                     const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
@@ -3137,12 +3194,25 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
                                                                ((slotOff == 0u) ? (1ull << 40) : 0ull) +
                                                                (isTiny16 ? 0ull : (1ull << 38));
                                         if (score > bestTexScore) {
-                                            bestTexScore      = score;
-                                            draw.albedoTex    = meta.resource;
-                                            draw.albedoFmt    = meta.format;
-                                            draw.albedoWidth  = meta.width;
-                                            draw.albedoHeight = meta.height;
+                                            bestTexScore         = score;
+                                            bestBaseCpu          = baseCpu;
+                                            bestByteOff          = byteOff;
+                                            draw.albedoTex       = meta.resource;
+                                            draw.albedoFmt       = meta.format;
+                                            draw.albedoWidth     = meta.width;
+                                            draw.albedoHeight    = meta.height;
+                                            draw.albedoMipLevels = meta.mipLevels;
                                         }
+                                    }
+                                }
+                                if ((layout.actorMatKind == 2u || layout.actorMatKind == 3u) &&
+                                    bestBaseCpu != 0u && bestByteOff + hook.mCbvDescriptorSize < heapSpanBytes) {
+                                    terrain::TerrainAtlasCapture::SrvTexMeta meta1{};
+                                    if (atlasCap.LookupSrvDescriptorMeta(bestBaseCpu + hook.mCbvDescriptorSize, meta1) &&
+                                        meta1.resource != nullptr && !meta1.isRtDsvUav && meta1.resource != draw.albedoTex.Get()) {
+                                        draw.secondaryTex       = meta1.resource;
+                                        draw.secondaryFmt       = meta1.format;
+                                        draw.secondaryMipLevels = meta1.mipLevels;
                                     }
                                 }
                             }

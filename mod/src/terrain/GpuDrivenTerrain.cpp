@@ -245,6 +245,8 @@ bool GpuDrivenTerrain::Initialize(
         mQuadAllocator.Reset(mConfig.maxQuads);
         mSubchunkMap.clear();
         mCustomFallbackSet.clear();
+        mTranslucentSubchunkSet.clear();
+        mActiveTranslucentSubchunks.store(0u, std::memory_order_relaxed);
         mFreeSlots.clear();
         mPendingUploads.clear();
         mRetiredQuads.clear();
@@ -309,6 +311,8 @@ void GpuDrivenTerrain::Shutdown() noexcept {
     std::lock_guard<std::mutex> lk(mAllocMutex);
     mSubchunkMap.clear();
     mCustomFallbackSet.clear();
+    mTranslucentSubchunkSet.clear();
+    mActiveTranslucentSubchunks.store(0u, std::memory_order_relaxed);
     mFreeSlots.clear();
     mPendingUploads.clear();
     mRetiredQuads.clear();
@@ -837,6 +841,12 @@ bool GpuDrivenTerrain::QueueSubchunkUpload(
     } else {
         mCustomFallbackSet.erase(key);
     }
+    if (!item.isRemove && (subchunkFlags & (kSubchunkFlagHasWater | kSubchunkFlagHasGlass)) != 0u) {
+        mTranslucentSubchunkSet.insert(key);
+    } else {
+        mTranslucentSubchunkSet.erase(key);
+    }
+    mActiveTranslucentSubchunks.store(static_cast<uint32_t>(mTranslucentSubchunkSet.size()), std::memory_order_relaxed);
     mPendingUploads.push_back(std::move(item));
     return true;
 }
@@ -1237,6 +1247,8 @@ void GpuDrivenTerrain::RemoveSubchunk(const dxr::SubchunkKey& key, uint64_t reti
 
     std::lock_guard<std::mutex> lk(mAllocMutex);
     mCustomFallbackSet.erase(key);
+    mTranslucentSubchunkSet.erase(key);
+    mActiveTranslucentSubchunks.store(static_cast<uint32_t>(mTranslucentSubchunkSet.size()), std::memory_order_relaxed);
     mPendingUploads.push_back(std::move(item));
 }
 
@@ -1244,6 +1256,8 @@ void GpuDrivenTerrain::ClearAllSubchunks(uint64_t retireFenceValue) noexcept {
     std::lock_guard<std::mutex> lk(mAllocMutex);
     mPendingUploads.clear();
     mCustomFallbackSet.clear();
+    mTranslucentSubchunkSet.clear();
+    mActiveTranslucentSubchunks.store(0u, std::memory_order_relaxed);
     // Keep mSubchunkMap intact until FlushUploads() executes each isRemove entry so EVERY stale GPU
     // SubchunkGpuDesc slot is zeroed on the GPU and fence-safely retired before new world chunks render!
     mPendingUploads.reserve(mSubchunkMap.size());
@@ -1721,7 +1735,10 @@ bool GpuDrivenTerrain::CullAndRender(
     frameCb.renderSize[1]      = targets.height;
     frameCb.hasAlbedoAtlas     = hasPackAtlas ? mBlockAtlasRows : 0u;
     frameCb.hasMersAtlas       = hasPackAtlas ? mBlockAtlasRows : 0u;
-    frameCb.hasNormalAtlas     = hasLiveAtlas ? 1u : 0u;
+    // Pack live atlas (width | height<<16) so PSTerrain avoids per-pixel GetDimensions() at 4K (0 when absent)
+    frameCb.hasNormalAtlas     = hasLiveAtlas
+        ? ((liveAtlas.albedoWidth & 0xFFFFu) | ((liveAtlas.albedoHeight & 0xFFFFu) << 16u))
+        : 0u;
     frameCb.frameIndex         = frameIndex;
     frameCb.normalMapStrength  = 1.0f;
     frameCb.cutoutAlphaRef     = 0.5f;

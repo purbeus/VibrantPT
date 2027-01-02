@@ -207,6 +207,7 @@ private:
     bool CreateSimpleCompPipeline(ID3D12Device* device) noexcept;
     bool CreateDownsamplePipeline(ID3D12Device* device) noexcept;
     ID3D12PipelineState* GetOrCreateSimpleCompPso(DXGI_FORMAT rtvFmt, DXGI_FORMAT dsvFmt, uint32_t sampleCount, bool mojangIsReverseZ, bool isPtLdr = false) noexcept;
+    bool EnsureRenderTargetsLocked(uint32_t width, uint32_t height, bool allocTranslucent = true) noexcept;
     void DeferReleaseRenderTargetsLocked() noexcept;
     void TickDeferredReleasesLocked() noexcept;
     void DestroyRenderTargets() noexcept;
@@ -246,6 +247,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState>  mActorPso;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mActorTexSrvHeap; // kFrameSlots * kMaxActorTexBatches
     Microsoft::WRL::ComPtr<ID3D12Resource>       mActorDummyWhiteTex;
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mActorDummyZeroTex; // 1x1 transparent RGBA8 for secondaryTex fallback
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mActorDummyFragCb;  // 512-byte zeroed CBV when live cb1 is absent
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mBoundActorTextures[kFrameSlots]; // Keep per-slot actor SRV textures alive across GPU in-flight frames
     Microsoft::WRL::ComPtr<ID3D12Resource>       mActorVbUpload[kFrameSlots];
     uint8_t*                                    mActorVbMapped[kFrameSlots]{};
