@@ -546,15 +546,20 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
             emissive = 0.0f;
         }
     } else if (ipbr8 == 13u && ((tquadFlags & TQUAD_FLAG_FOLIAGE) != 0u)) {
-        // Track Mojang's animated firefly_bush flipbook dots directly from raw pre-tint atlas RGB (16x160 strip)
-        bool isFireflyDot = (rawTexRgb.r > 0.68f && rawTexRgb.g > 0.58f && rawTexRgb.b < 0.55f &&
-                             (rawTexRgb.r + rawTexRgb.g) > rawTexRgb.b * 2.6f);
+        // Exact retail firefly_bush_firefly.png flipbook blip discriminator:
+        //   - firefly_bush.png leaf tips max at (161,125,55) -> (0.631, 0.490, 0.216), b <= 0.255 -> 100% rejected
+        //   - firefly_bush_firefly.png animated blips are pale creamy yellow (135..255, 131..255, 90..225) -> 100% matched
+        bool isFireflyDot = (rawTexRgb.r > 0.52f && rawTexRgb.g > 0.50f && rawTexRgb.b > 0.33f &&
+                             abs(rawTexRgb.r - rawTexRgb.g) < 0.08f && rawTexRgb.r >= rawTexRgb.b);
         if (isFireflyDot) {
-            float pulse = 0.45f + 0.55f * (0.5f + 0.5f * sin(float(g_FrameIndex) * 0.035f + dot(floor(inp.ipbrWorldPos.xyz), float3(1.7f, 2.3f, 3.1f))));
+            float pulse = 0.55f + 0.45f * (0.5f + 0.5f * sin(float(g_FrameIndex) * 0.035f + dot(floor(inp.ipbrWorldPos.xyz), float3(1.7f, 2.3f, 3.1f))));
             emissive = 0.90f * pulse;
         } else {
             emissive = 0.0f;
         }
+    } else if (ipbr8 == 11u && !sampleMers) {
+        // Enchanting table / sculk without per-texel MERS: never blanket-emit obsidian or red cloth
+        emissive = 0.0f;
     }
 
     // Exact model-UV emissive gating — MUST NOT run on isLiveAtlas (MODEL_UV_LIVE_ATLAS=31 shares bits 2..6 with legacy flags!)
@@ -883,14 +888,21 @@ GBufferOut PSActorGBuffer(VSActorOut inp) {
         }
     }
 
-    // Ender chest glowing teal eye & metallic copper chest/trim PBR classification
-    if (g_ActorHasTex != 0u && isEntity) {
+    // Ender chest glowing emerald-teal eye ring (verified against retail 64x64 ender.png + ender_mers.tga:
+    // exact 40 emissive pixels live in x=[17..24], y=[34..41] -> u=[0.260..0.398], v=[0.525..0.648])
+    // & metallic copper chest/trim PBR classification.
+    if (g_ActorHasTex != 0u) {
         float3 s = texSample.rgb;
-        if (s.g > 0.35f && s.b > 0.30f && s.r < 0.25f && (s.g + s.b) > s.r * 3.0f) {
-            emissive  = max(emissive, 0.85f);
-            roughness = min(roughness, 0.35f);
-        } else if ((s.r > 0.62f && s.g > 0.34f && s.g < 0.56f && s.b > 0.22f && s.b < 0.44f && (s.r - s.b) > 0.22f) ||
-                   (s.g > 0.45f && s.b > 0.38f && s.r > 0.22f && s.r < 0.48f && s.g > s.r * 1.18f)) {
+        bool inEnderRingUv = (g_ActorTexW == 64u && g_ActorTexH == 64u) &&
+                             (safeUv.x >= 0.255f && safeUv.x <= 0.405f && safeUv.y >= 0.520f && safeUv.y <= 0.655f);
+        bool isEnderRingCol = (s.g > s.r + 0.045f && s.g >= s.b - 0.02f && s.g > 0.14f);
+        if (inEnderRingUv && isEnderRingCol) {
+            emissive  = max(emissive, 0.90f);
+            roughness = min(roughness, 0.30f);
+            srgbCol   = saturate(max(srgbCol, float3(0.24f, 0.68f, 0.52f)));
+        } else if (isEntity &&
+                   ((s.r > 0.62f && s.g > 0.34f && s.g < 0.56f && s.b > 0.22f && s.b < 0.44f && (s.r - s.b) > 0.22f) ||
+                    (s.g > 0.45f && s.b > 0.38f && s.r > 0.22f && s.r < 0.48f && s.g > s.r * 1.18f))) {
             // Copper / weathered-copper chest metallic specular
             metalness = max(metalness, 0.72f);
             roughness = min(roughness, 0.34f);

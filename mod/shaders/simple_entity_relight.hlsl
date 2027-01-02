@@ -113,7 +113,8 @@ void RelightSimpleEntityPixel(
         return;
     }
 
-    // Compare against GPU-driven terrain Reverse-Z depth (g_Colortex2.r)
+    // Compare against GPU-driven OPAQUE terrain + unified actor Reverse-Z depth (g_Colortex2.r)
+    // so simpleColor entities (item-frame items, banners, signs) behind glass/water are NEVER cut off!
     uint depW, depH;
     g_Colortex2.GetDimensions(depW, depH);
     float2 uv    = (float2(px) + 0.5) * rcp(float2(outSize));
@@ -127,6 +128,26 @@ void RelightSimpleEntityPixel(
         bool  mojangCloser = dstRevZ ? (mojangZ > ourZ) : (mojangZ < ourZ);
         if (!mojangCloser) {
             return;
+        }
+    }
+
+    // Check whether a translucent surface (glass/water/portal in g_Colortex4 / g_PrevVolumetric / g_CurrVolumetricSrv)
+    // sits strictly IN FRONT of this entity so we composite the entity cleanly BEHIND the glass tint & reflection.
+    float  transRevZ     = g_Colortex4.Load(int3(depPx, 0)).r;
+    float  ourTransZ     = dstRevZ ? transRevZ : (1.0 - transRevZ);
+    bool   behindTrans   = (transRevZ > 1e-7) && (dstRevZ ? (transRevZ > mojangZ + 1.0e-5) : (ourTransZ < mojangZ - 1.0e-5));
+    float4 transC6       = float4(0.0, 0.0, 0.0, 0.0);
+    float4 transC7       = float4(0.0, 0.0, 0.0, 0.0);
+    if (behindTrans) {
+        uint tcW, tcH;
+        g_CurrVolumetricSrv.GetDimensions(tcW, tcH);
+        if (tcW > 1u && tcH > 1u) {
+            int2 tcPx = clamp(int2(floor(uv * float2(tcW, tcH))), int2(0, 0), int2(tcW - 1u, tcH - 1u));
+            transC6   = g_PrevVolumetric.Load(int3(tcPx, 0));
+            transC7   = g_CurrVolumetricSrv.Load(int3(tcPx, 0));
+        }
+        if (transC7.a < 0.05) {
+            behindTrans = false;
         }
     }
 
@@ -284,11 +305,31 @@ void RelightSimpleEntityPixel(
     }
 
     // Translucent Mojang forward pixels (e.g., glass blocks inside item frames, particles, beams) carry alpha < 0.98
-    // when blended onto Mojang's cleared RT; alpha-composite them cleanly over our path-traced background
-    // so glass blocks never punch an X-ray void hole through walls or item frames!
-    if (alpha < 0.98) {
+    // when blended onto Mojang's cleared RT; alpha-composite them cleanly over our path-traced background.
+    // When this entity sits BEHIND foreground glass/water/portals (behindTrans), tint and blend it underneath
+    // the foreground translucent surface already rendered in g_OutColor0[px]!
+    if (behindTrans || alpha < 0.98) {
         float3 bgLdr = g_OutColor0[px].rgb;
-        srgb = lerp(bgLdr, srgb, alpha);
+        if (alpha < 0.98) {
+            srgb = lerp(bgLdr, srgb, alpha);
+        }
+        if (behindTrans) {
+            float3 tAlbSrgb = pow(max(transC6.rgb, float3(0.01, 0.01, 0.01)), 1.0 / 2.2);
+            if (transC7.a > 0.88) {
+                // Behind Nether portal
+                srgb = lerp(srgb * 0.60, bgLdr, 0.62);
+            } else if (transC7.a <= 0.37) {
+                // Behind water
+                srgb = lerp(srgb * float3(0.75, 0.90, 0.96), bgLdr, 0.34);
+            } else if (transC6.a < 0.20) {
+                // Behind clear glass pane: keep entity crystal clear with subtle glass reflection
+                srgb = lerp(srgb, bgLdr, 0.14);
+            } else {
+                // Behind stained glass / tinted glass / ice / gel
+                float3 tTint = lerp(float3(1.0, 1.0, 1.0), saturate(tAlbSrgb * 1.25 + 0.12), saturate(transC6.a * 0.72));
+                srgb = lerp(srgb * tTint, bgLdr, saturate(transC6.a * 0.32 + 0.12));
+            }
+        }
     }
 
     g_OutColor0[px] = float4(saturate(srgb), 1.0);

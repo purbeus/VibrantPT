@@ -1233,8 +1233,10 @@ bool SimpleGBufferFrontend::ExecuteFrame(
                     cmdList->OMSetRenderTargets(1u, &transRtvs[0], FALSE, &weatherDsv);
                     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     for (const auto& wd : weatherDraws) {
-                        if (wd.heapCount > 0u) {
-                            cmdList->SetDescriptorHeaps(wd.heapCount, wd.heaps);
+                        if (wd.companionPso == nullptr || wd.rootSig == nullptr) continue;
+                        if (wd.heapCount > 0u && wd.heaps[0] != nullptr) {
+                            const UINT validHeaps = (wd.heapCount > 1u && wd.heaps[1] != nullptr) ? 2u : 1u;
+                            cmdList->SetDescriptorHeaps(validHeaps, wd.heaps);
                         }
                         cmdList->SetGraphicsRootSignature(wd.rootSig);
                         cmdList->SetPipelineState(wd.companionPso);

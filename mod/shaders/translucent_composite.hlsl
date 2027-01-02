@@ -590,8 +590,41 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
         float glassOpac = saturate(alpha * g_MaterialParams.z);
         float isTinted = smoothstep(0.14, 0.34, alpha);
         float frameW = smoothstep(0.72, 0.94, alpha);
+        // Multi-layer transparency: trace through foreground glass along -V against RAY_MASK_WATER
+        // so stained glass, water, and Nether portals behind clear/tinted glass railings are never cut off!
+        float3 transBehind = behindCol;
+        if (frameW < 0.72 && (opqIsSky || (opqDist > distToCam + 0.22))) {
+            float subMaxT = opqIsSky ? 64.0 : min(opqDist - distToCam - 0.18, 64.0);
+            if (subMaxT > 0.04) {
+                HitInfo subHit;
+                if (TraceClosestHit(relPos - V * 0.18, -V, 0.02, subMaxT, RAY_MASK_WATER, hasAtlas, subHit)) {
+                    float3 subWorld = g_CameraPos.xyz + subHit.worldPos;
+                    int3   fgVox    = int3(floor(worldPos - gN * 0.10));
+                    int3   subVox   = int3(floor(subWorld - subHit.worldNormal * 0.05));
+                    if (!all(fgVox == subVox)) {
+                        uint   subMat = (subHit.instanceFlags >> 8u) & 0xFFu;
+                        float3 subAlb = saturate(subHit.albedo);
+                        if (subMat == 19u) {
+                            // Nether portal behind glass
+                            float3 pGlow = max(subAlb, float3(0.45, 0.10, 0.80)) * 1.15;
+                            transBehind = lerp(transBehind * 0.55, pGlow, 0.65);
+                        } else if (subMat == 2u) {
+                            // Water behind glass
+                            float3 wTint = float3(0.18, 0.44, 0.58);
+                            transBehind = lerp(transBehind * float3(0.74, 0.88, 0.94), wTint * max(pIrr, float3(0.12, 0.16, 0.20)), 0.34);
+                        } else {
+                            // Stained glass / ice / gel behind foreground glass
+                            float subChroma = max(subAlb.r, max(subAlb.g, subAlb.b)) - min(subAlb.r, min(subAlb.g, subAlb.b));
+                            float subTintW  = (subChroma > 0.06 || dot(subAlb, float3(0.333, 0.333, 0.334)) < 0.72) ? 0.58 : 0.18;
+                            float3 subTint  = lerp(float3(1.0, 1.0, 1.0), saturate(subAlb * 1.35 + 0.14), subTintW);
+                            transBehind     = transBehind * subTint + subAlb * pIrr * (subTintW * 0.36);
+                        }
+                    }
+                }
+            }
+        }
         float3 tint = lerp(float3(1, 1, 1), saturate(albedo * 1.35 + 0.14), saturate(glassOpac * 0.68) * isTinted);
-        float3 transBody = behindCol * tint + albedo * pIrr * (saturate(glassOpac * 0.32) * isTinted);
+        float3 transBody = transBehind * tint + albedo * pIrr * (saturate(glassOpac * 0.32) * isTinted);
         float3 frameCol = albedo * (pIrr * 0.85 + float3(0.018, 0.020, 0.024));
         float3 glassCol = lerp(transBody, frameCol, frameW * 0.85);
         volMissFrac = saturate(F.r + frameW * 0.55); radiance = ApplyFogT(glassCol * (1.0 - F) + reflCol * F, worldPos, distToCam, transSkyVis);

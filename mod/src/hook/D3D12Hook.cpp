@@ -3319,7 +3319,10 @@ void STDMETHODCALLTYPE D3D12Runtime::HookSetGraphicsRootDescriptorTable(
     auto& hook = Instance();
     if (g_InternalCallDepth == 0) {
         auto& st = hook.GetCmdListStateFast(self);
-        if (RootParameterIndex < 16u) st.rootTables[RootParameterIndex] = BaseDescriptor;
+        if (RootParameterIndex < 16u) {
+            st.rootTables[RootParameterIndex] = BaseDescriptor;
+            st.rootCbvs[RootParameterIndex]   = 0ull;
+        }
         if (!RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
             st.graphicsRootTables[RootParameterIndex] = BaseDescriptor;
         }
@@ -3335,7 +3338,10 @@ void STDMETHODCALLTYPE D3D12Runtime::HookSetGraphicsRootConstantBufferView(
     auto& hook = Instance();
     if (g_InternalCallDepth == 0) {
         auto& st = hook.GetCmdListStateFast(self);
-        if (RootParameterIndex < 16u) st.rootCbvs[RootParameterIndex] = BufferLocation;
+        if (RootParameterIndex < 16u) {
+            st.rootCbvs[RootParameterIndex]       = BufferLocation;
+            st.rootTables[RootParameterIndex].ptr = 0ull;
+        }
         if (!RenderDragonFrontend::Instance().IsRenderDragonPrimary()) {
             st.graphicsRootCbvs[RootParameterIndex] = BufferLocation;
         }

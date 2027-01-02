@@ -87,7 +87,7 @@ inline RevoxEmitterSpec LookupRevoxEmitter(
     if (has("sculk"))                              return { { 0.05f, 1.00f, 1.00f }, 11.0f, false };
     if (has("spawner"))                            return { { 0.85f, 0.05f, 0.80f }, 11.0f, false };
     if (has("brewing_stand"))                      return { { 0.90f, 0.40f, 0.10f }, 14.0f, true  };
-    if (has("enchanting_table"))                   return { { 0.80f, 0.40f, 0.10f },  4.0f, false };
+    if (has("enchanting_table"))                   return { { 0.80f, 0.40f, 0.10f },  4.0f, true  };
     if (has("creaking_heart"))                     return { { 1.00f, 0.60f, 0.05f }, 14.0f, false };
     if (has("eyeblossom"))                         return { { 1.00f, 0.60f, 0.05f },  5.0f, true  };
     if (has("firefly_bush"))                       return { { 1.00f, 0.88f, 0.35f },  2.0f, true  };

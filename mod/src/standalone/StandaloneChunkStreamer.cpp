@@ -1972,7 +1972,7 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         if (has("chorus_flower")) return 12u;
         if (has("dragon_egg")) return 59u;
         if (has("rail")) return 29u;
-        if (has("frog_spawn") || ((isTrueFoliageCutout || has("leaves") || has("azalea") || has("fern") || has("sapling") || has("kelp") || has("seagrass") || has("moss_carpet")) && !has("with_berries") && !has("glow_berries"))) return 1u;
+        if (has("frog_spawn") || ((isTrueFoliageCutout || has("leaves") || has("azalea") || has("fern") || has("sapling") || has("kelp") || has("seagrass") || has("moss_carpet")) && !has("with_berries") && !has("glow_berries") && !has("firefly_bush") && !has("eyeblossom"))) return 1u;
         if ((has("flower") || has("dandelion") || has("poppy") || has("orchid") || has("allium") || has("bluet") || has("tulip") || has("daisy") || has("cornflower") || has("wither_rose") || has("pink_petals") || has("sunflower") || has("lilac") || has("rose_bush") || has("peony")) && !has("with_berries") && !has("glow_berries")) return 64u;
         if (has("iron_ore")) return 40u; if (has("nether_gold_ore")) return 48u; if (has("gold_ore")) return 41u;
         if (has("copper_ore")) return 42u; if (has("redstone_ore")) return 43u; if (has("lapis_ore")) return 44u;
@@ -2528,11 +2528,13 @@ void HarvestTerrainMeshFromTessellatorSafe(const ActiveBuildAoCtx& ctx, void* te
         } else if (isPortal) {
             rough8 = 64u;
         }
-        // Decouple emis4 from metal/foliage branches; let per-texel MERS drive patterned emitters (firefly_bush, torch, lantern, bulbs, ores).
-        const bool isPartialMersEmitter = faceHasMers &&
-            (ipbr == 13u || ipbr == 14u || ipbr == 15u || ipbr == 17u || ipbr == 18u ||
-             ipbr == 19u || ipbr == 20u || ipbr == 21u || ipbr == 26u || ipbr == 54u ||
-             ipbr == 55u || ipbr == 62u);
+        // Decouple emis4 from metal/foliage branches; let per-texel MERS or shader gating drive patterned emitters
+        // (enchanting_table/sculk=11, firefly_bush/ender_chest=13, torch, lantern, bulbs, brewing_stand, campfires).
+        const bool isPatternedEmitter = (ipbr == 11u || ipbr == 13u || ipbr == 26u);
+        const bool isPartialMersEmitter = isPatternedEmitter || (faceHasMers &&
+            (ipbr == 14u || ipbr == 15u || ipbr == 17u || ipbr == 18u ||
+             ipbr == 19u || ipbr == 20u || ipbr == 21u || ipbr == 54u ||
+             ipbr == 55u || ipbr == 62u));
         if (!isWater && !isGlass) {
             if (isPortal) {
                 emis4 = 15u;
@@ -3408,13 +3410,13 @@ bool BuildSubchunkMeshFromChunks(
                         const CachedBlockInfo ni = sampleNeighborInfo(qx, qy, qz);
                         return ni.voxelClass == 4u && ni.shapeKind == 15u && ni.shapeMeta == 0u;
                     };
-                    // Keep static chest proxy inset inside Mojang's exact 0.0625..0.9375, 0..0.875 chest mesh
-                    // so unified Simple Actor G-buffer faces never self-shadow against RAY_MASK_OPAQUE!
-                    const float x0 = isAdjChest(x - 1, y, z) ? 0.0f : 0.066f;
-                    const float x1 = isAdjChest(x + 1, y, z) ? 1.0f : 0.934f;
-                    const float z0 = isAdjChest(x, y, z - 1) ? 0.0f : 0.066f;
-                    const float z1 = isAdjChest(x, y, z + 1) ? 1.0f : 0.934f;
-                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, x0, 0.004f, z0, x1, 0.870f, z1, c.matIdTop, c.matIdSide, 0u);
+                    // Keep static chest proxy well inset inside Mojang's exact 0.0625..0.9375, 0..0.875 chest mesh
+                    // so unified Simple Actor G-buffer faces & lids never self-shadow against RAY_MASK_OPAQUE!
+                    const float x0 = isAdjChest(x - 1, y, z) ? 0.0f : 0.10f;
+                    const float x1 = isAdjChest(x + 1, y, z) ? 1.0f : 0.90f;
+                    const float z0 = isAdjChest(x, y, z - 1) ? 0.0f : 0.10f;
+                    const float z1 = isAdjChest(x, y, z + 1) ? 1.0f : 0.90f;
+                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, x0, 0.02f, z0, x1, 0.80f, z1, c.matIdTop, c.matIdSide, 0u);
                 } else if (c.shapeKind == 22u) {
                     // Standalone decorated_pot (14x16x14 px body, never merges with adjacent pots or chests)
                     EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0625f, 0.0f, 0.0625f, 0.9375f, 1.0f, 0.9375f, c.matIdTop, c.matIdSide, 0u);

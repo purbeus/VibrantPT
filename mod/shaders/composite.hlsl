@@ -556,7 +556,8 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
             // Safe distance-quadratic bias for ray origins ONLY (eliminates D24_UNORM self-shadowing stripes & far acne).
             // Strictly decouple directWorld (true surface shading position, +0.014m only) from far rayOrigin bias so
             // flat ground tops viewed from Y=150+ NEVER get pushed above ground torches/lanterns (preserves dot(N, L) > 0!).
-            float bias = max(0.018, distToCam * 0.0011 + distToCam * distToCam * 0.000024);
+            bool isEntity   = (c3.a > 0.60 && c3.a < 0.88);
+            float bias = max(isEntity ? 0.030 : 0.018, distToCam * 0.0011 + distToCam * distToCam * 0.000024);
             float3 camPull = V * max(0.008, distToCam * 0.0004);
             float3 rayOrigin = relPos + geoN * bias + camPull;
             float3 shadeWorld = worldPos + geoN * 0.014;
@@ -564,7 +565,6 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
             float3 directWorld  = shadeWorld;
             // WO-020 (B4a): pre-DLSS 16x16 tangent-plane snap is OPT-IN. Default = exact continuous surface position
             // (directWorld = worldPos + geoN * 0.014) with per-pixel penumbra jitter so DLSS-RR gets continuous, uncorrelated shadow + GI radiance.
-            bool isEntity   = (c3.a > 0.60 && c3.a < 0.88);
             bool usePreSnap = ((g_CacheFlags & TEXEL_CACHE_FLAG_PRE_DLSS_SHADOW_SNAP) != 0u) && !isEntity;
             if (usePreSnap && !isFoliage && c3.a <= 0.5 && distToCam <= 72.0) {
                 float3 snapW = SnapToTexelCenter(worldPos, DominantFaceIndex(geoN), 0u);
@@ -596,6 +596,9 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
             bool isDynEntity     = (c3.a > 0.60 && c3.a < 0.88);
             bool allowEntSelfShd = ((g_CacheFlags & TEXEL_CACHE_FLAG_ENTITY_SELF_SHADOW) != 0u);
             uint entMask         = (isDynEntity && !allowEntSelfShd) ? 0u : RAY_MASK_ENTITY;
+            // Local blocklight rays exclude RAY_MASK_ENTITY on dynamic entities (matches indirect_spec.hlsl)
+            // so stacked chests/mobs under hall light strips never self-intersect their own BLAS triangles!
+            uint blockEntMask    = isDynEntity ? 0u : RAY_MASK_ENTITY;
             uint sunMask     = RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | entMask;
             uint   dimId        = uint(round(g_BiomeSkyHorizonTint.w));
             bool   isEndFlash   = (dimId == 2u) && (g_EndFlashDirAndIntensity.w > 0.005);
@@ -925,8 +928,8 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                                     break;
                                 }
                             } else if (albPeak > 0.28 && all(cVox == surfVoxel)) {
-                                if (isSolidSrc || (albPeak > 0.72 && albLuma > 0.48)) {
-                                    float  peakC        = max(ecl.radiance.r, max(ecl.radiance.g, ecl.radiance.b));
+                                float peakC = max(ecl.radiance.r, max(ecl.radiance.g, ecl.radiance.b));
+                                if (isSolidSrc || (peakC > 5.0 && albPeak > 0.72 && albLuma > 0.48)) {
                                     float3 emitTint     = (peakC > 1e-4) ? (ecl.radiance / peakC) : float3(1.0, 1.0, 1.0);
                                     float  emitStrength = isSolidSrc ? clamp(peakC * 0.40, 1.3, 4.4) : clamp(peakC * 0.62, 1.6, 8.5);
                                     emissive            = max(emissive, albedo * lerp(float3(1.0, 1.0, 1.0), emitTint, 0.45) * emitStrength);
@@ -960,8 +963,8 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                                     needSurfEmit    = false;
                                 }
                             } else if (albPeak > 0.28 && all(cVox == surfVoxel)) {
-                                if (isSolidSrc || (albPeak > 0.72 && albLuma > 0.48)) {
-                                    float  peakC        = max(cl.radiance.r, max(cl.radiance.g, cl.radiance.b));
+                                float peakC = max(cl.radiance.r, max(cl.radiance.g, cl.radiance.b));
+                                if (isSolidSrc || (peakC > 5.0 && albPeak > 0.72 && albLuma > 0.48)) {
                                     float3 emitTint     = (peakC > 1e-4) ? (cl.radiance / peakC) : float3(1.0, 1.0, 1.0);
                                     float  emitStrength = isSolidSrc ? clamp(peakC * 0.40, 1.3, 4.4) : clamp(peakC * 0.62, 1.6, 8.5);
                                     emissive            = max(emissive, albedo * lerp(float3(1.0, 1.0, 1.0), emitTint, 0.45) * emitStrength);
@@ -1097,7 +1100,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                         float3 toS  = SampleJitteredEmitterTarget(cl, directWorld, geoN, xiS) - directWorld;
                         float sDist = length(toS);
                         bool isBrightest = isTop && (bestSc[tk] >= bestSc[0] && bestSc[tk] >= bestSc[1] && bestSc[tk] >= bestSc[2] && bestSc[tk] >= bestSc[3]);
-                        float3 vis = TraceEmitterVisPT(cl, directOrigin, (sDist > 1e-4) ? (toS / sDist) : L, sDist, hasAtlas, (isBrightest && distToCam <= 24.0), entMask);
+                        float3 vis = TraceEmitterVisPT(cl, directOrigin, (sDist > 1e-4) ? (toS / sDist) : L, sDist, hasAtlas, (isBrightest && distToCam <= 24.0), blockEntMask);
                         irrad += contrib * vis;
                         if (roughness < 0.62 && max(vis.r, max(vis.g, vis.b)) > 0.01) {
                             float3 H = normalize(V + L); float ndh = saturate(dot(N, H));
@@ -1155,7 +1158,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                             float  dB   = length(toB);
                             float3 LB   = toB * rcp(max(dB, 1e-5));
                             float  b1Fade = smoothstep(64.0, 50.0, distToCam);
-                            float3 visB = TraceEmitterVisPT(clB, directOrigin, LB, dB, hasAtlas, false, entMask) * b1Fade;
+                            float3 visB = TraceEmitterVisPT(clB, directOrigin, LB, dB, hasAtlas, false, blockEntMask) * b1Fade;
                             irrad      += b1C[bi] * visB;
                             if (roughness < 0.72) {
                                 float3 HB   = normalize(LB + V);
@@ -1215,7 +1218,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     float3 xiI    = float3(NextFloat(rng), NextFloat(rng), NextFloat(rng));
                     float3 toSI   = SampleJitteredEmitterTarget(cInit, directWorld, geoN, xiI) - directWorld;
                     float  sDistI = length(toSI);
-                    float3 vInit  = TraceEmitterVisPT(cInit, directOrigin, (sDistI > 1e-4) ? (toSI / sDistI) : lInit, sDistI, hasAtlas, false, entMask);
+                    float3 vInit  = TraceEmitterVisPT(cInit, directOrigin, (sDistI > 1e-4) ? (toSI / sDistI) : lInit, sDistI, hasAtlas, false, blockEntMask);
                     initVis = max(vInit.r, max(vInit.g, vInit.b));
                 } else {
                     initVis = 1.0;
@@ -1282,7 +1285,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     float3 xiIB    = float3(NextFloat(rng), NextFloat(rng), NextFloat(rng));
                     float3 toSIB   = SampleJitteredEmitterTarget(cInitB, directWorld, geoN, xiIB) - directWorld;
                     float  sDistIB = length(toSIB);
-                    float3 vInitB  = TraceEmitterVisPT(cInitB, directOrigin, (sDistIB > 1e-4) ? (toSIB / sDistIB) : lInitB, sDistIB, hasAtlas, false, entMask);
+                    float3 vInitB  = TraceEmitterVisPT(cInitB, directOrigin, (sDistIB > 1e-4) ? (toSIB / sDistIB) : lInitB, sDistIB, hasAtlas, false, blockEntMask);
                     initVisB = max(vInitB.r, max(vInitB.g, vInitB.b));
                 } else {
                     initVisB = 1.0;
@@ -1313,7 +1316,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                     float3 xiR  = float3(NextFloat(rng), NextFloat(rng), NextFloat(rng));
                     float3 toS  = SampleJitteredEmitterTarget(l, directWorld, geoN, xiR) - directWorld;
                     float sDist = length(toS);
-                    float3 vReuse = TraceEmitterVisPT(l, directOrigin, (sDist > 1e-4) ? (toS / sDist) : L, sDist, hasAtlas, false, entMask);
+                    float3 vReuse = TraceEmitterVisPT(l, directOrigin, (sDist > 1e-4) ? (toS / sDist) : L, sDist, hasAtlas, false, blockEntMask);
                     finalVis = max(vReuse.r, max(vReuse.g, vReuse.b));
                 } else if (pickedFromReuse) {
                     finalVis = initVis;
@@ -1350,7 +1353,7 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                 float3 xiB   = float3(NextFloat(rng), NextFloat(rng), NextFloat(rng));
                 float3 toSB  = SampleJitteredEmitterTarget(lB, directWorld, geoN, xiB) - directWorld;
                 float sDistB = length(toSB);
-                float3 vB = TraceEmitterVisPT(lB, directOrigin, (sDistB > 1e-4) ? (toSB / sDistB) : LB, sDistB, hasAtlas, false, entMask);
+                float3 vB = TraceEmitterVisPT(lB, directOrigin, (sDistB > 1e-4) ? (toSB / sDistB) : LB, sDistB, hasAtlas, false, blockEntMask);
                 float visB = max(vB.r, max(vB.g, vB.b));
                 if (visB > 0.01) {
                     float  tailWB    = min(risWSumB * rcp(risTargetB), maxW);

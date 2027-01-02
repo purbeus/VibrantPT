@@ -83,8 +83,8 @@ RuntimeDiagnostics RuntimeBridge::Load(const std::wstring& modDirectory, const P
     hook.SetGlassCompositeCallback([this](ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& glassRes, ID3D12Resource* deferredHdr, ID3D12Resource* opaqueDepth, ID3D12Resource* handDepth, ID3D12Resource* fwdDepthStencil) {
         mImpl->lightingPass.DispatchGlassComposite(cmdList, glassRes, deferredHdr, opaqueDepth, handDepth, fwdDepthStencil);
     });
-    hook.SetSimpleEntityRelightCallback([this](ID3D12GraphicsCommandList* cmdList, ID3D12Resource* ldrOutputUav, ID3D12Resource* simpleColor, DXGI_FORMAT simpleColorFmt, ID3D12Resource* simpleDepth, ID3D12Resource* terrainRevZDepth, bool mojangIsReverseZ) {
-        return mImpl->lightingPass.DispatchSimpleEntityRelight(cmdList, ldrOutputUav, simpleColor, simpleColorFmt, simpleDepth, terrainRevZDepth, mojangIsReverseZ);
+    hook.SetSimpleEntityRelightCallback([this](ID3D12GraphicsCommandList* cmdList, ID3D12Resource* ldrOutputUav, ID3D12Resource* simpleColor, DXGI_FORMAT simpleColorFmt, ID3D12Resource* simpleDepth, ID3D12Resource* terrainRevZDepth, bool mojangIsReverseZ, ID3D12Resource* transRevZDepth, ID3D12Resource* transC6, ID3D12Resource* transC7) {
+        return mImpl->lightingPass.DispatchSimpleEntityRelight(cmdList, ldrOutputUav, simpleColor, simpleColorFmt, simpleDepth, terrainRevZDepth, mojangIsReverseZ, transRevZDepth, transC6, transC7);
     });
     hook.SetRayQueryCallback([this](
         ID3D12GraphicsCommandList*          cmdList,

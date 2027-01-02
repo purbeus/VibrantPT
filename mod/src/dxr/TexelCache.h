@@ -89,7 +89,10 @@ public:
         ID3D12Resource*                     top4GridBuffer,
         ID3D12Resource*                     blockAtlas,
         ID3D12Resource*                     dummyBuffer,
-        D3D12_GPU_VIRTUAL_ADDRESS           frameConstantsGpuVa
+        D3D12_GPU_VIRTUAL_ADDRESS           frameConstantsGpuVa,
+        ID3D12Resource*                     transRevZDepth = nullptr,
+        ID3D12Resource*                     transC6        = nullptr,
+        ID3D12Resource*                     transC7        = nullptr
     );
 
     [[nodiscard]] bool            IsReady() const noexcept { return mInitialized; }

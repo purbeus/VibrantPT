@@ -964,7 +964,10 @@ bool TexelCache::DispatchSimpleEntityRelight(
     ID3D12Resource*                     top4GridBuffer,
     ID3D12Resource*                     blockAtlas,
     ID3D12Resource*                     dummyBuffer,
-    D3D12_GPU_VIRTUAL_ADDRESS           frameConstantsGpuVa
+    D3D12_GPU_VIRTUAL_ADDRESS           frameConstantsGpuVa,
+    ID3D12Resource*                     transRevZDepth,
+    ID3D12Resource*                     transC6,
+    ID3D12Resource*                     transC7
 ) {
     if (!mInitialized || !mSimpleEntityRelightPSO || !mSimpleEntityRelightMsaaPSO ||
         !cmdList || !ldrOutputUav || !simpleColor || !simpleDepth || !terrainRevZDepth ||
@@ -1039,7 +1042,7 @@ bool TexelCache::DispatchSimpleEntityRelight(
     } else {
         CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(2));          // t3: 1x1 fallback => dstRevZ=false
     }
-    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(3));              // t4: unused
+    CreateTex2DSRV(mDevice.Get(), transRevZDepth ? transRevZDepth : terrainRevZDepth, DXGI_FORMAT_R32_FLOAT, cpuAt(3)); // t4: translucent Reverse-Z depth
     createMaybeMsaaSrv(simpleDepth, depthSrvFmt, isMsaa, cpuAt(4));                                 // t5: simpleDepth
     CreateRawBufSRV(mDevice.Get(), chunkVerts, cpuAt(5));
     CreateRawBufSRV(mDevice.Get(), chunkIdx, cpuAt(6));
@@ -1050,8 +1053,8 @@ bool TexelCache::DispatchSimpleEntityRelight(
     CreateStructBufSRV(mDevice.Get(), treeBuf, sizeof(abi::LightTreeNode), cpuAt(11));
     CreateStructBufSRV(mDevice.Get(), top4GridBuffer ? top4GridBuffer : dummyBuffer, sizeof(uint32_t), cpuAt(12));
     CreateTex2DSRV(mDevice.Get(), mTexelSlotTex.Get(), DXGI_FORMAT_R32_UINT, cpuAt(13));
-    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(14));
-    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(15));
+    CreateTex2DSRV(mDevice.Get(), transC6 ? transC6 : blockAtlas, transC6 ? DXGI_FORMAT_R8G8B8A8_UNORM : blockAtlas->GetDesc().Format, cpuAt(14));     // t15: mTransC6 (albedo+alpha)
+    CreateTex2DSRV(mDevice.Get(), transC7 ? transC7 : blockAtlas, transC7 ? DXGI_FORMAT_R16G16B16A16_FLOAT : blockAtlas->GetDesc().Format, cpuAt(15)); // t16: mTransC7 (normal+classId)
     CutoutAlphaAtlas::Instance().EnsureGpuBuffer(mDevice.Get(), cmdList);
     CreateStructBufSRV(mDevice.Get(), CutoutAlphaAtlas::Instance().Buffer(), sizeof(uint32_t), cpuAt(16));
     CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(17));

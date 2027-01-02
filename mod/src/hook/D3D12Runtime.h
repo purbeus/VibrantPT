@@ -67,7 +67,7 @@ public:
     void SetTranslucentCallback(TranslucentCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mTranslucentCb = std::move(cb); }
     using GlassCompositeCallback = std::function<void(ID3D12GraphicsCommandList*, const abi::VibrantPtFrameResources&, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*)>;
     void SetGlassCompositeCallback(GlassCompositeCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mGlassCompositeCb = std::move(cb); }
-    using SimpleEntityRelightCallback = std::function<bool(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, DXGI_FORMAT, ID3D12Resource*, ID3D12Resource*, bool)>;
+    using SimpleEntityRelightCallback = std::function<bool(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, DXGI_FORMAT, ID3D12Resource*, ID3D12Resource*, bool, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*)>;
     void SetSimpleEntityRelightCallback(SimpleEntityRelightCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mSimpleEntityRelightCb = std::move(cb); }
     void SetRayQueryCallback(RayQueryCallback cb) { mRayQueryCb = std::move(cb); }
     using WorldResetCallback = std::function<void()>;

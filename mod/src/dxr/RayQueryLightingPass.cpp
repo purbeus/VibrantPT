@@ -848,9 +848,9 @@ void RayQueryLightingPass::DispatchGlassComposite(ID3D12GraphicsCommandList* cmd
     mTexelCache.DispatchGlassComposite(cmdList, glassRes, deferredHdr, opaqueDepth, handDepth, *mLastAsManager, mLightTreeBuffer.Get(), mTop4GridValid ? mTop4GridBuffer.Get() : nullptr, atlas, mDummyBuffer.Get(), mLastFrameConstantsGpuVa, fwdDepthStencil);
 }
 
-bool RayQueryLightingPass::DispatchSimpleEntityRelight(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* ldrOutputUav, ID3D12Resource* simpleColor, DXGI_FORMAT simpleColorFmt, ID3D12Resource* simpleDepth, ID3D12Resource* terrainRevZDepth, bool mojangIsReverseZ) {
+bool RayQueryLightingPass::DispatchSimpleEntityRelight(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* ldrOutputUav, ID3D12Resource* simpleColor, DXGI_FORMAT simpleColorFmt, ID3D12Resource* simpleDepth, ID3D12Resource* terrainRevZDepth, bool mojangIsReverseZ, ID3D12Resource* transRevZDepth, ID3D12Resource* transC6, ID3D12Resource* transC7) {
     if (!mInitialized || !mUseTexelCache || !mTexelCache.IsReady() || mLastAsManager == nullptr || mLastFrameConstantsGpuVa == 0ull) return false;
     ID3D12Resource* atlas = mFallbackAtlas.Get();
-    return mTexelCache.DispatchSimpleEntityRelight(cmdList, ldrOutputUav, simpleColor, simpleColorFmt, simpleDepth, terrainRevZDepth, mojangIsReverseZ, *mLastAsManager, mLightTreeBuffer.Get(), mTop4GridValid ? mTop4GridBuffer.Get() : nullptr, atlas, mDummyBuffer.Get(), mLastFrameConstantsGpuVa);
+    return mTexelCache.DispatchSimpleEntityRelight(cmdList, ldrOutputUav, simpleColor, simpleColorFmt, simpleDepth, terrainRevZDepth, mojangIsReverseZ, *mLastAsManager, mLightTreeBuffer.Get(), mTop4GridValid ? mTop4GridBuffer.Get() : nullptr, atlas, mDummyBuffer.Get(), mLastFrameConstantsGpuVa, transRevZDepth, transC6, transC7);
 }
 } // namespace vibrantpt::dxr

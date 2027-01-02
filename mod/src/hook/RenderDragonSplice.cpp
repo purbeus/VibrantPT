@@ -2043,8 +2043,11 @@ bool D3D12Runtime::RecordSimplePtSplice(
             mRdOutputLdr.Get(),
             targets.simpleColor, targets.simpleColorFmt,
             targets.simpleDepth,
-            hasSimpleTrans ? sf.TransDepthD32fResource() : sf.DepthD32fResource(),
-            camSnap.IsDepthInverted()
+            sf.DepthD32fResource(),
+            camSnap.IsDepthInverted(),
+            hasSimpleTrans ? sf.TransDepthD32fResource() : nullptr,
+            hasSimpleTrans ? sf.TransC6Resource()        : nullptr,
+            hasSimpleTrans ? sf.TransC7Resource()        : nullptr
         );
 
         // Restore Mojang simpleColor & simpleDepth before CompositeFinalLdrToSimple

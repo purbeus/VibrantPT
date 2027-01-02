@@ -617,10 +617,23 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
             rt0.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
             rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
             rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            wd.CachedPSO = {};
             Microsoft::WRL::ComPtr<ID3D12PipelineState> wPso;
-            if (SUCCEEDED(device->CreateGraphicsPipelineState(&wd, IID_PPV_ARGS(&wPso))) && wPso) {
-                std::unique_lock<std::shared_mutex> wlk(mPsoMutex);
-                mSimpleWeatherPsoMap[pso] = std::move(wPso);
+            tl_CreatingSelPso = true;
+            const HRESULT whr = device->CreateGraphicsPipelineState(&wd, IID_PPV_ARGS(&wPso));
+            tl_CreatingSelPso = false;
+            if (SUCCEEDED(whr) && wPso) {
+                {
+                    std::unique_lock<std::shared_mutex> wlk(mPsoMutex);
+                    mSimpleWeatherPsoMap[pso] = std::move(wPso);
+                }
+                static std::atomic<uint32_t> sWLog{ 0u };
+                if (sWLog.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+                    char wbuf[192]{};
+                    std::snprintf(wbuf, sizeof(wbuf), "[RD_WEATHER_PSO] Created companion 1x D24S8 weather PSO orig=%p hr=0x%08X",
+                        static_cast<void*>(pso), static_cast<unsigned>(whr));
+                    D3D12Runtime::LogCalibrationLine(wbuf);
+                }
             }
         }
     } else if (desc->NumRenderTargets == 1u && desc->DSVFormat != DXGI_FORMAT_UNKNOWN &&
