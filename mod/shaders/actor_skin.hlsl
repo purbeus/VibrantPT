@@ -97,49 +97,6 @@ float3 LoadPosSafe(uint vBase) {
     }
 }
 
-float3 LoadNormSafe(uint vBase) {
-    uint off = vBase + g_NormOffset;
-    if (g_NormFmt == 0u) {
-        // R8G8B8A8_SNORM
-        uint aligned = off & ~3u;
-        if (aligned + 4u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        uint w = g_VertexBuf.Load(aligned);
-        int x = (int(w << 24u)) >> 24;
-        int y = (int(w << 16u)) >> 24;
-        int z = (int(w <<  8u)) >> 24;
-        return float3(x, y, z) * (1.0 / 127.0);
-    } else if (g_NormFmt == 1u) {
-        // R32G32B32_FLOAT
-        if (off + 12u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        return asfloat(g_VertexBuf.Load3(off));
-    } else if (g_NormFmt == 2u) {
-        // R16G16B16A16_SNORM
-        if (off + 8u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        uint2 raw = g_VertexBuf.Load2(off);
-        int x = (int(raw.x << 16u)) >> 16;
-        int y = (int(raw.x)) >> 16;
-        int z = (int(raw.y << 16u)) >> 16;
-        return float3(x, y, z) * (1.0 / 32767.0);
-    } else if (g_NormFmt == 3u) {
-        // R16G16B16A16_FLOAT
-        if (off + 8u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        uint2 raw = g_VertexBuf.Load2(off);
-        return float3(f16tof32(raw.x & 0xFFFFu), f16tof32(raw.x >> 16u), f16tof32(raw.y & 0xFFFFu));
-    } else if (g_NormFmt == 4u) {
-        // R8G8B8A8_UNORM (encoded as [0..1] -> [-1..1])
-        uint aligned = off & ~3u;
-        if (aligned + 4u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        uint w = g_VertexBuf.Load(aligned);
-        return float3(float(w & 0xFFu), float((w >> 8u) & 0xFFu), float((w >> 16u) & 0xFFu)) * (2.0 / 255.0) - 1.0;
-    } else {
-        // R10G10B10A2_UNORM (encoded as [0..1] -> [-1..1])
-        uint aligned = off & ~3u;
-        if (aligned + 4u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        uint w = g_VertexBuf.Load(aligned);
-        return float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u)) * (2.0 / 1023.0) - 1.0;
-    }
-}
-
 float2 LoadUvSafe(uint vBase) {
     uint off = vBase + g_UvOffset;
     if (g_UvFmt == 0u) {
@@ -236,7 +193,6 @@ void CSActorSkin(uint3 dtid : SV_DispatchThreadID) {
         }
     }
 
-    bool hasNorm    = (g_AttrFlags & 1u) != 0u;
     bool hasUv      = (g_AttrFlags & 2u) != 0u;
     bool hasColor   = (g_AttrFlags & 4u) != 0u;
     bool writeGbuf  = (g_AttrFlags & 8u) != 0u;
@@ -252,7 +208,6 @@ void CSActorSkin(uint3 dtid : SV_DispatchThreadID) {
     }
 
     float3 outP[3];
-    float3 outN[3];
     float2 outUv[3];
     uint   outCol[3];
     bool   valid = true;
@@ -266,13 +221,7 @@ void CSActorSkin(uint3 dtid : SV_DispatchThreadID) {
             valid = false;
         }
 
-        float3 localN = (writeGbuf && hasNorm) ? LoadNormSafe(vOff) : float3(0.0, 0.0, 0.0);
-        if (any(isnan(localN)) || any(isinf(localN))) {
-            localN = float3(0.0, 0.0, 0.0);
-        }
-
-        float4 skinned  = float4(localPos, 1.0);
-        float3 skinnedN = localN;
+        float4 skinned = float4(localPos, 1.0);
         if (g_HasBone != 0u) {
             uint boneIdx = LoadBoneSafe(vOff);
             uint bReg    = g_BonesRegOff + boneIdx * 4u;
@@ -288,16 +237,11 @@ void CSActorSkin(uint3 dtid : SV_DispatchThreadID) {
                 valid = false;
             }
             skinned = MulColMajor(bc0, bc1, bc2, bc3, skinned);
-            if (writeGbuf) {
-                skinnedN = bc0.xyz * localN.x + bc1.xyz * localN.y + bc2.xyz * localN.z;
-            }
         }
 
         float3 relPos;
-        float3 worldN;
         if (g_IsInstanced != 0u) {
             relPos = float3(dot(instRow0, skinned), dot(instRow1, skinned), dot(instRow2, skinned));
-            worldN = float3(dot(instRow0.xyz, skinnedN), dot(instRow1.xyz, skinnedN), dot(instRow2.xyz, skinnedN));
         } else {
             uint   mReg  = min(g_ModelRegOff, 92u);
             float4 mc0   = g_Regs[mReg + 0u];
@@ -312,14 +256,12 @@ void CSActorSkin(uint3 dtid : SV_DispatchThreadID) {
             }
             float4 wp = MulColMajor(mc0, mc1, mc2, mc3, skinned);
             relPos = wp.xyz;
-            worldN = mc0.xyz * skinnedN.x + mc1.xyz * skinnedN.y + mc2.xyz * skinnedN.z;
         }
 
         if (any(isnan(relPos)) || any(isinf(relPos)) || any(abs(relPos) > 128.0)) {
             valid = false;
         }
         outP[k] = relPos;
-        outN[k] = worldN;
 
         if (writeGbuf) {
             float2 uv = hasUv ? LoadUvSafe(vOff) : float2(0.0, 0.0);
@@ -364,9 +306,10 @@ void CSActorSkin(uint3 dtid : SV_DispatchThreadID) {
 
         [unroll]
         for (uint k = 0u; k < 3u; ++k) {
-            float3 n = outN[k];
-            float  nLenSq = dot(n, n);
-            n = (nLenSq > 1e-6) ? (n * rsqrt(nLenSq)) : faceN;
+            // Minecraft entities (chests, hanging signs, shulkers, mobs) are flat-shaded cubes;
+            // always use exact skinned world-space geometric normal faceN (eliminates dot(N,V)==0
+            // diagonal shadow sweeps from non-orthonormal bone/v1.w normal transforms!).
+            float3 n = faceN;
             float3 prevP = valid ? (outP[k] + camDelta) : float3(0.0, 0.0, 0.0);
 
             uint vByte = ((g_GbufTriOffset + tid) * 3u + k) * 64u;

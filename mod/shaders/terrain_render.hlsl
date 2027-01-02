@@ -782,6 +782,7 @@ struct VSActorOut {
     float2               uv0          : TEXCOORD4;
     nointerpolation uint packedPbr    : TEXCOORD5;
     nointerpolation uint blockOrEntId : TEXCOORD6;
+    float3               currRelPos   : TEXCOORD7;
 };
 
 VSActorOut VSActorGBuffer(uint vertexId : SV_VertexID) {
@@ -808,6 +809,7 @@ VSActorOut VSActorGBuffer(uint vertexId : SV_VertexID) {
     o.uv0          = v.uv0;
     o.packedPbr    = v.packedPbr;
     o.blockOrEntId = v.blockOrEntId;
+    o.currRelPos   = v.currPosRel;
     return o;
 }
 
@@ -826,6 +828,11 @@ GBufferOut PSActorGBuffer(VSActorOut inp) {
     float3 worldN  = (anLenSq > 1e-6f && !any(isnan(inp.worldNormal)) && !any(isinf(inp.worldNormal)))
         ? (inp.worldNormal * rsqrt(anLenSq))
         : float3(0.0f, 1.0f, 0.0f);
+    // Guarantee outward camera-facing world normals in colortex3 (DLSS-RR guide) & semanticMat even on
+    // mirrored/negative-scale Minecraft entity bones (chests, hanging signs, capes, double-sided quads).
+    if (dot(worldN, -inp.currRelPos) < 0.0f) {
+        worldN = -worldN;
+    }
 
     float roughness  = clamp(float(inp.packedPbr & 0xFFu) * (1.0f / 255.0f), 0.04f, 1.0f);
     float metalness  = float((inp.packedPbr >> 8u) & 0xFFu) * (1.0f / 255.0f);

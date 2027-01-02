@@ -140,8 +140,7 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     static const std::unordered_set<std::string> kUiKeepSet = {
         "UIBase.material.bin", "UIBlit.material.bin", "UIFill.material.bin",
         "UIGlint.material.bin", "UISprite.material.bin", "UIText.material.bin",
-        "ImGui.material.bin", "GamefaceTexturesWithColorMix.material.bin",
-        "BeaconBeam.material.bin"
+        "ImGui.material.bin", "GamefaceTexturesWithColorMix.material.bin"
     };
     static const std::unordered_set<std::string> kActorPrepassSet = {
         "ActorPrepass.material.bin", "ActorBannerPrepass.material.bin",
@@ -157,12 +156,8 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     };
     std::unordered_set<std::string> skipCand, keepUsed, actorCand, nonActorUsed, waterCand, nonWaterUsed, selCand, nonSelUsed;
     std::unordered_set<std::string> simpleChunkCand, nonSimpleChunkUsed;
-    std::unordered_set<std::string> simpleActStdCand, nonSimpleActStdUsed;
-    std::unordered_set<std::string> simpleActTintCand, nonSimpleActTintUsed;
-    std::unordered_set<std::string> simpleActGlintCand, nonSimpleActGlintUsed;
-    std::unordered_set<std::string> simpleActMultiCand, nonSimpleActMultiUsed;
-    std::unordered_set<std::string> simpleActBaseCand, nonSimpleActBaseUsed;
-    std::unordered_set<std::string> simpleEntCand, nonSimpleEntUsed;
+    std::unordered_set<std::string> simpleActStdCand, simpleActTintCand, simpleActGlintCand, simpleActMultiCand;
+    std::unordered_set<std::string> simpleActBaseCand, simpleEntCand, nonSimpleActFamilyUsed;
     std::unordered_set<std::string> simpleWeatherCand, nonSimpleWeatherUsed;
     std::unordered_set<std::string> csSkipCand, csSkipVolCand, csNeutVolCand, csNeutExpCand, csKeepUsed;
     for (const auto& ent : std::filesystem::directory_iterator(matDir, ec)) {
@@ -238,12 +233,16 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                         if (isWater) waterCand.insert(d); else nonWaterUsed.insert(d);
                         if (isSelMat) selCand.insert(d); else nonSelUsed.insert(d);
                         if (isSimpleChunk) simpleChunkCand.insert(d); else nonSimpleChunkUsed.insert(d);
-                        if (isSimpleActStd) simpleActStdCand.insert(d); else nonSimpleActStdUsed.insert(d);
-                        if (isSimpleActTint) simpleActTintCand.insert(d); else nonSimpleActTintUsed.insert(d);
-                        if (isSimpleActGlint) simpleActGlintCand.insert(d); else nonSimpleActGlintUsed.insert(d);
-                        if (isSimpleActMulti) simpleActMultiCand.insert(d); else nonSimpleActMultiUsed.insert(d);
-                        if (isSimpleActBase) simpleActBaseCand.insert(d); else nonSimpleActBaseUsed.insert(d);
-                        if (isSimpleEnt) simpleEntCand.insert(d); else nonSimpleEntUsed.insert(d);
+                        if (isSimpleActStd)   simpleActStdCand.insert(d);
+                        if (isSimpleActTint)  simpleActTintCand.insert(d);
+                        if (isSimpleActGlint) simpleActGlintCand.insert(d);
+                        if (isSimpleActMulti) simpleActMultiCand.insert(d);
+                        if (isSimpleActBase)  simpleActBaseCand.insert(d);
+                        if (isSimpleEnt)      simpleEntCand.insert(d);
+                        if (!isSimpleActStd && !isSimpleActTint && !isSimpleActGlint &&
+                            !isSimpleActMulti && !isSimpleActBase && !isSimpleEnt) {
+                            nonSimpleActFamilyUsed.insert(d);
+                        }
                         if (isSimpleWeather) simpleWeatherCand.insert(d); else nonSimpleWeatherUsed.insert(d);
                         if (isActor) actorCand.insert(std::move(d)); else if (!isActorPartner) nonActorUsed.insert(std::move(d));
                     }
@@ -257,24 +256,41 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     for (const auto& d : waterCand)     { if (nonWaterUsed.find(d) == nonWaterUsed.end()) g_WaterPrepassDigests.insert(d); }
     for (const auto& d : selCand)       { if (nonSelUsed.find(d) == nonSelUsed.end()) g_SelOutlineDigests.insert(d); }
     for (const auto& d : simpleChunkCand) { if (nonSimpleChunkUsed.find(d) == nonSimpleChunkUsed.end()) g_SimpleTerrainChunkDigests.insert(d); }
-    for (const auto& d : simpleActStdCand)   { if (nonSimpleActStdUsed.find(d) == nonSimpleActStdUsed.end())     g_SimpleActorStdDigests.insert(d); }
-    for (const auto& d : simpleActTintCand)  { if (nonSimpleActTintUsed.find(d) == nonSimpleActTintUsed.end())   g_SimpleActorTintDigests.insert(d); }
-    for (const auto& d : simpleActGlintCand) { if (nonSimpleActGlintUsed.find(d) == nonSimpleActGlintUsed.end()) g_SimpleActorGlintDigests.insert(d); }
-    for (const auto& d : simpleActMultiCand) { if (nonSimpleActMultiUsed.find(d) == nonSimpleActMultiUsed.end()) g_SimpleActorMultiDigests.insert(d); }
-    for (const auto& d : simpleActBaseCand)  { if (nonSimpleActBaseUsed.find(d) == nonSimpleActBaseUsed.end())   g_SimpleActorBaseDigests.insert(d); }
-    for (const auto& d : simpleEntCand)     { if (nonSimpleEntUsed.find(d) == nonSimpleEntUsed.end())         g_SimpleEntityDigests.insert(d); }
-    for (const auto& d : simpleWeatherCand) { if (nonSimpleWeatherUsed.find(d) == nonSimpleWeatherUsed.end()) g_SimpleWeatherDigests.insert(d); }
+    // Filter Simple Actor/Entity family against non-actor materials ONLY (Actor, ActorTint, and ActorMultiTexture
+    // share all 16 VS digests; per-file exclusion previously cancelled them out!). PS-unique digests disambiguate
+    // Multi (banners/patterns/3-tex -> BLAS only), Glint (kind=3), and Tint (kind=2) over shared Actor VS (kind=0).
+    for (const auto& d : simpleActStdCand)   { if (nonSimpleActFamilyUsed.find(d) == nonSimpleActFamilyUsed.end()) g_SimpleActorStdDigests.insert(d); }
+    for (const auto& d : simpleActTintCand)  {
+        if (nonSimpleActFamilyUsed.find(d) == nonSimpleActFamilyUsed.end() &&
+            simpleActStdCand.find(d) == simpleActStdCand.end()) {
+            g_SimpleActorTintDigests.insert(d);
+        }
+    }
+    for (const auto& d : simpleActGlintCand) { if (nonSimpleActFamilyUsed.find(d) == nonSimpleActFamilyUsed.end()) g_SimpleActorGlintDigests.insert(d); }
+    for (const auto& d : simpleActMultiCand) {
+        if (nonSimpleActFamilyUsed.find(d) == nonSimpleActFamilyUsed.end() &&
+            simpleActStdCand.find(d) == simpleActStdCand.end() &&
+            simpleActTintCand.find(d) == simpleActTintCand.end() &&
+            simpleActGlintCand.find(d) == simpleActGlintCand.end()) {
+            g_SimpleActorMultiDigests.insert(d);
+        }
+    }
+    for (const auto& d : simpleActBaseCand)  { if (nonSimpleActFamilyUsed.find(d) == nonSimpleActFamilyUsed.end()) g_SimpleActorBaseDigests.insert(d); }
+    for (const auto& d : simpleEntCand)      { if (nonSimpleActFamilyUsed.find(d) == nonSimpleActFamilyUsed.end()) g_SimpleEntityDigests.insert(d); }
+    for (const auto& d : simpleWeatherCand)  { if (nonSimpleWeatherUsed.find(d) == nonSimpleWeatherUsed.end()) g_SimpleWeatherDigests.insert(d); }
     for (const auto& d : csSkipCand)    { if (csKeepUsed.find(d) == csKeepUsed.end()) g_SkipComputeDigests.insert(d); }
     for (const auto& d : csSkipVolCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_SkipVolComputeDigests.insert(d); }
     for (const auto& d : csNeutVolCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_NeutralVolumeDigests.insert(d); }
     for (const auto& d : csNeutExpCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_NeutralExposureDigests.insert(d); }
-    char mdbuf[256]{};
+    char mdbuf[288]{};
     std::snprintf(mdbuf, sizeof(mdbuf),
-        "[RD_PSO_DIGESTS] matDir=\"%s\" actor=%zu simpleActor=%zu(%zu/%zu/%zu) sel=%zu simpleChunk=%zu vol=%zu exp=%zu",
+        "[RD_PSO_DIGESTS] matDir=\"%s\" actor=%zu simpleActor=%zu(std=%zu/tint=%zu/glint=%zu/multi=%zu/base=%zu/ent=%zu) sel=%zu simpleChunk=%zu vol=%zu exp=%zu",
         matDir.string().c_str(),
         g_ActorPrepassDigests.size(),
-        g_SimpleActorStdDigests.size() + g_SimpleActorBaseDigests.size() + g_SimpleEntityDigests.size(),
-        g_SimpleActorStdDigests.size(), g_SimpleActorBaseDigests.size(), g_SimpleEntityDigests.size(),
+        g_SimpleActorStdDigests.size() + g_SimpleActorTintDigests.size() + g_SimpleActorGlintDigests.size() +
+            g_SimpleActorMultiDigests.size() + g_SimpleActorBaseDigests.size() + g_SimpleEntityDigests.size(),
+        g_SimpleActorStdDigests.size(), g_SimpleActorTintDigests.size(), g_SimpleActorGlintDigests.size(),
+        g_SimpleActorMultiDigests.size(), g_SimpleActorBaseDigests.size(), g_SimpleEntityDigests.size(),
         g_SelOutlineDigests.size(), g_SimpleTerrainChunkDigests.size(),
         g_NeutralVolumeDigests.size(), g_NeutralExposureDigests.size());
     D3D12Runtime::LogInfoLine(mdbuf);
@@ -323,10 +339,11 @@ bool ClassifySimpleActorVsShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SH
     if (vs.pShaderBytecode == nullptr || vs.BytecodeLength < 32u) return false;
     const std::string vh = ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength);
     const std::string ph = (ps.pShaderBytecode != nullptr && ps.BytecodeLength >= 32u) ? ExtractDxbcHex16(ps.pShaderBytecode, ps.BytecodeLength) : std::string{};
-    if (g_SimpleActorTintDigests.count(vh) > 0u || (!ph.empty() && g_SimpleActorTintDigests.count(ph) > 0u))   { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  outMatKind = 2u; return true; }
+    // PS-unique disambiguation first (banners/patterns/multi-texture -> BLAS only; Glint/Tint -> unified with cb1+t1)
+    if (g_SimpleActorMultiDigests.count(vh) > 0u || (!ph.empty() && g_SimpleActorMultiDigests.count(ph) > 0u)) { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = false; outMatKind = 0u; return true; }
     if (g_SimpleActorGlintDigests.count(vh) > 0u || (!ph.empty() && g_SimpleActorGlintDigests.count(ph) > 0u)) { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  outMatKind = 3u; return true; }
-    if (g_SimpleActorStdDigests.count(vh) > 0u)   { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  outMatKind = 0u; return true; }
-    if (g_SimpleActorMultiDigests.count(vh) > 0u) { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = false; outMatKind = 0u; return true; }
+    if (g_SimpleActorTintDigests.count(vh) > 0u  || (!ph.empty() && g_SimpleActorTintDigests.count(ph) > 0u))  { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  outMatKind = 2u; return true; }
+    if (g_SimpleActorStdDigests.count(vh) > 0u   || (!ph.empty() && g_SimpleActorStdDigests.count(ph) > 0u))   { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  outMatKind = 0u; return true; }
     if (g_SimpleActorBaseDigests.count(vh) > 0u)  { outModelReg = 8u;  outBonesReg = 24u; outAllowUnifiedGbuf = true;  outMatKind = 0u; return true; }
     if (g_SimpleEntityDigests.count(vh) > 0u)     { outModelReg = 2u;  outBonesReg = 22u; outAllowUnifiedGbuf = true;  outMatKind = 1u; return true; }
     return false;

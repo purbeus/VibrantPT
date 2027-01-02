@@ -104,8 +104,8 @@ struct ActorBlasResult {
 /// and builds a single per-frame PREFER_FAST_BUILD dynamic entity BLAS.
 class ActorGeometryCapture {
 public:
-    static constexpr uint32_t kMaxActorDraws        = 1024u;
-    static constexpr uint32_t kMaxActorDrawsPerList = 512u;
+    static constexpr uint32_t kMaxActorDraws        = 2048u;
+    static constexpr uint32_t kMaxActorDrawsPerList = 1024u;
     static constexpr uint32_t kMaxActorTris         = 196608u;
     static constexpr uint32_t kMaxGbufActorTris     = 98304u;
 

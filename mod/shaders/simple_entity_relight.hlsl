@@ -286,11 +286,12 @@ void RelightSimpleEntityPixel(
         }
     }
 
-    // Preserve self-emissive Mojang forward pixels (beacon beams, ender-chest particles, translucent additive particles)
+    // Preserve self-emissive Mojang forward pixels (beacon beam cores & halos, ender-chest particles, translucent additive particles)
     float maxC = max(rawEnt.r, max(rawEnt.g, rawEnt.b));
     float minC = min(rawEnt.r, min(rawEnt.g, rawEnt.b));
     float alpha = saturate(rawEnt.a);
-    bool isSelfEmissiveFwd = (alpha < 0.92) || (maxC > 0.85 && (maxC - minC) > 0.35 && alpha < 0.98);
+    bool isSkyBeaconCore   = (revZ <= 1e-7) && (distToCam > 4.0) && (maxC > 0.88) && (minC > 0.82 || (maxC - minC) > 0.30);
+    bool isSelfEmissiveFwd = (alpha < 0.92) || isSkyBeaconCore || (maxC > 0.85 && (maxC - minC) > 0.35 && alpha < 0.98);
 
     float3 srgb;
     if (isSelfEmissiveFwd) {

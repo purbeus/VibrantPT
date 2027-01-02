@@ -242,7 +242,7 @@ private:
     std::unordered_map<ID3D12GraphicsCommandList*, std::vector<CapturedWeatherDraw>> mWeatherDrawsByList;
 
     // Actor G-Buffer PSO + per-slot upload vertex buffers + per-batch texture SRV heap
-    static constexpr uint32_t kMaxActorTexBatches = 1024u;
+    static constexpr uint32_t kMaxActorTexBatches = 2048u;
     Microsoft::WRL::ComPtr<ID3D12RootSignature>  mActorRootSig;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>  mActorPso;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mActorTexSrvHeap; // kFrameSlots * kMaxActorTexBatches
