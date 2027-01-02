@@ -402,7 +402,8 @@ void RayQueryLightingPass::Dispatch(
         // 16K bitonic sort + 8-pass/131K-ray Top4Grid NEVER double-spike 1% lows on the same frame!
         // Player block/torch edits (urgentEdit), camera cell crossings, and first frame remain instant (0-frame lag).
         const bool     urgentGrid   = urgentEdit || camCellMoved || !mTop4GridValid;
-        const bool     bgGridDirty  = (emGen != mLastGridEmissiveGen) || (tlasGeoGen != mLastGridTlasGeoGen);
+        // Lossless concentric LightGrid insertion does not ray-prune against TLAS, so only emitter/camera changes dirty the grid.
+        const bool     bgGridDirty  = (emGen != mLastGridEmissiveGen);
         const bool     needGrid     = urgentGrid || (bgGridDirty && gridCooldownOk && !needTree);
         uint32_t sortedCount        = abi::kEmitterSortCapacity;
 
@@ -845,5 +846,11 @@ void RayQueryLightingPass::DispatchGlassComposite(ID3D12GraphicsCommandList* cmd
     if (!mInitialized || !mUseTexelCache || !mTexelCache.IsReady() || mLastAsManager == nullptr || mLastFrameConstantsGpuVa == 0ull) return;
     ID3D12Resource* atlas = mBlockAtlasOverride ? mBlockAtlasOverride : mFallbackAtlas.Get();
     mTexelCache.DispatchGlassComposite(cmdList, glassRes, deferredHdr, opaqueDepth, handDepth, *mLastAsManager, mLightTreeBuffer.Get(), mTop4GridValid ? mTop4GridBuffer.Get() : nullptr, atlas, mDummyBuffer.Get(), mLastFrameConstantsGpuVa, fwdDepthStencil);
+}
+
+bool RayQueryLightingPass::DispatchSimpleEntityRelight(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* ldrOutputUav, ID3D12Resource* simpleColor, DXGI_FORMAT simpleColorFmt, ID3D12Resource* simpleDepth, ID3D12Resource* terrainRevZDepth, bool mojangIsReverseZ) {
+    if (!mInitialized || !mUseTexelCache || !mTexelCache.IsReady() || mLastAsManager == nullptr || mLastFrameConstantsGpuVa == 0ull) return false;
+    ID3D12Resource* atlas = mFallbackAtlas.Get();
+    return mTexelCache.DispatchSimpleEntityRelight(cmdList, ldrOutputUav, simpleColor, simpleColorFmt, simpleDepth, terrainRevZDepth, mojangIsReverseZ, *mLastAsManager, mLightTreeBuffer.Get(), mTop4GridValid ? mTop4GridBuffer.Get() : nullptr, atlas, mDummyBuffer.Get(), mLastFrameConstantsGpuVa);
 }
 } // namespace vibrantpt::dxr

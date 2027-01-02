@@ -31,9 +31,13 @@ struct alignas(4) TerrainQuad {
     uint32_t packedNormFlags = 0u; // [0..7]=nx, [8..15]=ny, [16..23]=nz (snorm8), [24..31]=tquadFlags8
     uint32_t packedTilePbr   = 0u; // [0..15]=tileId16, [16..23]=rough8, [24..27]=emissive4, [28..31]=metal4
     uint32_t packedTintSss   = 0u; // [0..23]=tintRgb24 (0x00RRGGBB), [24..27]=sss4, [28..31]=skyLight4
-    uint32_t packedSemantic  = 0u; // [0..15]=blockId16, [16..23]=ipbrClass8, [24..31]=reserved
+    uint32_t packedSemantic  = 0u; // [0..15]=blockId16, [16..23]=ipbrClass8, [24..31]=extraFlags8
+    uint32_t uv0             = 0u; // Track 1: lo16=u0, hi16=v0 (UNORM16 live atlas.terrain UV)
+    uint32_t uv1             = 0u; // Track 1: lo16=u1, hi16=v1
+    uint32_t uv2             = 0u; // Track 1: lo16=u2, hi16=v2
+    uint32_t uv3             = 0u; // Track 1: lo16=u3, hi16=v3
 };
-static_assert(sizeof(TerrainQuad) == 40u, "TerrainQuad must be 40 bytes (matches terrain_render.hlsl)");
+static_assert(sizeof(TerrainQuad) == 56u, "TerrainQuad must be 56 bytes (matches terrain_render.hlsl)");
 
 /// 32-byte per-subchunk descriptor consumed by CSCullChunks and VSTerrain.
 struct alignas(16) SubchunkGpuDesc {
@@ -75,6 +79,31 @@ inline constexpr uint32_t kTerrainQuadExtraLanternCap  = 1u << 3; // Exact lante
 inline constexpr uint32_t kTerrainQuadExtraTorchFlame  = 1u << 4; // Exact torch_on.png flame head emissive gating (y >= 0.48)
 inline constexpr uint32_t kTerrainQuadExtraGlassClear  = 1u << 5; // Clear colorless glass (no tint, crisp specular reflection)
 inline constexpr uint32_t kTerrainQuadExtraChainUv     = 1u << 6; // Exact chain1.png/chain2.png 3x16 strip UV (x=0..3/16, y=0..1)
+inline constexpr uint32_t kTerrainQuadExtraModelUv     = 1u << 7; // Extended 5-bit packed-texture UV profile in bits [2..6]
+
+inline constexpr uint8_t  kModelUvLightningRod         = 1u;      // lightning_rod.png: bulb(0..3,0..3) + shaft(0..1,4..15)
+inline constexpr uint8_t  kModelUvEndRod               = 2u;      // end_rod.png: glowing rod(0..1,0..14)
+inline constexpr uint8_t  kModelUvEndRodBase           = 3u;      // end_rod.png: non-emissive purpur base(2..5,2..5)
+inline constexpr uint8_t  kModelUvCampfireLog          = 4u;      // campfire_log.png: bark(0..15,0..3), end(0..3,4..7), ash(0..15,8..15)
+inline constexpr uint8_t  kModelUvFlowerPot            = 5u;      // flower_pot.png: side(5..10,10..15), rim(5..10,5..10) + dirt fill
+inline constexpr uint8_t  kModelUvTorchLit             = 6u;      // torch_on/soul/copper/redstone_on: stick(7..8,6..15) + flame top
+inline constexpr uint8_t  kModelUvTorchUnlit           = 7u;      // redstone_torch_off/lever: stick(7..8,6..15), non-emissive
+inline constexpr uint8_t  kModelUvTopLeftHalf          = 8u;      // bell_side/top/bottom: top-left 8x8 quadrant (0..7,0..7)
+inline constexpr uint8_t  kModelUvCandleLit            = 9u;      // candle: 2x6 body + glowing top wick
+inline constexpr uint8_t  kModelUvCandleUnlit          = 10u;     // candle: 2x6 body, unlit
+inline constexpr uint8_t  kModelUvLiveAtlas            = 31u;     // Track 1: exact Mojang Tessellator 4-corner live atlas.terrain UVs
+
+[[nodiscard]] inline uint32_t PackQuadUv16(float u, float v) noexcept {
+    const float cu = (u <= 0.0f) ? 0.0f : ((u >= 1.0f) ? 1.0f : u);
+    const float cv = (v <= 0.0f) ? 0.0f : ((v >= 1.0f) ? 1.0f : v);
+    const uint32_t iu = static_cast<uint32_t>(cu * 65535.0f + 0.5f) & 0xFFFFu;
+    const uint32_t iv = static_cast<uint32_t>(cv * 65535.0f + 0.5f) & 0xFFFFu;
+    return iu | (iv << 16u);
+}
+
+[[nodiscard]] inline constexpr uint8_t MakeModelUvExtraFlags(uint8_t profileId) noexcept {
+    return static_cast<uint8_t>(kTerrainQuadExtraModelUv | ((profileId & 0x1Fu) << 2u));
+}
 
 /// Helper to pack an exact 4-corner quad into a 40-byte TerrainQuad.
 [[nodiscard]] inline TerrainQuad PackExactTerrainQuad(
@@ -93,7 +122,11 @@ inline constexpr uint32_t kTerrainQuadExtraChainUv     = 1u << 6; // Exact chain
     uint8_t     skyLight4,
     uint16_t    blockId16,
     uint8_t     ipbrClass8,
-    uint8_t     extraFlags8 = 0u
+    uint8_t     extraFlags8 = 0u,
+    uint32_t    uv0         = 0u,
+    uint32_t    uv1         = 0u,
+    uint32_t    uv2         = 0u,
+    uint32_t    uv3         = 0u
 ) noexcept {
     TerrainQuad q{};
     q.p0xy            = static_cast<uint32_t>(EncodeQuadPos16(p0[0])) | (static_cast<uint32_t>(EncodeQuadPos16(p0[1])) << 16u);
@@ -113,6 +146,7 @@ inline constexpr uint32_t kTerrainQuadExtraChainUv     = 1u << 6; // Exact chain
     q.packedSemantic  = static_cast<uint32_t>(blockId16) |
                         (static_cast<uint32_t>(ipbrClass8) << 16u) |
                         (static_cast<uint32_t>(extraFlags8) << 24u);
+    q.uv0 = uv0; q.uv1 = uv1; q.uv2 = uv2; q.uv3 = uv3;
     return q;
 }
 
@@ -224,6 +258,18 @@ public:
         const camera::JitterSample&         jitter,
         const TerrainAtlasCapture&          atlasCapture,
         uint32_t                            frameIndex,
+        uint32_t                            frameSlot,
+        bool                                opaqueOnly = false
+    ) noexcept;
+
+    /// Second ExecuteIndirect pass reusing CullAndRender's indirect buffer to rasterize
+    /// water, glass, ice, slime/honey, and portals into native-res c6/c7 + Reverse-Z transDepth.
+    bool RenderTranslucent(
+        ID3D12GraphicsCommandList*          cmdList,
+        const D3D12_CPU_DESCRIPTOR_HANDLE   rtvHandles[2],
+        D3D12_CPU_DESCRIPTOR_HANDLE         dsvHandle,
+        uint32_t                            width,
+        uint32_t                            height,
         uint32_t                            frameSlot
     ) noexcept;
 
@@ -282,6 +328,9 @@ public:
     [[nodiscard]] bool IsInitialized() const noexcept { return mInitialized; }
     [[nodiscard]] bool ArePipelinesReady() const noexcept {
         return mCullPso != nullptr && mHiZPso != nullptr && mTerrainPso != nullptr && mDepthBlitPso != nullptr;
+    }
+    [[nodiscard]] bool HasTranslucentPipeline() const noexcept {
+        return mTerrainOpaquePso != nullptr && mTerrainTransPso != nullptr;
     }
     [[nodiscard]] TerrainGpuStats Stats() const noexcept;
     [[nodiscard]] ID3D12Resource* QuadArenaResource() const noexcept { return mQuadArenaBuf.Get(); }
@@ -414,6 +463,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState>    mHiZPso;
     Microsoft::WRL::ComPtr<ID3D12RootSignature>    mTerrainRootSig;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>    mTerrainPso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>    mTerrainOpaquePso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>    mTerrainTransPso;
     Microsoft::WRL::ComPtr<ID3D12RootSignature>    mDepthBlitRootSig;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>    mDepthBlitPso;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> mCommandSignature;
@@ -432,7 +483,8 @@ private:
     uint8_t*                                       mMappedFrameCb = nullptr;
 
     D3D12_RESOURCE_STATES mIndirectArgsState  = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-    D3D12_RESOURCE_STATES mIndirectCountState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    D3D12_RESOURCE_STATES mIndirectCountState  = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    uint32_t              mLastActiveHighWater = 0u;
 
     // Ping-pong Hi-Z R32_FLOAT mip pyramid
     Microsoft::WRL::ComPtr<ID3D12Resource>         mHiZTex[2];
@@ -451,6 +503,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource>         mBlockAlbedoArray;
     Microsoft::WRL::ComPtr<ID3D12Resource>         mBlockMersArray;
     Microsoft::WRL::ComPtr<ID3D12Resource>         mDummyBlockArray;
+    Microsoft::WRL::ComPtr<ID3D12Resource>         mBoundLiveAtlas[kFrameSlots];
     uint32_t                                       mBlockTileCount          = 0u;
     uint32_t                                       mBlockAtlasRows          = 0u;
     uint32_t                                       mUploadedBlockAtlasEpoch = 0u;

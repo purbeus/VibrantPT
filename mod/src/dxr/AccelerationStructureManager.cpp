@@ -165,7 +165,7 @@ bool AccelerationStructureManager::Initialize(ID3D12Device* device, const BlasBu
     interop::InteropHost::Instance().SetVramTier(isLowVram ? 1u : 0u);
     const uint32_t vertPoolBytes  = isLowVram ? (64u * 1024u * 1024u)  : (224u * 1024u * 1024u);
     const uint32_t idxPoolBytes   = isLowVram ? (32u * 1024u * 1024u)  : (96u * 1024u * 1024u);
-    const uint32_t stagePoolBytes = isLowVram ? (8u * 1024u * 1024u)   : (16u * 1024u * 1024u);
+    const uint32_t stagePoolBytes = isLowVram ? (8u * 1024u * 1024u)   : (32u * 1024u * 1024u);
     mBlasFreePoolMaxCount         = isLowVram ? 96u : 256u;
     mBlasFreePoolMaxBytes         = isLowVram ? (16ull * 1024ull * 1024ull) : (48ull * 1024ull * 1024ull);
     if (isLowVram) {

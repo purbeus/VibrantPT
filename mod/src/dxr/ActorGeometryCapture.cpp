@@ -36,12 +36,22 @@ struct ActorSkinConstants {
     uint32_t outTriOffset;
     uint32_t coordMode;
     uint32_t bonesRegOff;
-    float    camPosX;
-    float    camPosY;
-    float    camPosZ;
-    uint32_t pad0;
+    float    camDeltaX;
+    float    camDeltaY;
+    float    camDeltaZ;
+    uint32_t modelRegOff;
+    uint32_t normOffset;
+    uint32_t normFmt;
+    uint32_t uvOffset;
+    uint32_t uvFmt;
+    uint32_t colorOffset;
+    uint32_t colorFmt;
+    uint32_t attrFlags;
+    uint32_t uvAnimRegOff;
+    uint32_t gbufTriOffset;
+    uint32_t packedPbr;
 };
-static_assert(sizeof(ActorSkinConstants) == 28u * 4u, "ActorSkinConstants must be 28 DWORDs");
+static_assert(sizeof(ActorSkinConstants) == 38u * 4u, "ActorSkinConstants must be 38 DWORDs");
 
 uint32_t DxgiFormatByteSize(DXGI_FORMAT fmt) noexcept {
     switch (fmt) {
@@ -120,12 +130,12 @@ bool ActorGeometryCapture::Initialize(ID3D12Device* device) noexcept {
     }
     mDevice = device;
 
-    // 6-param root signature: 28 DWORD root constants + 1 Root CBV + 3 Root SRVs + 1 Root UAV
-    D3D12_ROOT_PARAMETER params[6]{};
+    // 7-param root signature: 38 DWORD root constants + 1 Root CBV + 3 Root SRVs + 2 Root UAVs (50 DWORDs <= 64)
+    D3D12_ROOT_PARAMETER params[7]{};
     params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0u;
     params[0].Constants.RegisterSpace  = 0u;
-    params[0].Constants.Num32BitValues = 28u;
+    params[0].Constants.Num32BitValues = 38u;
     params[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_ALL;
 
     params[1].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -145,8 +155,13 @@ bool ActorGeometryCapture::Initialize(ID3D12Device* device) noexcept {
     params[5].Descriptor.RegisterSpace  = 0u;
     params[5].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
 
+    params[6].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[6].Descriptor.ShaderRegister = 1u;
+    params[6].Descriptor.RegisterSpace  = 0u;
+    params[6].ShaderVisibility          = D3D12_SHADER_VISIBILITY_ALL;
+
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters = 6u;
+    rsDesc.NumParameters = 7u;
     rsDesc.pParameters   = params;
     rsDesc.Flags         = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
@@ -167,6 +182,10 @@ bool ActorGeometryCapture::Initialize(ID3D12Device* device) noexcept {
 
     const uint64_t vertBytes = static_cast<uint64_t>(kMaxActorTris) * 36ull;
     if (!CreateDefaultBuffer(device, vertBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSkinnedVertBuffer)) {
+        return false;
+    }
+    const uint64_t gbufVertBytes = static_cast<uint64_t>(kMaxGbufActorTris) * 3ull * 64ull;
+    if (!CreateDefaultBuffer(device, gbufVertBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mSkinnedGbufVertBuffer)) {
         return false;
     }
     if (!CreateDefaultBuffer(device, 256ull, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mDummySrvBuffer)) {
@@ -210,9 +229,11 @@ bool ActorGeometryCapture::Initialize(ID3D12Device* device) noexcept {
 
 void ActorGeometryCapture::Shutdown() noexcept {
     mInitialized = false;
+    mLastGbufBatches.clear();
     for (auto& b : mActorBlasBuffer) b.Reset();
     mActorBlasScratch.Reset();
     mDummySrvBuffer.Reset();
+    mSkinnedGbufVertBuffer.Reset();
     mSkinnedVertBuffer.Reset();
     mPso.Reset();
     mRootSig.Reset();
@@ -229,14 +250,22 @@ void ActorGeometryCapture::Shutdown() noexcept {
 void ActorGeometryCapture::RegisterActorPso(
     ID3D12PipelineState*           pso,
     const D3D12_INPUT_LAYOUT_DESC& inputLayout,
-    const D3D12_SHADER_BYTECODE&   vsBytecode
+    const D3D12_SHADER_BYTECODE&   vsBytecode,
+    uint32_t                       defaultModelRegBase,
+    uint32_t                       defaultBonesRegBase,
+    bool                           allowUnifiedGbuf
 ) noexcept {
     if (pso == nullptr || inputLayout.pInputElementDescs == nullptr || inputLayout.NumElements == 0u) return;
 
     ActorPsoLayout layout{};
-    // Deterministic CBV register extraction from DXBC RDEF reflection (SM5) or DXIL chunk reflection metadata (SM6).
-    // Zero BytecodeLength size heuristics.
-    layout.bonesRegBase = 24u;
+    // Deterministic CBV register assignment (from verified .material.bin digest or DXBC RDEF) + ISG1 rwMask.
+    layout.modelRegBase     = defaultModelRegBase;
+    layout.bonesRegBase     = defaultBonesRegBase;
+    layout.isEntityMat      = (defaultModelRegBase == 2u);
+    layout.allowUnifiedGbuf = allowUnifiedGbuf;
+    layout.uvAnimRegOff     = (defaultModelRegBase == 10u) ? 61u : ((defaultModelRegBase == 2u) ? 55u : 0xFFFFFFFFu);
+    bool isg1Found      = false;
+    bool isg1UsesBone   = false;
     if (vsBytecode.pShaderBytecode != nullptr && vsBytecode.BytecodeLength >= 36u) {
         const auto*  bytes = static_cast<const uint8_t*>(vsBytecode.pShaderBytecode);
         const size_t len   = vsBytecode.BytecodeLength;
@@ -245,7 +274,7 @@ void ActorGeometryCapture::RegisterActorPso(
             uint32_t chunkCount = 0u;
             std::memcpy(&chunkCount, bytes + 28u, 4u);
             if (chunkCount <= 64u && 32u + static_cast<size_t>(chunkCount) * 4u <= len) {
-                for (uint32_t ci = 0u; ci < chunkCount && !resolvedFromRdef; ++ci) {
+                for (uint32_t ci = 0u; ci < chunkCount; ++ci) {
                     uint32_t cOff = 0u;
                     std::memcpy(&cOff, bytes + 32u + static_cast<size_t>(ci) * 4u, 4u);
                     if (static_cast<size_t>(cOff) + 8u > len) continue;
@@ -254,7 +283,24 @@ void ActorGeometryCapture::RegisterActorPso(
                     const size_t pOff = static_cast<size_t>(cOff) + 8u;
                     if (pOff + cSize > len) continue;
                     const uint8_t* pay = bytes + pOff;
-                    if (std::memcmp(bytes + cOff, "RDEF", 4u) == 0 && cSize >= 28u) {
+                    if (std::memcmp(bytes + cOff, "ISG1", 4u) == 0 && cSize >= 8u) {
+                        uint32_t elemCount = 0u;
+                        std::memcpy(&elemCount, pay, 4u);
+                        if (elemCount <= 32u && 8u + static_cast<size_t>(elemCount) * 32u <= cSize) {
+                            isg1Found = true;
+                            for (uint32_t ei = 0u; ei < elemCount; ++ei) {
+                                const size_t eOff = 8u + static_cast<size_t>(ei) * 32u;
+                                uint32_t nameOff = 0u, semIdx = 0u;
+                                std::memcpy(&nameOff, pay + eOff + 4u, 4u);
+                                std::memcpy(&semIdx,  pay + eOff + 8u, 4u);
+                                const uint8_t rwMask = pay[eOff + 25u];
+                                if (semIdx == 0u && nameOff < cSize && (cSize - nameOff) >= 13u &&
+                                    std::memcmp(pay + nameOff, "BLENDINDICES", 13u) == 0) {
+                                    if (rwMask != 0u) isg1UsesBone = true;
+                                }
+                            }
+                        }
+                    } else if (!resolvedFromRdef && std::memcmp(bytes + cOff, "RDEF", 4u) == 0 && cSize >= 28u) {
                         uint32_t cbCount = 0u, cbOff = 0u;
                         std::memcpy(&cbCount, pay + 0u, 4u);
                         std::memcpy(&cbOff,   pay + 4u, 4u);
@@ -312,6 +358,22 @@ void ActorGeometryCapture::RegisterActorPso(
             else if (el.Format == DXGI_FORMAT_R16G16B16A16_SNORM) layout.posFmt = 2u;
             else layout.posFmt = 0u;
             hasPos = true;
+        } else if (_stricmp(el.SemanticName, "NORMAL") == 0 && el.SemanticIndex == 0u) {
+            layout.normSlot   = el.InputSlot;
+            layout.normOffset = byteOff;
+            if (el.Format == DXGI_FORMAT_R32G32B32_FLOAT || el.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) layout.normFmt = 1u;
+            else if (el.Format == DXGI_FORMAT_R16G16B16A16_SNORM) layout.normFmt = 2u;
+            else if (el.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) layout.normFmt = 3u;
+            else if (el.Format == DXGI_FORMAT_R8G8B8A8_UNORM) layout.normFmt = 4u;
+            else layout.normFmt = 0u;
+            layout.hasNorm = true;
+        } else if (_stricmp(el.SemanticName, "COLOR") == 0 && el.SemanticIndex == 0u) {
+            layout.colorSlot   = el.InputSlot;
+            layout.colorOffset = byteOff;
+            if (el.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) layout.colorFmt = 1u;
+            else if (el.Format == DXGI_FORMAT_R16G16B16A16_UNORM) layout.colorFmt = 2u;
+            else layout.colorFmt = 0u;
+            layout.hasColor = true;
         } else if (_stricmp(el.SemanticName, "BLENDINDICES") == 0 && el.SemanticIndex == 0u) {
             layout.boneSlot   = el.InputSlot;
             layout.boneOffset = byteOff;
@@ -321,12 +383,23 @@ void ActorGeometryCapture::RegisterActorPso(
             else layout.boneFmt = 0u;
             layout.hasBone = true;
         } else if (_stricmp(el.SemanticName, "TEXCOORD") == 0) {
-            if (el.SemanticIndex == 7u) { layout.instSlot = el.InputSlot; layout.instOff0 = byteOff; hasT7 = true; }
+            if (el.SemanticIndex == 0u) {
+                layout.uvSlot   = el.InputSlot;
+                layout.uvOffset = byteOff;
+                if (el.Format == DXGI_FORMAT_R16G16_UNORM) layout.uvFmt = 1u;
+                else if (el.Format == DXGI_FORMAT_R16G16_FLOAT) layout.uvFmt = 2u;
+                else layout.uvFmt = 0u;
+                layout.hasUv = true;
+            }
+            else if (el.SemanticIndex == 7u) { layout.instSlot = el.InputSlot; layout.instOff0 = byteOff; hasT7 = true; }
             else if (el.SemanticIndex == 6u) { layout.instSlot = el.InputSlot; layout.instOff1 = byteOff; hasT6 = true; }
             else if (el.SemanticIndex == 5u) { layout.instSlot = el.InputSlot; layout.instOff2 = byteOff; hasT5 = true; }
         }
     }
 
+    if (isg1Found && !isg1UsesBone) {
+        layout.hasBone = false; // Pure-instanced VS variant does not read BLENDINDICES or Bones[]
+    }
     layout.isInstanced = (hasT5 && hasT6 && hasT7);
     layout.valid = hasPos;
     if (layout.valid) {
@@ -399,11 +472,11 @@ void ActorGeometryCapture::OnCmdListReset(ID3D12GraphicsCommandList* cmdList) no
     }
 }
 
-void ActorGeometryCapture::CaptureDraw(ID3D12GraphicsCommandList* cmdList, const CapturedActorDraw& draw) noexcept {
-    if (cmdList == nullptr) return;
+bool ActorGeometryCapture::CaptureDraw(ID3D12GraphicsCommandList* cmdList, const CapturedActorDraw& draw) noexcept {
+    if (cmdList == nullptr) return false;
     if (draw.indexCountPerInst > 30000u || draw.instanceCount == 0u || draw.instanceCount > 512u ||
         draw.vbStride < 24u || draw.vbStride > 128u) {
-        return;
+        return false;
     }
     const uint32_t curEpoch = mFrameEpoch.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(mDrawsMutex);
@@ -417,13 +490,16 @@ void ActorGeometryCapture::CaptureDraw(ID3D12GraphicsCommandList* cmdList, const
     }
     if (bucket.draws.size() < kMaxActorDrawsPerList) {
         bucket.draws.push_back(draw);
+        return true;
     }
+    return false;
 }
 
 void ActorGeometryCapture::ResetFrameCaptures() noexcept {
     mFrameEpoch.fetch_add(1u, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lk(mDrawsMutex);
     mCmdListDraws.clear();
+    mLastGbufBatches.clear();
     mDiagLogCount = 0u;
 }
 
@@ -433,9 +509,12 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
     uint32_t                   actorStartIdx,
     uint32_t                   opaqueDoneIdx,
     const float                cameraPos[3],
-    uint32_t                   frameSlot
+    uint32_t                   frameSlot,
+    bool                       writeGbuf,
+    const float*               prevCameraPos
 ) noexcept {
     ActorBlasResult res{};
+    mLastGbufBatches.clear();
     if (cmdList == nullptr || !mInitialized || submittedLists == nullptr || actorStartIdx > opaqueDoneIdx) {
         return res;
     }
@@ -490,7 +569,7 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
     uint32_t nonInstCnt  = 0u;
     uint32_t rootCbvCnt  = 0u;
     uint32_t tblCbvCnt   = 0u;
-    uint32_t firstPosFmt = 0u, firstBoneFmt = 0u, firstStride = 0u, firstBonesBase = 28u;
+    uint32_t firstPosFmt = 0u, firstBoneFmt = 0u, firstStride = 0u, firstModelBase = 8u, firstBonesBase = 28u;
 
     uint32_t validIndices[kMaxActorDraws]{};
     uint32_t triOffsets[kMaxActorDraws]{};
@@ -518,6 +597,7 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
             firstPosFmt    = d.layout.posFmt;
             firstBoneFmt   = d.layout.boneFmt;
             firstStride    = d.vbStride;
+            firstModelBase = d.layout.modelRegBase;
             firstBonesBase = d.layout.bonesRegBase;
         }
         if (d.layout.isInstanced) ++instCount; else ++nonInstCnt;
@@ -534,22 +614,32 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
         return res;
     }
 
-    // Transition mSkinnedVertBuffer NON_PIXEL_SHADER_RESOURCE -> UNORDERED_ACCESS
-    D3D12_RESOURCE_BARRIER bToUav{};
-    bToUav.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    bToUav.Transition.pResource   = mSkinnedVertBuffer.Get();
-    bToUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    bToUav.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    bToUav.Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    cmdList->ResourceBarrier(1u, &bToUav);
+    // Transition mSkinnedVertBuffer (+ mSkinnedGbufVertBuffer) NON_PIXEL_SHADER_RESOURCE -> UNORDERED_ACCESS
+    D3D12_RESOURCE_BARRIER bToUav[2]{};
+    bToUav[0].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bToUav[0].Transition.pResource   = mSkinnedVertBuffer.Get();
+    bToUav[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    bToUav[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    bToUav[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    bToUav[1]                        = bToUav[0];
+    bToUav[1].Transition.pResource   = mSkinnedGbufVertBuffer.Get();
+    cmdList->ResourceBarrier(writeGbuf ? 2u : 1u, bToUav);
 
     cmdList->SetComputeRootSignature(mRootSig.Get());
     cmdList->SetPipelineState(mPso.Get());
     cmdList->SetComputeRootUnorderedAccessView(5u, mSkinnedVertBuffer->GetGPUVirtualAddress());
+    cmdList->SetComputeRootUnorderedAccessView(6u, mSkinnedGbufVertBuffer->GetGPUVirtualAddress());
+
+    const float camDeltaX = (prevCameraPos != nullptr) ? (cameraPos[0] - prevCameraPos[0]) : 0.0f;
+    const float camDeltaY = (prevCameraPos != nullptr) ? (cameraPos[1] - prevCameraPos[1]) : 0.0f;
+    const float camDeltaZ = (prevCameraPos != nullptr) ? (cameraPos[2] - prevCameraPos[2]) : 0.0f;
+    uint32_t gbufTrisUsed = 0u;
 
     const D3D12_GPU_VIRTUAL_ADDRESS dummyVa = mDummySrvBuffer->GetGPUVirtualAddress();
     for (uint32_t k = 0u; k < validDraws; ++k) {
         const auto& d = frameDraws[validIndices[k]];
+        const bool emitGbuf = writeGbuf && d.isSimpleMode && d.layout.allowUnifiedGbuf &&
+                              (d.albedoTex != nullptr) && (gbufTrisUsed + triCounts[k] <= kMaxGbufActorTris);
         ActorSkinConstants c{};
         c.triCount          = triCounts[k];
         c.startIndex        = d.startIndex;
@@ -575,12 +665,39 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
         c.outTriOffset      = triOffsets[k];
         c.coordMode         = 0u; // RenderDragon ActorPrepass u_model[0] is camera-relative
         c.bonesRegOff       = d.layout.bonesRegBase;
-        c.camPosX           = cameraPos[0];
-        c.camPosY           = cameraPos[1];
-        c.camPosZ           = cameraPos[2];
-        c.pad0              = 0u;
+        c.camDeltaX         = camDeltaX;
+        c.camDeltaY         = camDeltaY;
+        c.camDeltaZ         = camDeltaZ;
+        c.modelRegOff       = d.layout.modelRegBase;
+        c.normOffset        = d.layout.normOffset;
+        c.normFmt           = d.layout.normFmt;
+        c.uvOffset          = d.layout.uvOffset;
+        c.uvFmt             = d.layout.uvFmt;
+        c.colorOffset       = d.layout.colorOffset;
+        c.colorFmt          = d.layout.colorFmt;
+        c.attrFlags         = (d.layout.hasNorm && d.layout.normSlot == d.layout.posSlot ? 1u : 0u) |
+                              (d.layout.hasUv   && d.layout.uvSlot   == d.layout.posSlot ? 2u : 0u) |
+                              (d.layout.hasColor && d.layout.colorSlot == d.layout.posSlot ? 4u : 0u) |
+                              (emitGbuf ? 8u : 0u) |
+                              (d.layout.isEntityMat ? 16u : 0u);
+        c.uvAnimRegOff      = d.layout.uvAnimRegOff;
+        c.gbufTriOffset     = gbufTrisUsed;
+        c.packedPbr         = 0x000000B8u; // rough=0.72, metal=0, emis=0, sss=0
 
-        cmdList->SetComputeRoot32BitConstants(0u, 28u, &c, 0u);
+        if (emitGbuf) {
+            SkinnedActorGbufBatch batch{};
+            batch.firstVertex  = gbufTrisUsed * 3u;
+            batch.vertexCount  = triCounts[k] * 3u;
+            batch.albedoTex    = d.albedoTex;
+            batch.albedoFmt    = d.albedoFmt;
+            batch.albedoWidth  = d.albedoWidth;
+            batch.albedoHeight = d.albedoHeight;
+            batch.isEntityMat  = d.layout.isEntityMat;
+            mLastGbufBatches.push_back(std::move(batch));
+            gbufTrisUsed += triCounts[k];
+        }
+
+        cmdList->SetComputeRoot32BitConstants(0u, 38u, &c, 0u);
         cmdList->SetComputeRootConstantBufferView(1u, d.cb0GpuVa);
         cmdList->SetComputeRootShaderResourceView(2u, d.vbGpuVa);
         cmdList->SetComputeRootShaderResourceView(3u, (d.isIndexed && d.ibGpuVa != 0ull) ? d.ibGpuVa : dummyVa);
@@ -588,10 +705,11 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
         cmdList->Dispatch((triCounts[k] + 63u) / 64u, 1u, 1u);
     }
 
-    // Transition mSkinnedVertBuffer UNORDERED_ACCESS -> NON_PIXEL_SHADER_RESOURCE
-    D3D12_RESOURCE_BARRIER bToSrv = bToUav;
-    std::swap(bToSrv.Transition.StateBefore, bToSrv.Transition.StateAfter);
-    cmdList->ResourceBarrier(1u, &bToSrv);
+    // Transition mSkinnedVertBuffer (+ mSkinnedGbufVertBuffer) UNORDERED_ACCESS -> NON_PIXEL_SHADER_RESOURCE
+    D3D12_RESOURCE_BARRIER bToSrv[2] = { bToUav[0], bToUav[1] };
+    std::swap(bToSrv[0].Transition.StateBefore, bToSrv[0].Transition.StateAfter);
+    std::swap(bToSrv[1].Transition.StateBefore, bToSrv[1].Transition.StateAfter);
+    cmdList->ResourceBarrier(writeGbuf ? 2u : 1u, bToSrv);
 
     // Build per-frame PREFER_FAST_BUILD dynamic entity BLAS
     const uint32_t blasSlot = frameSlot % kBlasSlots;
@@ -625,9 +743,9 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
         char buf[256]{};
         std::snprintf(
             buf, sizeof(buf),
-            "[ACTOR_CAP] draws=%u valid=%u tris=%u inst=%u nonInst=%u cbvSrc=(root:%u tbl:%u) posFmt=%u boneFmt=%u stride=%u bonesBase=%u",
+            "[ACTOR_CAP] draws=%u valid=%u tris=%u inst=%u nonInst=%u cbvSrc=(root:%u tbl:%u) posFmt=%u boneFmt=%u stride=%u modelBase=%u bonesBase=%u",
             drawCount, validDraws, totalTris, instCount, nonInstCnt, rootCbvCnt, tblCbvCnt,
-            firstPosFmt, firstBoneFmt, firstStride, firstBonesBase
+            firstPosFmt, firstBoneFmt, firstStride, firstModelBase, firstBonesBase
         );
         core::AsyncLogger::Instance().LogCalibration(buf);
     }

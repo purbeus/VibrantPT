@@ -8,6 +8,8 @@
 #include "dxr/VolumetricsDXIL.h"
 #include "dxr/TranslucentCompositeDXIL.h"
 #include "dxr/GlassCompositeDXIL.h"
+#include "dxr/SimpleEntityRelightDXIL.h"
+#include "dxr/SimpleEntityRelightMsaaDXIL.h"
 #include "dxr/TexelResolveDXIL.h"
 #include "dxr/TexelResolveCompactDXIL.h"
 #include "dxr/TexelTraceDXIL.h"
@@ -265,7 +267,9 @@ bool TexelCache::Initialize(ID3D12Device* device) {
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kIndirectSpecDXIL, sizeof(kIndirectSpecDXIL), mIndirectSpecPSO) &&
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kPreDlssSkyPadDXIL, sizeof(kPreDlssSkyPadDXIL), mPreDlssSkyPadPSO) &&
         CreatePSO(mDevice.Get(), mRootSignature.Get(), kTranslucentCompositeDXIL, sizeof(kTranslucentCompositeDXIL), mTranslucentPSO) &&
-        CreatePSO(mDevice.Get(), mRootSignature.Get(), kGlassCompositeDXIL, sizeof(kGlassCompositeDXIL), mGlassCompositePSO);
+        CreatePSO(mDevice.Get(), mRootSignature.Get(), kGlassCompositeDXIL, sizeof(kGlassCompositeDXIL), mGlassCompositePSO) &&
+        CreatePSO(mDevice.Get(), mRootSignature.Get(), kSimpleEntityRelightDXIL, sizeof(kSimpleEntityRelightDXIL), mSimpleEntityRelightPSO) &&
+        CreatePSO(mDevice.Get(), mRootSignature.Get(), kSimpleEntityRelightMsaaDXIL, sizeof(kSimpleEntityRelightMsaaDXIL), mSimpleEntityRelightMsaaPSO);
     if (!psosOk) {
         Shutdown();
         return false;
@@ -382,6 +386,8 @@ void TexelCache::Shutdown() noexcept {
     mCompositePSO.Reset();
     mVolumetricsPSO.Reset();
     mGlassCompositePSO.Reset();
+    mSimpleEntityRelightPSO.Reset();
+    mSimpleEntityRelightMsaaPSO.Reset();
     mTranslucentPSO.Reset();
     mResolveCompactPSO.Reset();
     mResolvePSO.Reset();
@@ -943,5 +949,141 @@ void TexelCache::DispatchGlassComposite(
     cmdList->SetComputeRootDescriptorTable(4, gpuUav);
     cmdList->SetPipelineState(mGlassCompositePSO.Get());
     cmdList->Dispatch((glassRes.outputWidth + 7u) / 8u, (glassRes.outputHeight + 7u) / 8u, 1u);
+}
+
+bool TexelCache::DispatchSimpleEntityRelight(
+    ID3D12GraphicsCommandList*          cmdList,
+    ID3D12Resource*                     ldrOutputUav,
+    ID3D12Resource*                     simpleColor,
+    DXGI_FORMAT                         simpleColorFmt,
+    ID3D12Resource*                     simpleDepth,
+    ID3D12Resource*                     terrainRevZDepth,
+    bool                                mojangIsReverseZ,
+    const AccelerationStructureManager& asManager,
+    ID3D12Resource*                     lightTreeBuffer,
+    ID3D12Resource*                     top4GridBuffer,
+    ID3D12Resource*                     blockAtlas,
+    ID3D12Resource*                     dummyBuffer,
+    D3D12_GPU_VIRTUAL_ADDRESS           frameConstantsGpuVa
+) {
+    if (!mInitialized || !mSimpleEntityRelightPSO || !mSimpleEntityRelightMsaaPSO ||
+        !cmdList || !ldrOutputUav || !simpleColor || !simpleDepth || !terrainRevZDepth ||
+        mLastParamsGpuVa == 0ull || frameConstantsGpuVa == 0ull) {
+        return false;
+    }
+    ID3D12Resource* tlas = asManager.TLASResource();
+    if (!tlas || !dummyBuffer || !blockAtlas) return false;
+
+    const D3D12_RESOURCE_DESC cd = simpleColor->GetDesc();
+    const D3D12_RESOURCE_DESC dd = simpleDepth->GetDesc();
+    const D3D12_RESOURCE_DESC od = ldrOutputUav->GetDesc();
+    if (cd.Width != od.Width || cd.Height != od.Height || dd.Width != od.Width || dd.Height != od.Height) {
+        return false;
+    }
+    if ((cd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u ||
+        (dd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u) {
+        return false;
+    }
+    const bool isMsaa = (cd.SampleDesc.Count > 1u) || (dd.SampleDesc.Count > 1u);
+    if (isMsaa && (cd.SampleDesc.Count <= 1u || dd.SampleDesc.Count <= 1u)) {
+        return false;
+    }
+
+    auto resolveColorSrvFmt = [](DXGI_FORMAT raw, DXGI_FORMAT view) noexcept -> DXGI_FORMAT {
+        const DXGI_FORMAT f = (view != DXGI_FORMAT_UNKNOWN) ? view : raw;
+        switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:                                return f;
+        }
+    };
+    const DXGI_FORMAT colorSrvFmt = resolveColorSrvFmt(cd.Format, simpleColorFmt);
+    const DXGI_FORMAT depthSrvFmt = ResolveDepthSrvFormat(dd.Format);
+    if (colorSrvFmt == DXGI_FORMAT_UNKNOWN || depthSrvFmt == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+
+    const uint32_t gSlot = kFrameSlots * 2u + (mLastSlot % kFrameSlots);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpuBase = mDescriptorHeap->GetCPUDescriptorHandleForHeapStart();
+    cpuBase.ptr += static_cast<SIZE_T>(gSlot) * kDescriptorsPerFrame * mDescriptorSize;
+    auto cpuAt = [&](uint32_t idx) noexcept {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = cpuBase;
+        h.ptr += static_cast<SIZE_T>(idx) * mDescriptorSize;
+        return h;
+    };
+    auto createMaybeMsaaSrv = [&](ID3D12Resource* res, DXGI_FORMAT fmt, bool msaa, D3D12_CPU_DESCRIPTOR_HANDLE h) noexcept {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format                  = fmt;
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (msaa) {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        } else {
+            d.ViewDimension       = D3D12_SRV_DIMENSION_TEXTURE2D;
+            d.Texture2D.MipLevels = 1u;
+        }
+        mDevice->CreateShaderResourceView(res, &d, h);
+    };
+
+    ID3D12Resource* chunkVerts = asManager.ChunkVerticesResource() ? asManager.ChunkVerticesResource() : dummyBuffer;
+    ID3D12Resource* chunkIdx   = asManager.ChunkIndicesResource() ? asManager.ChunkIndicesResource() : dummyBuffer;
+    ID3D12Resource* instMeta   = asManager.InstanceMetadataResource() ? asManager.InstanceMetadataResource() : dummyBuffer;
+    ID3D12Resource* emitters   = asManager.EmissiveLightsResource() ? asManager.EmissiveLightsResource() : dummyBuffer;
+    ID3D12Resource* treeBuf    = lightTreeBuffer ? lightTreeBuffer : dummyBuffer;
+
+    createMaybeMsaaSrv(simpleColor, colorSrvFmt, isMsaa, cpuAt(0));                                 // t1: simpleColor
+    CreateTex2DSRV(mDevice.Get(), terrainRevZDepth, DXGI_FORMAT_R32_FLOAT, cpuAt(1));               // t2: sf.DepthD32fResource()
+    if (mojangIsReverseZ) {
+        CreateTex2DSRV(mDevice.Get(), terrainRevZDepth, DXGI_FORMAT_R32_FLOAT, cpuAt(2));           // t3: width > 1 => dstRevZ=true
+    } else {
+        CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(2));          // t3: 1x1 fallback => dstRevZ=false
+    }
+    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(3));              // t4: unused
+    createMaybeMsaaSrv(simpleDepth, depthSrvFmt, isMsaa, cpuAt(4));                                 // t5: simpleDepth
+    CreateRawBufSRV(mDevice.Get(), chunkVerts, cpuAt(5));
+    CreateRawBufSRV(mDevice.Get(), chunkIdx, cpuAt(6));
+    CreateStructBufSRV(mDevice.Get(), instMeta, sizeof(abi::InstanceMetadata), cpuAt(7));
+    CreateStructBufSRV(mDevice.Get(), emitters, sizeof(abi::EmissiveLight), cpuAt(8));
+    CreateStructBufSRV(mDevice.Get(), dummyBuffer, sizeof(abi::DIReservoir), cpuAt(9));
+    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(10));
+    CreateStructBufSRV(mDevice.Get(), treeBuf, sizeof(abi::LightTreeNode), cpuAt(11));
+    CreateStructBufSRV(mDevice.Get(), top4GridBuffer ? top4GridBuffer : dummyBuffer, sizeof(uint32_t), cpuAt(12));
+    CreateTex2DSRV(mDevice.Get(), mTexelSlotTex.Get(), DXGI_FORMAT_R32_UINT, cpuAt(13));
+    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(14));
+    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(15));
+    CutoutAlphaAtlas::Instance().EnsureGpuBuffer(mDevice.Get(), cmdList);
+    CreateStructBufSRV(mDevice.Get(), CutoutAlphaAtlas::Instance().Buffer(), sizeof(uint32_t), cpuAt(16));
+    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(17));
+    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(18));
+    CreateTex2DSRV(mDevice.Get(), blockAtlas, blockAtlas->GetDesc().Format, cpuAt(19));
+
+    CreateTex2DUAV(mDevice.Get(), ldrOutputUav, DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(kSrvCount + 0u)); // u0: mRdOutputLdr
+    CreateNullTex2DUAV(mDevice.Get(), DXGI_FORMAT_R8_UNORM, cpuAt(kSrvCount + 1u));
+    CreateNullTex2DUAV(mDevice.Get(), DXGI_FORMAT_R16_FLOAT, cpuAt(kSrvCount + 2u));
+    CreateNullStructBufUAV(mDevice.Get(), sizeof(abi::DIReservoir), cpuAt(kSrvCount + 3u));
+    CreateNullStructBufUAV(mDevice.Get(), sizeof(abi::IrradianceCacheEntry), cpuAt(kSrvCount + 4u));
+    CreateNullTex2DUAV(mDevice.Get(), DXGI_FORMAT_R32_UINT, cpuAt(kSrvCount + 5u));
+    CreateStructBufUAV(mDevice.Get(), mCacheTable.Get(), sizeof(abi::TexelCacheEntry), cpuAt(kSrvCount + 6u)); // u6: SHaRC
+    CreateNullStructBufUAV(mDevice.Get(), 8u, cpuAt(kSrvCount + 7u));
+    CreateNullRawBufUAV(mDevice.Get(), cpuAt(kSrvCount + 8u));
+    CreateNullTex2DUAV(mDevice.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, cpuAt(kSrvCount + 9u));
+    CreateNullTex2DUAV(mDevice.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, cpuAt(kSrvCount + 10u));
+
+    ID3D12DescriptorHeap* heaps[] = { mDescriptorHeap.Get() };
+    cmdList->SetDescriptorHeaps(1, heaps);
+    cmdList->SetComputeRootSignature(mRootSignature.Get());
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuSrv = mDescriptorHeap->GetGPUDescriptorHandleForHeapStart();
+    gpuSrv.ptr += static_cast<UINT64>(gSlot) * kDescriptorsPerFrame * mDescriptorSize;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuUav = gpuSrv;
+    gpuUav.ptr += static_cast<UINT64>(kSrvCount) * mDescriptorSize;
+    cmdList->SetComputeRootConstantBufferView(0, frameConstantsGpuVa);
+    cmdList->SetComputeRootConstantBufferView(1, mLastParamsGpuVa);
+    cmdList->SetComputeRootShaderResourceView(2, tlas->GetGPUVirtualAddress());
+    cmdList->SetComputeRootDescriptorTable(3, gpuSrv);
+    cmdList->SetComputeRootDescriptorTable(4, gpuUav);
+    cmdList->SetPipelineState(isMsaa ? mSimpleEntityRelightMsaaPSO.Get() : mSimpleEntityRelightPSO.Get());
+    cmdList->Dispatch((static_cast<uint32_t>(od.Width) + 7u) / 8u, (od.Height + 7u) / 8u, 1u);
+    return true;
 }
 } // namespace vibrantpt::dxr

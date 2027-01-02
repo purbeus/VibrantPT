@@ -77,6 +77,7 @@ public:
     uint32_t BeginSpliceSlot(uint32_t frameIdx, bool hasForwardSplice) noexcept;
 
     void WriteTimestamp(ID3D12GraphicsCommandList* cmdList, uint32_t slot, uint32_t queryIdx) noexcept;
+    void MarkQueryRangeWritten(uint32_t slot, uint32_t startQuery, uint32_t count) noexcept;
     void ResolveSlice(ID3D12GraphicsCommandList* cmdList, uint32_t slot, uint32_t startQuery, uint32_t count) noexcept;
 
     void RecordCpuTimings(double preDxrMs, double dxrMs, double presentMs) noexcept;

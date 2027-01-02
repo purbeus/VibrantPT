@@ -34,3 +34,5 @@ docs/audits/
 docs/audits/*.txt
 *.lnk
 audit/
+__pycache__/
+*.pyc

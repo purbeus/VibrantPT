@@ -43,6 +43,7 @@ public:
 
     void DispatchTranslucent(ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& frameRes, ID3D12Resource* opaqueDepth);
     void DispatchGlassComposite(ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& glassRes, ID3D12Resource* deferredHdr, ID3D12Resource* opaqueDepth, ID3D12Resource* handDepth, ID3D12Resource* fwdDepthStencil = nullptr);
+    bool DispatchSimpleEntityRelight(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* ldrOutputUav, ID3D12Resource* simpleColor, DXGI_FORMAT simpleColorFmt, ID3D12Resource* simpleDepth, ID3D12Resource* terrainRevZDepth, bool mojangIsReverseZ);
 
     [[nodiscard]] bool IsReady() const noexcept { return mInitialized; }
     void RequestFullWorldReset() noexcept {

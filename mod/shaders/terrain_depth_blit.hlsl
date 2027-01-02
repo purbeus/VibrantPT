@@ -157,22 +157,23 @@ float4 CompositeSimplePtCommon(VSOut inp, float mojangZ) {
     );
     float revZ = g_ReverseZDepth.Load(int3(depPx, 0));
 
-    bool dstRevZ = (g_CompSizeAndFlags.z != 0u);
-    if (revZ <= 1e-7f) {
-        bool mojangIsSky = dstRevZ ? (mojangZ <= 1.0e-5f) : (mojangZ >= 0.99999f);
-        if (!mojangIsSky) {
-            discard;
-        }
-    } else {
-        // Native RenderChunk PSOs are suppressed on Simple mode, so mojangZ < 1.0 only occurs on
-        // real Mojang mobs, chests, shulkers, banners, signs, beacon beams, and particles.
-        // Keep a tight 0.3% bias so entities flush with walls/floors stay cleanly in front while
-        // entities behind walls are cleanly occluded by our path-traced terrain!
-        float revBiased = saturate(revZ * 1.003f + 2.0e-6f);
-        float ourZ      = dstRevZ ? revBiased : (1.0f - revBiased);
-        bool mojangCloser = dstRevZ ? (mojangZ > ourZ) : (mojangZ < ourZ);
-        if (mojangCloser) {
-            discard;
+    bool dstRevZ               = ((g_CompSizeAndFlags.z & 1u) != 0u);
+    bool entitiesAlreadyLit    = ((g_CompSizeAndFlags.z & 2u) != 0u);
+    if (!entitiesAlreadyLit) {
+        if (revZ <= 1e-7f) {
+            bool mojangIsSky = dstRevZ ? (mojangZ <= 1.0e-5f) : (mojangZ >= 0.99999f);
+            if (!mojangIsSky) {
+                discard;
+            }
+        } else {
+            // Tight 0.08% bias so 1-texel-thick wall-mounted entities (signs, banners, item-frame items)
+            // stay cleanly in front of walls while entities behind walls stay occluded!
+            float revBiased = saturate(revZ * 1.0008f + 5.0e-7f);
+            float ourZ      = dstRevZ ? revBiased : (1.0f - revBiased);
+            bool mojangCloser = dstRevZ ? (mojangZ > ourZ) : (mojangZ < ourZ);
+            if (mojangCloser) {
+                discard;
+            }
         }
     }
 

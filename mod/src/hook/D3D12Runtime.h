@@ -67,6 +67,8 @@ public:
     void SetTranslucentCallback(TranslucentCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mTranslucentCb = std::move(cb); }
     using GlassCompositeCallback = std::function<void(ID3D12GraphicsCommandList*, const abi::VibrantPtFrameResources&, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*)>;
     void SetGlassCompositeCallback(GlassCompositeCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mGlassCompositeCb = std::move(cb); }
+    using SimpleEntityRelightCallback = std::function<bool(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, DXGI_FORMAT, ID3D12Resource*, ID3D12Resource*, bool)>;
+    void SetSimpleEntityRelightCallback(SimpleEntityRelightCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mSimpleEntityRelightCb = std::move(cb); }
     void SetRayQueryCallback(RayQueryCallback cb) { mRayQueryCb = std::move(cb); }
     using WorldResetCallback = std::function<void()>;
     void SetWorldResetCallback(WorldResetCallback cb) { std::lock_guard<std::mutex> lock(mMutex); mWorldResetCb = std::move(cb); }
@@ -533,7 +535,8 @@ private:
     std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12PipelineState>, uint32_t>> mRetiredStylePsos;
     void ProcessPendingWorldResetOnRenderThread() noexcept;
     TranslucentCallback                                              mTranslucentCb;
-    GlassCompositeCallback mGlassCompositeCb;
+    GlassCompositeCallback                                           mGlassCompositeCb;
+    SimpleEntityRelightCallback                                      mSimpleEntityRelightCb;
     Microsoft::WRL::ComPtr<ID3D12Resource>                           mOpaqueDepthTex;
     D3D12_RESOURCE_STATES                                            mOpaqueDepthState = D3D12_RESOURCE_STATE_COPY_DEST;
     uint32_t                                                         mOpaqueDepthW     = 0u;
@@ -581,6 +584,11 @@ private:
     CreateComputePsoFn     mOrigCreateComputePso     = nullptr;
     CreatePipelineStateFn  mOrigCreatePipelineState  = nullptr;
     CreateCbvFn            mOrigCreateCbv            = nullptr;
+    using FnCopyDescriptors = void(STDMETHODCALLTYPE*)(
+        ID3D12Device*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*,
+        UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, D3D12_DESCRIPTOR_HEAP_TYPE
+    );
+    FnCopyDescriptors              mOrigCopyDescriptors          = nullptr;
     CopyDescriptorsSimpleFn mOrigCopyDescriptorsSimple = nullptr;
     IASetIndexBufferFn     mOrigIASetIndexBuffer     = nullptr;
     IASetVertexBuffersFn   mOrigIASetVertexBuffers   = nullptr;
@@ -597,6 +605,16 @@ private:
     static HRESULT STDMETHODCALLTYPE HookCreatePipelineState(ID3D12Device2* self, const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc, REFIID riid, void** ppPipelineState);
     static void STDMETHODCALLTYPE HookCreateConstantBufferView(ID3D12Device* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor);
     static void STDMETHODCALLTYPE HookCopyDescriptorsSimple(ID3D12Device* self, UINT NumDescriptors, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptorRangeStart, D3D12_CPU_DESCRIPTOR_HANDLE SrcDescriptorRangeStart, D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType);
+    static void STDMETHODCALLTYPE HookCopyDescriptors(
+        ID3D12Device*                      self,
+        UINT                               NumDestDescriptorRanges,
+        const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts,
+        const UINT*                        pDestDescriptorRangeSizes,
+        UINT                               NumSrcDescriptorRanges,
+        const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts,
+        const UINT*                        pSrcDescriptorRangeSizes,
+        D3D12_DESCRIPTOR_HEAP_TYPE         DescriptorHeapsType
+    );
     static void STDMETHODCALLTYPE HookIASetIndexBuffer(ID3D12GraphicsCommandList* self, const D3D12_INDEX_BUFFER_VIEW* pView);
     static void STDMETHODCALLTYPE HookIASetVertexBuffers(ID3D12GraphicsCommandList* self, UINT StartSlot, UINT NumViews, const D3D12_VERTEX_BUFFER_VIEW* pViews);
 
@@ -610,7 +628,10 @@ private:
         uint64_t                            nextFenceVal,
         D3D12_RESOURCE_STATES               curColorState,
         D3D12_RESOURCE_STATES               curDepthState,
-        bool                                runLod
+        bool                                runLod,
+        ID3D12CommandList* const*           submittedLists = nullptr,
+        uint32_t                            actorStartIdx  = 0u,
+        uint32_t                            actorEndIdx    = 0u
     ) noexcept;
 
     RdSpliceSlot                           mRdSpliceRing[kRdSpliceSlots]{};

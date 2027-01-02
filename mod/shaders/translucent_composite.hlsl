@@ -551,22 +551,17 @@ void CSTranslucent(uint3 dtid : SV_DispatchThreadID) {
         g_OutColor0[px] = float4((any(isnan(radiance)) || any(isinf(radiance))) ? behindCol : clamp(radiance, 0.0, 64.0), 1.0);
         return;
     } else if (c7.a > 0.88) {
-        // w89: Multi-layer parallax Nether portal dimensional vortex
-        float  pTime = float(g_FrameIndex & 0xFFFFu) * 0.032;
-        bool   pSnap = IsDitherTracerTexelSnap();
-        float3 vortex = float3(0.0, 0.0, 0.0);
-        [unroll] for (uint li = 0u; li < 4u; ++li) {
-            float  dL  = 0.25 + float(li) * 0.38;
-            float3 qP  = worldPos - V * dL;
-            if (pSnap) qP = floor(qP * 16.0) * (1.0 / 16.0);
-            float  ang = pTime * (0.75 + 0.35 * float(li)) + float(li) * 1.7;
-            float  s1  = sin(qP.x * 4.2 + qP.z * 4.2 + ang) * cos(qP.y * 4.5 - ang * 0.8);
-            float  s2  = sin((qP.x - qP.z) * 7.5 - qP.y * 5.2 + ang * 1.3);
-            float  ed  = smoothstep(0.05, 0.92, 0.5 + 0.32 * s1 + 0.28 * s2);
-            vortex    += lerp(float3(0.28, 0.02, 0.62), float3(1.25, 0.32, 1.75), ed) * (ed * rcp(1.0 + float(li) * 0.55) * 0.75);
-        }
-        float3 portalCore = albedo * float3(1.35, 0.45, 1.55) * 2.8 + vortex;
-        radiance = behindCol * (1.0 - saturate(alpha * 0.82)) + portalCore * saturate(alpha * 1.10);
+        // Subtle isotropic dimensional shimmer (0.15x) so Mojang's animated portal texture leads cleanly without diagonal wave stripes
+        float  pTime = float(g_FrameIndex & 0xFFFFu) * 0.024;
+        float3 qP    = IsDitherTracerTexelSnap() ? (floor(worldPos * 16.0) * (1.0 / 16.0)) : worldPos;
+        float  sh1   = sin(qP.x * 3.1 + pTime) * sin(qP.y * 3.1 - pTime * 0.85) * sin(qP.z * 3.1 + pTime * 0.7);
+        float  sh2   = cos(length(frac(qP * 0.5) - 0.5) * 9.0 - pTime * 1.4);
+        float  shW   = smoothstep(0.0, 1.0, 0.5 + 0.30 * sh1 + 0.20 * sh2);
+        float3 vortex = lerp(float3(0.28, 0.04, 0.58), float3(1.05, 0.32, 1.45), shW) * (0.15 * shW);
+        float3 portalRaw  = albedo * float3(1.04, 0.38, 1.32) * 1.35 + vortex;
+        float  pLum       = dot(portalRaw, float3(0.2126, 0.7152, 0.0722));
+        float3 portalCore = portalRaw * rcp(1.0 + pLum * 0.45);
+        radiance = behindCol * (1.0 - saturate(alpha * 0.55)) + portalCore * saturate(alpha * 0.92);
     } else if (c7.a > 0.62) {
         // 0.75: Crisp reflective glass & ice (w59: 16x16 texel-locked in DitherTracer, smooth in VibrantPT)
         float3 gN = (dot(N, V) < 0.0) ? -N : N;

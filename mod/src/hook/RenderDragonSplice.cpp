@@ -611,6 +611,7 @@ bool D3D12Runtime::RecordRdSpliceLists(
             mainList, execRes, *mStateTracker, camSnap, jitter, frameIdx,
             doTel ? tel.QueryHeap() : nullptr, rqTsBase
         );
+        if (doTel) tel.MarkQueryRangeWritten(telSlot, core::FrameTelemetry::kQ_PostB0, 7u);
     }
 
     // 4. Stage C: RR-free Demodulated SVGF (bypassed when DLSS-RR active) -> DLSS-RR / FSR / XeSS
@@ -1592,7 +1593,10 @@ bool D3D12Runtime::RecordSimplePtSplice(
     uint64_t                            nextFenceVal,
     D3D12_RESOURCE_STATES               curColorState,
     D3D12_RESOURCE_STATES               curDepthState,
-    bool                                runLod
+    bool                                runLod,
+    ID3D12CommandList* const*           submittedLists,
+    uint32_t                            actorStartIdx,
+    uint32_t                            actorEndIdx
 ) noexcept {
     if (cmdList == nullptr || mDevice == nullptr || mStateTracker == nullptr || mStreamline == nullptr ||
         !mRayQueryCb || targets.simpleColor == nullptr || targets.simpleDepth == nullptr ||
@@ -1634,10 +1638,12 @@ bool D3D12Runtime::RecordSimplePtSplice(
     const bool useNative4kGbuf = !isLowVramSimple && (scaledW < outW) && (scaledH < outH) && sf.HasDownsamplePipeline();
     const uint32_t gbufW       = useNative4kGbuf ? outW : scaledW;
     const uint32_t gbufH       = useNative4kGbuf ? outH : scaledH;
+    const bool useSimpleTrans  = !isLowVramSimple && (gbufW == outW) && (gbufH == outH) &&
+                                 sf.GpuTerrain().HasTranslucentPipeline();
 
     if (!mStateTracker->EnsureAuxiliaryResources(mDevice, scaledW, scaledH) ||
         !mStateTracker->EnsureScaledResources(mDevice, scaledW, scaledH) ||
-        !sf.EnsureRenderTargets(gbufW, gbufH)) {
+        !sf.EnsureRenderTargets(gbufW, gbufH, useSimpleTrans)) {
         return false;
     }
     ID3D12Resource* hdrTarget = g_FinalPostPass.PrepareHdrTarget(mDevice, outW, outH);
@@ -1664,7 +1670,7 @@ bool D3D12Runtime::RecordSimplePtSplice(
     bool resetHist = false;
     {
         std::lock_guard<std::mutex> lock(mMutex);
-        resetHist         = mResetDlssHistory || !mSimplePtCam.HasPrevFrame();
+        resetHist         = mResetDlssHistory || !mSimplePtCam.HasPrevFrame() || (mPendingResizeResetFrames > 0u);
         mResetDlssHistory = false;
         mFrameRes.renderWidth  = scaledW;
         mFrameRes.renderHeight = scaledH;
@@ -1710,7 +1716,32 @@ bool D3D12Runtime::RecordSimplePtSplice(
     auto& tel = core::FrameTelemetry::Instance();
     const bool doTel = tel.EnsureResources(mDevice, mCommandQueue);
     const uint32_t telSlot = doTel ? tel.BeginSpliceSlot(frameIdx, false) : 0u;
-    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A1Start);
+    if (doTel) {
+        tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A2Start);
+    }
+    // 2b. Track 2 Phase A: GPU-Skin Simple-Mode Actors & Build Per-Frame Dynamic Entity BLAS
+    if (submittedLists != nullptr && actorStartIdx <= actorEndIdx) {
+        auto& actorCap = dxr::ActorGeometryCapture::Instance();
+        if (mPendingResizeResetFrames >= 5u) {
+            actorCap.ResetAllCaptures();
+            dxr::AccelerationStructureManager::SetActiveGpuActorBlas(0ull, 0u);
+            tel.RecordSceneCounts(mActiveTlasInstances, mActiveEmissiveCount, 0u, 0u);
+        } else {
+            actorCap.Initialize(mDevice);
+            const float* prevCamPos = mSimplePtCam.HasPrevFrame() ? mSimplePtCam.PrevCameraPos() : mSimplePtCam.CameraPos();
+            const auto actorRes = actorCap.DispatchAndBuildBlas(
+                cmdList, submittedLists, actorStartIdx, actorEndIdx, mSimplePtCam.CameraPos(), slotIdx,
+                sf.HasActorGbufPipeline(), prevCamPos
+            );
+            dxr::AccelerationStructureManager::SetActiveGpuActorBlas(actorRes.blasVa, actorRes.triCount);
+            tel.RecordSceneCounts(mActiveTlasInstances, mActiveEmissiveCount, actorRes.drawCount, actorRes.triCount);
+        }
+    } else {
+        dxr::AccelerationStructureManager::SetActiveGpuActorBlas(0ull, 0u);
+    }
+    if (doTel) {
+        tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostActorSkin);
+    }
 
     // 3. Stage 0: Build DXR 1.1 BLAS + TLAS + Emissive Light Grid
     ID3D12Resource* tlas = nullptr;
@@ -1725,7 +1756,10 @@ bool D3D12Runtime::RecordSimplePtSplice(
         std::lock_guard<std::mutex> lock(mMutex);
         tlas = mTlasResource;
     }
-    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostTlas);
+    if (doTel) {
+        tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostTlas);
+        tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A1Start);
+    }
 
     // 4. Stage 1: GPU-Driven 1-Draw Terrain + Actor G-Buffer + Hi-Z into clean 5 semantic MRTs
     //    (Native 4K unjittered on Desktop8GB+; internal scaled res on 4GB low-VRAM tier)
@@ -1733,7 +1767,9 @@ bool D3D12Runtime::RecordSimplePtSplice(
     if (!sf.ExecuteFrame(
             cmdList, mSimplePtCam, gbufRenderJitter, frameIdx, slotIdx,
             completedFence, nextFenceVal,
-            nullptr, D3D12_RESOURCE_STATE_DEPTH_WRITE, 0u, 0u, false)) {
+            nullptr, D3D12_RESOURCE_STATE_DEPTH_WRITE, 0u, 0u, camSnap.IsDepthInverted(),
+            nullptr, DXGI_FORMAT_UNKNOWN, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            nullptr, nullptr, useSimpleTrans)) {
         return false;
     }
 
@@ -1754,7 +1790,10 @@ bool D3D12Runtime::RecordSimplePtSplice(
     } else {
         mStateTracker->TransitionSimplePreRayQuery(cmdList, tlas);
     }
-    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A1End);
+    if (doTel) {
+        tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_A1End);
+        tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostTransUnp);
+    }
 
     // 5. Stage 2: Full DXR 1.1 Path Tracer (B0 Light Tree + B1..B3 2-Bounce SHaRC + B4v/B4a/B4b)
     abi::VibrantPtFrameResources execRes{};
@@ -1776,6 +1815,7 @@ bool D3D12Runtime::RecordSimplePtSplice(
         cmdList, execRes, *mStateTracker, mSimplePtCam, jitter, frameIdx,
         doTel ? tel.QueryHeap() : nullptr, rqTsBase
     );
+    if (doTel) tel.MarkQueryRangeWritten(telSlot, core::FrameTelemetry::kQ_PostB0, 7u);
 
     // 6. Stage 3: RR-free Demodulated SVGF (bypassed when DLSS-RR active) -> DLSS-RR / FSR / XeSS
     mStateTracker->TransitionRenderDragonPreDLSSRR(cmdList);
@@ -1812,6 +1852,23 @@ bool D3D12Runtime::RecordSimplePtSplice(
         cmdList->ResourceBarrier(2u, toCopy);
     }
     if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostDlss);
+
+    // 6.5. Stage C2: Post-DLSS Native-Res Translucent Water / Glass / Ice / Gel / Nether Portal Composite
+    const bool hasSimpleTrans = useSimpleTrans && sf.HasTranslucentTargets();
+    if (hasSimpleTrans && mTranslucentCb) {
+        D3D12_RESOURCE_BARRIER uavHdr{};
+        uavHdr.Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uavHdr.UAV.pResource = hdrTarget;
+        cmdList->ResourceBarrier(1u, &uavHdr);
+        abi::VibrantPtFrameResources transRes = execRes;
+        transRes.colortex5 = hdrTarget;
+        transRes.colortex6 = sf.TransC6Resource();
+        transRes.colortex7 = sf.TransC7Resource();
+        transRes.depthtex0 = sf.TransDepthD32fResource();
+        mTranslucentCb(cmdList, transRes, sf.DepthD32fResource());
+        cmdList->ResourceBarrier(1u, &uavHdr);
+    }
+    if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostC2);
 
     // 7. Stage 4: Sync BedrockLOD Distant Horizon & Run FinalPostPass (AgX/Filmic + Bloom + Style Packs + LOD)
     float ba[28]{};
@@ -1903,7 +1960,7 @@ bool D3D12Runtime::RecordSimplePtSplice(
         lodCtx.d3d12YDown             = 1u;
         lodCtx.inNativeVvBypass       = 0u;
         lodCtx.nativeOpaqueDepth      = sf.DepthD32fResource();
-        lodCtx.nativeTranslucentDepth = sf.DepthD32fResource();
+        lodCtx.nativeTranslucentDepth = hasSimpleTrans ? sf.TransDepthD32fResource() : sf.DepthD32fResource();
         interop::InteropHost::Instance().RecordLodPasses(mDevice, cmdList, lodCtx, lodOut);
     }
 
@@ -1936,6 +1993,10 @@ bool D3D12Runtime::RecordSimplePtSplice(
     if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostGlass);
     abi::VibrantPtFrameResources postRes = execRes;
     postRes.colortex5 = mRdOutputLdr.Get();
+    if (hasSimpleTrans) {
+        postRes.colortex6 = sf.TransC6Resource();
+        postRes.colortex7 = sf.TransC7Resource();
+    }
     g_FinalPostPass.Dispatch(
         cmdList, postRes, execRes.colortex0, true, mSimplePtCam, postSettings,
         core::SettingsStore::Instance().EyeMedium(), frameTimeSec,
@@ -1948,15 +2009,66 @@ bool D3D12Runtime::RecordSimplePtSplice(
     );
     if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_PostFinalPost);
 
-    // 8. Stage 5: Restore Simple G-buffers & Composite Final Path-Traced LDR + Converted Depth onto Mojang SimpleColor/Depth
+    // 8. Stage 5: World-Space Entity Relighting + Translucent Composite onto mRdOutputLdr, then Blit onto Mojang SimpleColor
     if (doTel) tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_BStart);
+    bool entitiesRelit = false;
+    if (mSimpleEntityRelightCb && sf.DepthD32fResource() != nullptr) {
+        // Transition Mojang simpleColor & simpleDepth to NON_PIXEL_SHADER_RESOURCE for compute relighting
+        // (sf.DepthD32fResource() is already in NON_PIXEL_SHADER_RESOURCE from Stage 2..4!)
+        D3D12_RESOURCE_BARRIER relPre[3]{};
+        uint32_t rpn = 0u;
+        relPre[rpn].Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        relPre[rpn].UAV.pResource = mRdOutputLdr.Get();
+        ++rpn;
+        if (curColorState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            relPre[rpn].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            relPre[rpn].Transition.pResource   = targets.simpleColor;
+            relPre[rpn].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            relPre[rpn].Transition.StateBefore = curColorState;
+            relPre[rpn].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            ++rpn;
+        }
+        if (curDepthState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+            relPre[rpn].Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            relPre[rpn].Transition.pResource   = targets.simpleDepth;
+            relPre[rpn].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            relPre[rpn].Transition.StateBefore = curDepthState;
+            relPre[rpn].Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            ++rpn;
+        }
+        cmdList->ResourceBarrier(rpn, relPre);
+
+        entitiesRelit = mSimpleEntityRelightCb(
+            cmdList,
+            mRdOutputLdr.Get(),
+            targets.simpleColor, targets.simpleColorFmt,
+            targets.simpleDepth,
+            hasSimpleTrans ? sf.TransDepthD32fResource() : sf.DepthD32fResource(),
+            camSnap.IsDepthInverted()
+        );
+
+        // Restore Mojang simpleColor & simpleDepth before CompositeFinalLdrToSimple
+        D3D12_RESOURCE_BARRIER relPost[3]{};
+        uint32_t rqn = 0u;
+        relPost[rqn].Type          = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        relPost[rqn].UAV.pResource = mRdOutputLdr.Get();
+        ++rqn;
+        for (uint32_t bi = 1u; bi < rpn; ++bi) {
+            relPost[rqn] = relPre[bi];
+            std::swap(relPost[rqn].Transition.StateBefore, relPost[rqn].Transition.StateAfter);
+            ++rqn;
+        }
+        cmdList->ResourceBarrier(rqn, relPost);
+    }
+
     sf.TransitionGbuffersForRayQuery(cmdList, false);
     const bool compOk = sf.CompositeFinalLdrToSimple(
         cmdList, slotIdx,
         mRdOutputLdr.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         targets.simpleColor, targets.simpleColorFmt, curColorState,
         targets.simpleDepth, curDepthState,
-        mSimplePtCam, camSnap.IsDepthInverted()
+        mSimplePtCam, camSnap.IsDepthInverted(),
+        entitiesRelit
     );
     if (doTel) {
         tel.WriteTimestamp(cmdList, telSlot, core::FrameTelemetry::kQ_BEnd);
@@ -2047,6 +2159,13 @@ bool D3D12Runtime::RecordSimplePtSplice(
         }
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mPendingResizeResetFrames > 0u) {
+            --mPendingResizeResetFrames;
+        }
+        SetResizeResetFramesRemaining(mPendingResizeResetFrames);
+    }
     mStateTracker->AdvanceRenderDragonPingPong();
     mSimplePtCam.CommitExecutedFrame();
 

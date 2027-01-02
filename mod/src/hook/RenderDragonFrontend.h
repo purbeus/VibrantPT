@@ -106,6 +106,7 @@ public:
     [[nodiscard]] bool IsSimpleResolveCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsSimpleHandClearCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] uint32_t GetSimpleSceneDrawCount(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool HasSimpleUiDraws(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool TryGetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES& outState) const noexcept;
     [[nodiscard]] bool TryGetSimpleDepthStateAfter(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES& outState) const noexcept;
     [[nodiscard]] D3D12_RESOURCE_STATES GetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList) const noexcept;
@@ -125,12 +126,15 @@ public:
     [[nodiscard]] bool IsCommandListMainOpaqueGbuf(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListActorPrepassOnOpaque(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListSimpleTerrainChunk(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsCommandListSimpleActorOnScene(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsCommandListSimpleWeatherOnScene(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListMeshFallbackPrepass(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListSelectionOutline(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool ShouldSkipDispatch(ID3D12GraphicsCommandList* cmdList, uint32_t gx, uint32_t gy, uint32_t gz) noexcept;
     [[nodiscard]] ID3D12PipelineState* ResolveNeutralPsoForDispatch(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState** outOrigPso = nullptr) noexcept;
     [[nodiscard]] ID3D12PipelineState* ResolveSelectionOutlinePso(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState* origPso) const noexcept;
     [[nodiscard]] ID3D12PipelineState* ResolveCompanionPso(ID3D12GraphicsCommandList* cmdList, ID3D12PipelineState* origPso, bool* outNeedsStencilRefFF = nullptr) const noexcept;
+    [[nodiscard]] ID3D12PipelineState* ResolveSimpleWeatherPso(ID3D12PipelineState* origPso) const noexcept;
     [[nodiscard]] bool IsGbufDoneCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsSsrCompositeCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsForwardBeginCmdList(ID3D12GraphicsCommandList* cmdList) const noexcept;
@@ -175,6 +179,8 @@ private:
         SelectionOutline      = 11u, // w89: BlockSelectionOutline.material.bin -> companion HDR sentinel PS for dynamic-contrast outlines
         SimpleTerrainChunk    = 12u, // Phase 5C: Exact zero-collision RenderChunk/RenderChunkBillboard/TextureShiftRenderChunk digests
         VvVolumetricCompute   = 13u, // Exact ClearVolume/PopulateVolume/VolumetricsShadows CS digests (zero gx/gy heuristic!)
+        SimpleActor           = 14u, // Track 2 Phase A/B: Exact Simple-mode Actor*/ActorBase/Entity VS digests
+        SimpleWeather         = 15u, // Pass 4: Exact Simple-mode Weather.material.bin rain/snow digests
     };
 
     static constexpr uint32_t kCmdSkipTableSize = 512u;
@@ -189,6 +195,7 @@ private:
         std::atomic<uint8_t>   hasBarrierOrDispatch{ 0u };
         std::atomic<uint8_t>   isMeshFallback{ 0u }; // 1=MeshFallbackPrepass (0x80) recorded on this cmdList
         std::atomic<uint8_t>   isSimpleScene{ 0u };  // 1=Simple-mode sceneColor+sceneDepth currently bound on this cmdList
+        std::atomic<uint8_t>   hasSimpleUi{ 0u };    // 1=exact UiKeep PSO draw recorded while Simple scene bound
     };
     struct CachedResDesc {
         uint64_t    width  = 0ull;
@@ -270,6 +277,7 @@ private:
     std::unordered_map<ID3D12PipelineState*, PsoClass>                            mPsoClasses;
     std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mNeutralPsoMap;
     std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mSelectionPsoMap;
+    std::unordered_map<ID3D12PipelineState*, Microsoft::WRL::ComPtr<ID3D12PipelineState>> mSimpleWeatherPsoMap;
     std::unordered_map<ID3D12PipelineState*, CompanionPsoEntry>                   mCompanionPsoMap;
     mutable std::array<CmdSkipEntry, kCmdSkipTableSize> mCmdSkipTable{};
 };

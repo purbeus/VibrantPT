@@ -930,7 +930,7 @@ float EvaluateCloudShadowFactor(float3 worldPos, float3 sunDir) {
     float  sunY    = max(sunDir.y, 0.22);
     float  alt1    = clamp(g_BiomeCloudParams.z, 140.0, 250.0);
     float  alt     = max(alt1 - worldPos.y, 8.0);
-    float  wind    = g_CloudShapeMotion.x * 0.55;
+    float  wind    = g_CloudShapeMotion.x;
     float2 drift   = float2(wind, wind * 0.14);
     float2 projXZ  = worldPos.xz + sunDir.xz * (alt / sunY) + drift;
     // Exact lower-deck density field from EvaluateBlockyCloudsEx (cellSize=10.0, macro=0.11, detail=0.21, front=0.026)
@@ -944,7 +944,9 @@ float EvaluateCloudShadowFactor(float3 worldPos, float3 sunDir) {
     float  thBase  = lerp(0.74, 0.34, saturate(g_BiomeCloudParams.x));
     float  thr     = lerp(thBase, min(thBase, 0.43), saturate(g_SkyZenith.w));
     float  occ     = smoothstep(thr - 0.05, thr + 0.11, dens);
-    return 1.0 - occ * saturate(g_VvParityParamsA.x) * mistFade * 0.58;
+    float  covFade = smoothstep(0.18, 0.45, g_BiomeCloudParams.x);
+    float  elFade  = smoothstep(0.10, 0.25, sunDir.y);
+    return 1.0 - occ * saturate(g_VvParityParamsA.x) * mistFade * covFade * elFade * 0.36;
 #else
     return 1.0;
 #endif

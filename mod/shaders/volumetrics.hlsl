@@ -120,7 +120,7 @@ float3 EvalVolumetricSunScattering(float3 viewDir, float maxDist, float skyVis, 
     float  density   = lerp(0.0024, 0.0062, sunsetFac) * fogBoost * horizonW;
     float3 warmTint  = lerp(float3(1.0, 0.96, 0.88), float3(1.18, 0.82, 0.52), sunsetFac * saturate(g_SkyCloudParams.y));
     float3 shaftCol  = g_SunRadiance.rgb * warmTint * (visAcc * phase * density * cScale * g_LightingTuningA.z);
-    return min(shaftCol, float3(1.15, 0.95, 0.78) * max(g_LightingTuningA.z, 1.0));
+    return min(shaftCol, float3(0.72, 0.58, 0.44) * max(g_LightingTuningA.z, 1.0));
 }
 
 float3 EvalVolumetricBlocklight(float3 viewDir, float maxDist, float skyVis, bool isSkyRay, inout uint rng) {

@@ -50,6 +50,11 @@ thread_local std::atomic<uint32_t>*     tl_SimpleDraws   = nullptr;
 std::atomic<ID3D12GraphicsCommandList*> g_HandForwardCmdList{ nullptr };
 std::unordered_set<std::string>         g_SkipMatDigests;
 std::unordered_set<std::string>         g_ActorPrepassDigests;
+std::unordered_set<std::string>         g_SimpleActorStdDigests;       // Single-texture Actor.material.bin (unified G-buffer eligible)
+std::unordered_set<std::string>         g_SimpleActorMultiDigests;     // Multi-layer/tinted ActorBanner/Tint/Pattern/Glint/MultiTexture (BLAS only; lit by simple_entity_relight)
+std::unordered_set<std::string>         g_SimpleActorBaseDigests;
+std::unordered_set<std::string>         g_SimpleEntityDigests;
+std::unordered_set<std::string>         g_SimpleWeatherDigests;
 std::unordered_set<std::string>         g_WaterPrepassDigests;
 std::unordered_set<std::string>         g_SkipComputeDigests;
 std::unordered_set<std::string>         g_SkipVolComputeDigests;
@@ -150,6 +155,11 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     };
     std::unordered_set<std::string> skipCand, keepUsed, actorCand, nonActorUsed, waterCand, nonWaterUsed, selCand, nonSelUsed;
     std::unordered_set<std::string> simpleChunkCand, nonSimpleChunkUsed;
+    std::unordered_set<std::string> simpleActStdCand, nonSimpleActStdUsed;
+    std::unordered_set<std::string> simpleActMultiCand, nonSimpleActMultiUsed;
+    std::unordered_set<std::string> simpleActBaseCand, nonSimpleActBaseUsed;
+    std::unordered_set<std::string> simpleEntCand, nonSimpleEntUsed;
+    std::unordered_set<std::string> simpleWeatherCand, nonSimpleWeatherUsed;
     std::unordered_set<std::string> csSkipCand, csSkipVolCand, csNeutVolCand, csNeutExpCand, csKeepUsed;
     for (const auto& ent : std::filesystem::directory_iterator(matDir, ec)) {
         if (!ent.is_regular_file()) continue;
@@ -174,10 +184,20 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
         const bool isFwdActor   = (fn == "ActorForwardPBR.material.bin" || fn == "ActorMultiTextureForwardPBR.material.bin" ||
                                    fn == "ActorPatternForwardPBR.material.bin" || fn == "ActorTintForwardPBR.material.bin" ||
                                    fn == "ActorGlintForwardPBR.material.bin" || fn == "ActorPatternGlintForwardPBR.material.bin");
-        const bool isFwdPart    = (fn == "ParticleForwardPBR.material.bin");
+        const bool isFwdPart    = (fn == "ParticleForwardPBR.material.bin" || fn == "WeatherForwardPBR.material.bin");
         const bool isSimpleChunk = (fn == "RenderChunk.material.bin" ||
                                     fn == "RenderChunkBillboard.material.bin" ||
                                     fn == "TextureShiftRenderChunk.material.bin");
+        const bool isSimpleActStd   = (fn == "Actor.material.bin");
+        const bool isSimpleActMulti = (fn == "ActorBanner.material.bin" ||
+                                       fn == "ActorGlint.material.bin" ||
+                                       fn == "ActorMultiTexture.material.bin" ||
+                                       fn == "ActorPattern.material.bin" ||
+                                       fn == "ActorPatternGlint.material.bin" ||
+                                       fn == "ActorTint.material.bin");
+        const bool isSimpleActBase  = (fn == "ActorBase.material.bin");
+        const bool isSimpleEnt     = (fn == "Entity.material.bin");
+        const bool isSimpleWeather = (fn == "Weather.material.bin");
         std::ifstream mf(ent.path(), std::ios::binary); if (!mf.is_open()) continue;
         std::vector<uint8_t> buf((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
         for (size_t o = 0u; o + 32u <= buf.size(); ++o) {
@@ -214,6 +234,11 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
                         if (isWater) waterCand.insert(d); else nonWaterUsed.insert(d);
                         if (isSelMat) selCand.insert(d); else nonSelUsed.insert(d);
                         if (isSimpleChunk) simpleChunkCand.insert(d); else nonSimpleChunkUsed.insert(d);
+                        if (isSimpleActStd) simpleActStdCand.insert(d); else nonSimpleActStdUsed.insert(d);
+                        if (isSimpleActMulti) simpleActMultiCand.insert(d); else nonSimpleActMultiUsed.insert(d);
+                        if (isSimpleActBase) simpleActBaseCand.insert(d); else nonSimpleActBaseUsed.insert(d);
+                        if (isSimpleEnt) simpleEntCand.insert(d); else nonSimpleEntUsed.insert(d);
+                        if (isSimpleWeather) simpleWeatherCand.insert(d); else nonSimpleWeatherUsed.insert(d);
                         if (isActor) actorCand.insert(std::move(d)); else if (!isActorPartner) nonActorUsed.insert(std::move(d));
                     }
                     o += sz - 1u;
@@ -226,15 +251,23 @@ void EnsureSkipMaterialDigestsLoaded() noexcept {
     for (const auto& d : waterCand)     { if (nonWaterUsed.find(d) == nonWaterUsed.end()) g_WaterPrepassDigests.insert(d); }
     for (const auto& d : selCand)       { if (nonSelUsed.find(d) == nonSelUsed.end()) g_SelOutlineDigests.insert(d); }
     for (const auto& d : simpleChunkCand) { if (nonSimpleChunkUsed.find(d) == nonSimpleChunkUsed.end()) g_SimpleTerrainChunkDigests.insert(d); }
+    for (const auto& d : simpleActStdCand)   { if (nonSimpleActStdUsed.find(d) == nonSimpleActStdUsed.end())     g_SimpleActorStdDigests.insert(d); }
+    for (const auto& d : simpleActMultiCand) { if (nonSimpleActMultiUsed.find(d) == nonSimpleActMultiUsed.end()) g_SimpleActorMultiDigests.insert(d); }
+    for (const auto& d : simpleActBaseCand)  { if (nonSimpleActBaseUsed.find(d) == nonSimpleActBaseUsed.end())   g_SimpleActorBaseDigests.insert(d); }
+    for (const auto& d : simpleEntCand)     { if (nonSimpleEntUsed.find(d) == nonSimpleEntUsed.end())         g_SimpleEntityDigests.insert(d); }
+    for (const auto& d : simpleWeatherCand) { if (nonSimpleWeatherUsed.find(d) == nonSimpleWeatherUsed.end()) g_SimpleWeatherDigests.insert(d); }
     for (const auto& d : csSkipCand)    { if (csKeepUsed.find(d) == csKeepUsed.end()) g_SkipComputeDigests.insert(d); }
     for (const auto& d : csSkipVolCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_SkipVolComputeDigests.insert(d); }
     for (const auto& d : csNeutVolCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_NeutralVolumeDigests.insert(d); }
     for (const auto& d : csNeutExpCand) { if (csKeepUsed.find(d) == csKeepUsed.end()) g_NeutralExposureDigests.insert(d); }
     char mdbuf[256]{};
     std::snprintf(mdbuf, sizeof(mdbuf),
-        "[RD_PSO_DIGESTS] matDir=\"%s\" actor=%zu sel=%zu simpleChunk=%zu vol=%zu exp=%zu",
+        "[RD_PSO_DIGESTS] matDir=\"%s\" actor=%zu simpleActor=%zu(%zu/%zu/%zu) sel=%zu simpleChunk=%zu vol=%zu exp=%zu",
         matDir.string().c_str(),
-        g_ActorPrepassDigests.size(), g_SelOutlineDigests.size(), g_SimpleTerrainChunkDigests.size(),
+        g_ActorPrepassDigests.size(),
+        g_SimpleActorStdDigests.size() + g_SimpleActorBaseDigests.size() + g_SimpleEntityDigests.size(),
+        g_SimpleActorStdDigests.size(), g_SimpleActorBaseDigests.size(), g_SimpleEntityDigests.size(),
+        g_SelOutlineDigests.size(), g_SimpleTerrainChunkDigests.size(),
         g_NeutralVolumeDigests.size(), g_NeutralExposureDigests.size());
     D3D12Runtime::LogInfoLine(mdbuf);
 }
@@ -276,6 +309,21 @@ bool IsSimpleTerrainChunkShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHA
     if (g_SimpleTerrainChunkDigests.empty()) return false;
     if (ps.pShaderBytecode && ps.BytecodeLength >= 32u && g_SimpleTerrainChunkDigests.count(ExtractDxbcHex16(ps.pShaderBytecode, ps.BytecodeLength))) return true;
     if (vs.pShaderBytecode && vs.BytecodeLength >= 32u && g_SimpleTerrainChunkDigests.count(ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength))) return true;
+    return false;
+}
+bool ClassifySimpleActorVsShader(const D3D12_SHADER_BYTECODE& vs, uint32_t& outModelReg, uint32_t& outBonesReg, bool& outAllowUnifiedGbuf) noexcept {
+    if (vs.pShaderBytecode == nullptr || vs.BytecodeLength < 32u) return false;
+    const std::string h = ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength);
+    if (g_SimpleActorStdDigests.count(h) > 0u)   { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = true;  return true; }
+    if (g_SimpleActorMultiDigests.count(h) > 0u) { outModelReg = 10u; outBonesReg = 27u; outAllowUnifiedGbuf = false; return true; }
+    if (g_SimpleActorBaseDigests.count(h) > 0u)  { outModelReg = 8u;  outBonesReg = 24u; outAllowUnifiedGbuf = true;  return true; }
+    if (g_SimpleEntityDigests.count(h) > 0u)     { outModelReg = 2u;  outBonesReg = 22u; outAllowUnifiedGbuf = true;  return true; }
+    return false;
+}
+bool IsSimpleWeatherShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps) noexcept {
+    if (g_SimpleWeatherDigests.empty()) return false;
+    if (ps.pShaderBytecode && ps.BytecodeLength >= 32u && g_SimpleWeatherDigests.count(ExtractDxbcHex16(ps.pShaderBytecode, ps.BytecodeLength))) return true;
+    if (vs.pShaderBytecode && vs.BytecodeLength >= 32u && g_SimpleWeatherDigests.count(ExtractDxbcHex16(vs.pShaderBytecode, vs.BytecodeLength))) return true;
     return false;
 }
 bool IsSelectionOutlineShader(const D3D12_SHADER_BYTECODE& vs, const D3D12_SHADER_BYTECODE& ps) noexcept {
@@ -473,6 +521,7 @@ void RenderDragonFrontend::ClearCmdSkipTable() noexcept {
         slot.hasBarrierOrDispatch.store(0u, std::memory_order_relaxed);
         slot.isMeshFallback.store(0u, std::memory_order_relaxed);
         slot.isSimpleScene.store(0u, std::memory_order_relaxed);
+        slot.hasSimpleUi.store(0u, std::memory_order_relaxed);
         slot.origPso.store(0u, std::memory_order_relaxed);
         slot.cmdPtr.store(0u, std::memory_order_release);
     }
@@ -497,6 +546,8 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
             D3D12Runtime::LogInfoLine(lbuf);
         }
     }
+    uint32_t simpleActModelReg = 8u, simpleActBonesReg = 24u;
+    bool simpleActAllowUnified = false;
     const bool isLineWorldPso = (desc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE &&
                                  desc->DSVFormat != DXGI_FORMAT_UNKNOWN && desc->NumRenderTargets == 1u &&
                                  (desc->RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT || desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_FLOAT));
@@ -518,6 +569,45 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
         dxr::ActorGeometryCapture::Instance().RegisterActorPso(pso, desc->InputLayout, desc->VS);
     } else if (IsWaterPrepassShader(desc->VS, desc->PS)) {
         cls = PsoClass::WaterPrepass;
+    } else if (desc->NumRenderTargets == 1u && desc->DSVFormat != DXGI_FORMAT_UNKNOWN &&
+               IsSimpleWeatherShader(desc->VS, desc->PS)) {
+        cls = PsoClass::SimpleWeather;
+        if (device != nullptr && desc->pRootSignature != nullptr) {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC wd = *desc;
+            wd.SampleDesc.Count   = 1u;
+            wd.SampleDesc.Quality = 0u;
+            wd.NumRenderTargets   = 1u;
+            wd.RTVFormats[0]      = DXGI_FORMAT_R8G8B8A8_UNORM;
+            for (UINT r = 1u; r < 8u; ++r) wd.RTVFormats[r] = DXGI_FORMAT_UNKNOWN;
+            wd.DSVFormat          = DXGI_FORMAT_D32_FLOAT;
+            wd.DepthStencilState.DepthEnable    = TRUE;
+            wd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            wd.DepthStencilState.StencilEnable  = FALSE;
+            wd.BlendState.AlphaToCoverageEnable = FALSE;
+            wd.BlendState.IndependentBlendEnable = FALSE;
+            auto& rt0 = wd.BlendState.RenderTarget[0];
+            rt0.BlendEnable           = TRUE;
+            rt0.LogicOpEnable         = FALSE;
+            rt0.SrcBlend              = D3D12_BLEND_SRC_ALPHA;
+            rt0.DestBlend             = D3D12_BLEND_INV_SRC_ALPHA;
+            rt0.BlendOp               = D3D12_BLEND_OP_ADD;
+            rt0.SrcBlendAlpha         = D3D12_BLEND_ONE;
+            rt0.DestBlendAlpha        = D3D12_BLEND_INV_SRC_ALPHA;
+            rt0.BlendOpAlpha          = D3D12_BLEND_OP_ADD;
+            rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            Microsoft::WRL::ComPtr<ID3D12PipelineState> wPso;
+            if (SUCCEEDED(device->CreateGraphicsPipelineState(&wd, IID_PPV_ARGS(&wPso))) && wPso) {
+                std::unique_lock<std::shared_mutex> wlk(mPsoMutex);
+                mSimpleWeatherPsoMap[pso] = std::move(wPso);
+            }
+        }
+    } else if (desc->NumRenderTargets == 1u && desc->DSVFormat != DXGI_FORMAT_UNKNOWN &&
+               ClassifySimpleActorVsShader(desc->VS, simpleActModelReg, simpleActBonesReg, simpleActAllowUnified)) {
+        cls = PsoClass::SimpleActor;
+        mClassifiedActorPsos.fetch_add(1u, std::memory_order_relaxed);
+        dxr::ActorGeometryCapture::Instance().RegisterActorPso(
+            pso, desc->InputLayout, desc->VS, simpleActModelReg, simpleActBonesReg, simpleActAllowUnified
+        );
     } else if (desc->NumRenderTargets == 3u &&
                desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_UINT &&
                desc->RTVFormats[1] == DXGI_FORMAT_R8G8B8A8_UNORM &&
@@ -875,6 +965,7 @@ void RenderDragonFrontend::OnCommandListReset(ID3D12GraphicsCommandList* cmdList
         e->isOpaqueMrt.store(0u, std::memory_order_relaxed); e->hasBarrierOrDispatch.store(0u, std::memory_order_relaxed);
         e->isMeshFallback.store(0u, std::memory_order_relaxed);
         e->isSimpleScene.store(0u, std::memory_order_relaxed);
+        e->hasSimpleUi.store(0u, std::memory_order_relaxed);
         e->origPso.store(0u, std::memory_order_relaxed);
     }
     if (tl_LastCmd == cmdList) {
@@ -1456,6 +1547,14 @@ uint32_t RenderDragonFrontend::GetSimpleSceneDrawCount(ID3D12GraphicsCommandList
     return 0u;
 }
 
+bool RenderDragonFrontend::HasSimpleUiDraws(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    if (const auto* e = FindCmdEntry(cmdList)) {
+        return e->hasSimpleUi.load(std::memory_order_relaxed) != 0u;
+    }
+    return false;
+}
+
 bool RenderDragonFrontend::TryGetSimpleColorStateAfter(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES& outState) const noexcept {
     if (!mEnabled || cmdList == nullptr) return false;
     std::lock_guard<std::mutex> lock(mMutex);
@@ -1536,27 +1635,40 @@ bool RenderDragonFrontend::ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) co
     if (om == 3u || pso == static_cast<uint8_t>(PsoClass::AllowGeom)) {
         mOpaquePrepassDraws.fetch_add(1u, std::memory_order_relaxed);
     }
-    if (!mLastFrameSpliced.load(std::memory_order_relaxed)) {
-        bool inSimpleScene = false;
-        if (tl_LastCmd == cmdList) {
-            if (tl_IsSimpleScene != 0u && tl_SimpleDraws != nullptr) {
-                tl_SimpleDraws->fetch_add(1u, std::memory_order_relaxed);
-                inSimpleScene = true;
-            }
-        } else if (const auto* e = FindCmdEntry(cmdList); e != nullptr && e->isSimpleScene.load(std::memory_order_relaxed) != 0u) {
-            const_cast<CmdSkipEntry*>(e)->simpleDraws.fetch_add(1u, std::memory_order_relaxed);
+    // Count Simple-mode world vs UI draws unconditionally (immune to stale mLastFrameSpliced on live VV -> Simple switch)
+    bool inSimpleScene = false;
+    if (tl_LastCmd == cmdList) {
+        if (tl_IsSimpleScene != 0u && tl_SimpleDraws != nullptr) {
             inSimpleScene = true;
+            if (pso == static_cast<uint8_t>(PsoClass::UiKeep)) {
+                if (const auto* e = FindCmdEntry(cmdList)) {
+                    const_cast<CmdSkipEntry*>(e)->hasSimpleUi.store(1u, std::memory_order_relaxed);
+                }
+            } else {
+                tl_SimpleDraws->fetch_add(1u, std::memory_order_relaxed);
+            }
         }
+    } else if (const auto* e = FindCmdEntry(cmdList); e != nullptr && e->isSimpleScene.load(std::memory_order_relaxed) != 0u) {
+        inSimpleScene = true;
+        if (pso == static_cast<uint8_t>(PsoClass::UiKeep)) {
+            const_cast<CmdSkipEntry*>(e)->hasSimpleUi.store(1u, std::memory_order_relaxed);
+        } else {
+            const_cast<CmdSkipEntry*>(e)->simpleDraws.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+    if (inSimpleScene) {
         // Phase 5C: When GPU-driven Simple Frontend is active with uploaded chunks, suppress ONLY exact
         // RenderChunk* (163 zero-collision digests) and Clouds/Sky/SunMoon/Stars (106 zero-collision digests).
         // Mobs, banners, chests, shulkers, signs, beacon beams, particles, held items, and UI stay 100% intact!
-        if (inSimpleScene &&
-            (pso == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk) ||
+        if ((pso == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk) ||
              pso == static_cast<uint8_t>(PsoClass::ExactSkip)) &&
             mSkipSimpleTerrainChunks.load(std::memory_order_relaxed)) {
             mSkippedSimpleTerrainDraws.fetch_add(1u, std::memory_order_relaxed);
             return true;
         }
+        return false;
+    }
+    if (!mLastFrameSpliced.load(std::memory_order_relaxed)) {
         return false;
     }
     if (pso == static_cast<uint8_t>(PsoClass::UiKeep) ||
@@ -1579,7 +1691,7 @@ bool RenderDragonFrontend::ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) co
         mSkippedVvDraws.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
-    if (om == 3u || pso == static_cast<uint8_t>(PsoClass::AllowGeom) || pso == static_cast<uint8_t>(PsoClass::ActorPrepass)) {
+    if (om == 3u || pso == static_cast<uint8_t>(PsoClass::AllowGeom) || pso == static_cast<uint8_t>(PsoClass::ActorPrepass) || pso == static_cast<uint8_t>(PsoClass::SimpleActor)) {
         return false;
     }
     if ((pso == static_cast<uint8_t>(PsoClass::DeadVvPost) || om == 2u) && mSkipVvActive.load(std::memory_order_relaxed)) {
@@ -1612,6 +1724,27 @@ bool RenderDragonFrontend::IsCommandListSimpleTerrainChunk(ID3D12GraphicsCommand
     if (tl_LastCmd == cmdList) return tl_PsoSkip == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk);
     const auto* e = FindCmdEntry(cmdList);
     return (e != nullptr) && (e->psoSkip.load(std::memory_order_relaxed) == static_cast<uint8_t>(PsoClass::SimpleTerrainChunk));
+}
+
+bool RenderDragonFrontend::IsCommandListSimpleActorOnScene(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    if (tl_LastCmd == cmdList) return tl_IsSimpleScene != 0u && tl_PsoSkip == static_cast<uint8_t>(PsoClass::SimpleActor);
+    const auto* e = FindCmdEntry(cmdList);
+    return (e != nullptr) && (e->isSimpleScene.load(std::memory_order_relaxed) != 0u) && (e->psoSkip.load(std::memory_order_relaxed) == static_cast<uint8_t>(PsoClass::SimpleActor));
+}
+
+bool RenderDragonFrontend::IsCommandListSimpleWeatherOnScene(ID3D12GraphicsCommandList* cmdList) const noexcept {
+    if (!mEnabled || cmdList == nullptr) return false;
+    if (tl_LastCmd == cmdList) return tl_IsSimpleScene != 0u && tl_PsoSkip == static_cast<uint8_t>(PsoClass::SimpleWeather);
+    const auto* e = FindCmdEntry(cmdList);
+    return (e != nullptr) && (e->isSimpleScene.load(std::memory_order_relaxed) != 0u) && (e->psoSkip.load(std::memory_order_relaxed) == static_cast<uint8_t>(PsoClass::SimpleWeather));
+}
+
+ID3D12PipelineState* RenderDragonFrontend::ResolveSimpleWeatherPso(ID3D12PipelineState* origPso) const noexcept {
+    if (!mEnabled || origPso == nullptr) return nullptr;
+    std::shared_lock<std::shared_mutex> lk(mPsoMutex);
+    auto it = mSimpleWeatherPsoMap.find(origPso);
+    return (it != mSimpleWeatherPsoMap.end()) ? it->second.Get() : nullptr;
 }
 
 bool RenderDragonFrontend::IsCommandListMeshFallbackPrepass(ID3D12GraphicsCommandList* cmdList) const noexcept {

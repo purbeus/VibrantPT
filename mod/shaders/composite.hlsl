@@ -815,6 +815,13 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                 }
                 // Native Mojang MERS Subsurface Scattering (driven by real gbuf1.a subsurface bit carried in c3.a — zero RGB guesses!)
                 bool hasNativeSss = (c3.a > 0.015 && c3.a < 0.035) || (c3.a > 0.095 && c3.a < 0.115) || (c3.a > 0.775 && c3.a < 0.815);
+                bool isThinSheetSss = !isFoliage && !isDynEntity && !isTrans && ((c3.a > 0.17 && c3.a < 0.23) || (c3.a > 0.30 && c3.a < 0.36));
+                if (isThinSheetSss && !isEndFlash && g_SunRadiance.w > 0.01) {
+                    float sVisM = max(sunVis.r, max(sunVis.g, sunVis.b));
+                    if (sVisM > 0.02) {
+                        irrad += dirRad * sunVis * (0.18 * (1.0 - saturate(ndotl)) * cScale);
+                    }
+                }
                 if (!isFoliage && !isEndFlash && hasNativeSss && g_VvParityParamsA.y > 0.01 && g_SunRadiance.w > 0.01) {
                     float  sssW = isDynEntity ? 0.35 : 0.42;
                     float3 sssT = isDynEntity ? lerp(float3(1.0, 1.0, 1.0), pow(max(albedo, float3(0.05, 0.05, 0.05)), 0.45), 0.55)
@@ -966,7 +973,18 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                         float  d2    = dot(toL, toL);
                         float  r2Max = cl.radius * cl.radius;
                         if (d2 >= r2Max) continue;
-                        if (dot(N, toL) <= 0.0) continue;
+                        if (dot(N, toL) <= 0.0) {
+                            // Procedural thin-block back-lit transmission (carpets, moss carpets, 1-layer snow):
+                            // zero extra rays; transmits soft attenuated irradiance from emitters directly underneath!
+                            bool isThinSheet = !isFoliage && !isDynEntity && !isTrans &&
+                                               ((c3.a > 0.17 && c3.a < 0.23) || (c3.a > 0.30 && c3.a < 0.36));
+                            if (isThinSheet && d2 < 1.35 && toL.y < 0.05 && abs(toL.x) < 0.95 && abs(toL.z) < 0.95) {
+                                float r2t  = d2 * rcp(max(r2Max, 0.25));
+                                float wint = saturate(1.0 - r2t * r2t);
+                                irrad += (cl.radiance * blScale * GetBlocklightGroupScale(cl.blockTypeId)) * ((wint * wint) * rcp(d2 + 0.55) * 0.28);
+                            }
+                            continue;
+                        }
                         float3 contrib = EvalLocalEmitterContrib(cl, directWorld, N, blScale);
                         float  sc      = dot(contrib, float3(0.2126, 0.7152, 0.0722));
                         if (sc <= 1e-6) continue;
@@ -1093,8 +1111,8 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                         }
                     }
 
-                    // 3. Direct Top-2 Bucket 1 (Redstone/Subtle, distToCam <= 18m): direct DXR shadow evaluation ranked by peak channel so vivid redstone never loses to 0.2126 Rec.709 red luma
-                    if (distToCam <= 18.0) {
+                    // 3. Direct Top-2 Bucket 1 (Redstone/Subtle, smooth 64m range matching Bucket 0 — eliminates 18m redstone pop-off!)
+                    if (distToCam <= 64.0) {
                         uint rawCell1 = g_LightGridIndices[cBase + 192u];
                         uint nCell1 = min(rawCell1, 63u);
                         uint   b1Id[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
@@ -1136,7 +1154,8 @@ void CSComposite(uint3 dtid : SV_DispatchThreadID) {
                             float3 toB  = clB.position - directWorld;
                             float  dB   = length(toB);
                             float3 LB   = toB * rcp(max(dB, 1e-5));
-                            float3 visB = TraceEmitterVisPT(clB, directOrigin, LB, dB, hasAtlas, false, entMask);
+                            float  b1Fade = smoothstep(64.0, 50.0, distToCam);
+                            float3 visB = TraceEmitterVisPT(clB, directOrigin, LB, dB, hasAtlas, false, entMask) * b1Fade;
                             irrad      += b1C[bi] * visB;
                             if (roughness < 0.72) {
                                 float3 HB   = normalize(LB + V);

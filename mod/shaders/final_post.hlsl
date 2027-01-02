@@ -786,8 +786,11 @@ void CSBloomPrefilter(uint3 tid : SV_DispatchThreadID) {
         // v1.3 W2b: Energy-conserving firefly-clamped box prefilter + distant emissive peak retention
         // (eliminates 15-30x Karis collapse when distant glowing blocks shrink below a 4x4 bloom tile).
         float lum = Luminance(s);
-        if (!isEmTap && lum > 8.0) {
-            float capL = 8.0 + (lum - 8.0) * rcp(1.0 + (lum - 8.0) * 0.25);
+        float skyDepthB = hasNatGbB0 ? g_NativeDepth.Load(int3(outPxB, 0)) : g_Depth0.SampleLevel(g_PointClamp, suv, 0);
+        bool  isSkyTapB = IsFarSkyDepth(skyDepthB) && !isEmTap;
+        float skyCapThr = isSkyTapB ? 2.8 : 8.0;
+        if (!isEmTap && lum > skyCapThr) {
+            float capL = skyCapThr + (lum - skyCapThr) * rcp(1.0 + (lum - skyCapThr) * (isSkyTapB ? 0.85 : 0.25));
             s  *= capL * rcp(max(lum, 1e-4));
             lum = capL;
         }

@@ -118,11 +118,29 @@ bool StreamlineManager::Initialize(const std::wstring& pluginDirectory, void (*l
     }
     wcsncat_s(dllPath, L"sl.interposer.dll", _TRUNCATE);
 
+    auto tryCrossVendorFallback = [&](const char* reason) noexcept -> bool {
+        if (mCrossVendor.Initialize(pluginDirectory, mLogFn)) {
+            if (logFn) logFn(reason);
+            mInitialized = true;
+            return true;
+        }
+        return false;
+    };
+
+    // Under WineGDK / Proton (e.g. Steam Deck), bypass NVIDIA Streamline interposer and use AMD FSR / Intel XeSS directly.
+    if (HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        hNtdll != nullptr && GetProcAddress(hNtdll, "wine_get_version") != nullptr) {
+        if (tryCrossVendorFallback("[VibrantPT] Streamline::Initialize Wine/Proton detected -> CrossVendorUpscaler")) {
+            return true;
+        }
+        if (logFn) logFn("[VibrantPT] Streamline::Initialize Wine/Proton detected & cross-vendor DLLs absent -> passthrough");
+        return false;
+    }
+
     if (logFn) logFn("[VibrantPT] Streamline::Initialize checking GetFileAttributesW");
     const DWORD attrs = GetFileAttributesW(dllPath);
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
-        if (mCrossVendor.Initialize(pluginDirectory, mLogFn)) {
-            mInitialized = true;
+        if (tryCrossVendorFallback("[VibrantPT] Streamline::Initialize sl.interposer.dll absent -> CrossVendorUpscaler")) {
             return true;
         }
         if (logFn) logFn("[VibrantPT] Streamline::Initialize sl.interposer.dll & cross-vendor DLLs absent -> passthrough");
@@ -132,6 +150,9 @@ bool StreamlineManager::Initialize(const std::wstring& pluginDirectory, void (*l
     if (logFn) logFn("[VibrantPT] Streamline::Initialize calling LoadLibraryExW(sl.interposer.dll)");
     mInterposerModule = LoadLibraryExW(dllPath, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!mInterposerModule) {
+        if (tryCrossVendorFallback("[VibrantPT] Streamline::Initialize LoadLibraryExW failed -> CrossVendorUpscaler")) {
+            return true;
+        }
         if (logFn) logFn("[VibrantPT] Streamline::Initialize LoadLibraryExW failed");
         return false;
     }
@@ -153,7 +174,7 @@ bool StreamlineManager::Initialize(const std::wstring& pluginDirectory, void (*l
     if (!coreLoaded) {
         FreeLibrary(mInterposerModule);
         mInterposerModule = nullptr;
-        return false;
+        return tryCrossVendorFallback("[VibrantPT] Streamline::Initialize exports missing -> CrossVendorUpscaler");
     }
 
     const sl::Feature features[] = { sl::kFeatureDLSS_RR, sl::kFeatureDLSS, sl::kFeatureReflex, sl::kFeaturePCL };
@@ -178,7 +199,9 @@ bool StreamlineManager::Initialize(const std::wstring& pluginDirectory, void (*l
     if (SL_FAILED(res, mFnInit(pref, sl::kSDKVersion))) {
         if (logFn) logFn("[VibrantPT] Streamline::Initialize slInit returned failure");
         mFnInit = nullptr;
-        return false;
+        FreeLibrary(mInterposerModule);
+        mInterposerModule = nullptr;
+        return tryCrossVendorFallback("[VibrantPT] Streamline::Initialize slInit failed -> CrossVendorUpscaler");
     }
 
     if (logFn) logFn("[VibrantPT] Streamline::Initialize slInit succeeded");

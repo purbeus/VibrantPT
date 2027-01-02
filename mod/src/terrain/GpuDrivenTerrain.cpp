@@ -12,6 +12,9 @@
 #include "dxr/TerrainHiZDXIL.h"
 #include "dxr/TerrainRenderVSDXIL.h"
 #include "dxr/TerrainRenderPSDXIL.h"
+#include "dxr/TerrainRenderOpaqueVSDXIL.h"
+#include "dxr/TerrainRenderTransVSDXIL.h"
+#include "dxr/TerrainRenderTransPSDXIL.h"
 #include "dxr/TerrainDepthBlitVSDXIL.h"
 #include "dxr/TerrainDepthBlitPSDXIL.h"
 #define VPT_HAS_TERRAIN_CULL_DXIL 1
@@ -259,6 +262,7 @@ void GpuDrivenTerrain::Shutdown() noexcept {
     mBlockAlbedoArray.Reset();
     mBlockMersArray.Reset();
     mDummyBlockArray.Reset();
+    for (auto& a : mBoundLiveAtlas) a.Reset();
     mBlockTileCount          = 0u;
     mBlockAtlasRows          = 0u;
     mUploadedBlockAtlasEpoch = 0u;
@@ -292,6 +296,9 @@ void GpuDrivenTerrain::Shutdown() noexcept {
     mDepthBlitPso.Reset();
     mDepthBlitRootSig.Reset();
     mTerrainPso.Reset();
+    mTerrainOpaquePso.Reset();
+    mTerrainTransPso.Reset();
+    mLastActiveHighWater = 0u;
     mTerrainRootSig.Reset();
     mHiZPso.Reset();
     mHiZRootSig.Reset();
@@ -619,6 +626,29 @@ bool GpuDrivenTerrain::CreateRootSignaturesAndPsos(const TerrainShaderBytecodes*
             pso.SampleDesc.Count                  = 1u;
 
             if (FAILED(mDevice->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&mTerrainPso)))) return false;
+
+            // Opaque-only split PSO (culls translucent quads in VSTerrainOpaque)
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC opqPso = pso;
+            opqPso.VS = D3D12_SHADER_BYTECODE{ kTerrainRenderOpaqueVSDXIL, sizeof(kTerrainRenderOpaqueVSDXIL) };
+            const HRESULT hrOpq = mDevice->CreateGraphicsPipelineState(&opqPso, IID_PPV_ARGS(&mTerrainOpaquePso));
+            if (FAILED(hrOpq)) {
+                mTerrainOpaquePso.Reset();
+            }
+
+            // Translucent-only split PSO -> c6 (RGBA8) + c7 (RGBA16F) + Reverse-Z transDepth (D32F)
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC trPso = pso;
+            trPso.VS               = D3D12_SHADER_BYTECODE{ kTerrainRenderTransVSDXIL, sizeof(kTerrainRenderTransVSDXIL) };
+            trPso.PS               = D3D12_SHADER_BYTECODE{ kTerrainRenderTransPSDXIL, sizeof(kTerrainRenderTransPSDXIL) };
+            trPso.NumRenderTargets = 2u;
+            trPso.RTVFormats[0]    = DXGI_FORMAT_R8G8B8A8_UNORM;
+            trPso.RTVFormats[1]    = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            trPso.RTVFormats[2]    = DXGI_FORMAT_UNKNOWN;
+            trPso.RTVFormats[3]    = DXGI_FORMAT_UNKNOWN;
+            trPso.RTVFormats[4]    = DXGI_FORMAT_UNKNOWN;
+            const HRESULT hrTr = mDevice->CreateGraphicsPipelineState(&trPso, IID_PPV_ARGS(&mTerrainTransPso));
+            if (FAILED(hrTr)) {
+                mTerrainTransPso.Reset();
+            }
         }
     }
 
@@ -1104,8 +1134,9 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
 
             uint8_t rough8 = 204u;
             uint8_t metal4 = 0u;
-            uint8_t emis4  = (matId >= 15u && matId <= 20u) ? 14u : 0u;
+            uint8_t emis4  = 0u;
             uint8_t sss4   = 0u;
+            const bool hasMersTile = ((qFlags & kTerrainQuadFlagHasMers) != 0u);
 
             if (isWaterQuad) {
                 rough8 = 14u; metal4 = 0u; sss4 = 0u; emis4 = 0u;
@@ -1118,15 +1149,48 @@ bool GpuDrivenTerrain::QueueSubchunkFromMesh(
             } else if (ipbr == 31u || ipbr == 32u || matId == 21u || matId == 22u || matId == 23u) {
                 rough8 = 72u;
             } else if (ipbr == 38u) {
-                rough8 = 178u; // Wood/planks
+                rough8 = 178u; // Wood/planks (incl. extinguished campfires — strictly emis4=0)
             } else if (ipbr == 39u || ipbr == 60u) {
                 rough8 = 224u; // Matte wool/dirt/sand/grass
-            } else if ((ipbr >= 14u && ipbr <= 25u) || ipbr == 54u || ipbr == 55u || ipbr == 57u || ipbr == 58u || ipbr == 61u || ipbr == 62u || ipbr == 63u) {
+            } else if (ipbr == 4u) {
+                // Nether portal glowing purple sheet
+                emis4 = 14u; rough8 = 64u;
+            } else if (ipbr == 37u) {
+                // Glow lichen soft bioluminescent emission
+                emis4 = 9u; rough8 = 160u;
+            } else if (ipbr == 14u || ipbr == 15u || ipbr == 22u || ipbr == 23u || ipbr == 24u || ipbr == 25u ||
+                       ipbr == 54u || ipbr == 57u || ipbr == 58u || ipbr == 63u) {
+                // True full-surface emitters (glowstone/sea_lantern/froglight/shroomlight/beacon/lava/portal/fire/end_rod)
                 emis4 = 15u; rough8 = 96u;
+            } else if (ipbr == 19u || ipbr == 20u || ipbr == 21u || ipbr == 62u) {
+                // Model-UV / partial-face emitters: gate per-texel via PSTerrain UV masks or pack MERS
+                const bool isUvGated = ((extraFlags8 & kTerrainQuadExtraModelUv) != 0u) ||
+                    ((extraFlags8 & (kTerrainQuadExtraLanternBody | kTerrainQuadExtraTorchFlame)) != 0u);
+                emis4 = (isUvGated || !hasMersTile) ? 15u : 0u;
+                rough8 = 96u;
+            } else if ((ipbr >= 16u && ipbr <= 18u) || ipbr == 55u || ipbr == 61u) {
+                // Partial-face accent emitters (magma, lit_furnace, redstone_torch, copper_bulb, glowing ores): defer to pack MERS when present
+                emis4 = hasMersTile ? 0u : 12u;
+                rough8 = 96u;
             }
-            // Lantern caps are solid dark iron (never glowing); lantern body & torch gate emission per-texel in PSTerrain
-            if ((extraFlags8 & kTerrainQuadExtraLanternCap) != 0u) {
+            // Lantern caps & non-emissive packed model parts (never glowing); body/flame gate emission per-texel in PSTerrain
+            if ((extraFlags8 & kTerrainQuadExtraModelUv) != 0u) {
+                const uint8_t prof = static_cast<uint8_t>((extraFlags8 >> 2u) & 0x1Fu);
+                if (prof == kModelUvEndRodBase || prof == kModelUvTorchUnlit || prof == kModelUvCandleUnlit ||
+                    prof == kModelUvFlowerPot || prof == kModelUvTopLeftHalf) {
+                    emis4 = 0u;
+                } else if (prof == kModelUvEndRod) {
+                    emis4 = 15u; rough8 = 64u;
+                } else if (prof == kModelUvLightningRod) {
+                    emis4 = 0u; metal4 = 13u; rough8 = 82u;
+                }
+            } else if ((extraFlags8 & kTerrainQuadExtraLanternCap) != 0u) {
                 emis4 = 0u; metal4 = 12u; rough8 = 88u;
+            }
+            // Procedurally tag thin horizontal sheets (carpets, moss carpets, 1-layer snow: v0.uv[0] >= 8191.5)
+            // with high subsurface (sss4 = 12) so composite.hlsl applies back-lit thin-block light transmission.
+            if (!isWaterQuad && !isGlassQuad && !isCutoutQuad && !isFoliageQuad && v0.uv[0] >= 8191.5f) {
+                sss4 = 12u;
             }
 
             const uint32_t rawRgb24 = hasMeta ? (meta.tintRgb24 & 0x00FFFFFFu) : 0u;
@@ -1180,20 +1244,16 @@ void GpuDrivenTerrain::ClearAllSubchunks(uint64_t retireFenceValue) noexcept {
     std::lock_guard<std::mutex> lk(mAllocMutex);
     mPendingUploads.clear();
     mCustomFallbackSet.clear();
-    for (auto& kv : mSubchunkMap) {
-        if (kv.second.quadRange.Valid()) {
-            mRetiredQuads.push_back(RetiredQuadRange{ kv.second.quadRange, retireFenceValue });
-        }
-        if (kv.second.slotIndex != 0xFFFFFFFFu) {
-            mRetiredSlots.push_back(RetiredSubchunkSlot{ kv.second.slotIndex, retireFenceValue });
-        }
+    // Keep mSubchunkMap intact until FlushUploads() executes each isRemove entry so EVERY stale GPU
+    // SubchunkGpuDesc slot is zeroed on the GPU and fence-safely retired before new world chunks render!
+    mPendingUploads.reserve(mSubchunkMap.size());
+    for (const auto& kv : mSubchunkMap) {
         PendingSubchunkUpload clearCmd{};
         clearCmd.key         = kv.first;
         clearCmd.isRemove    = true;
         clearCmd.retireFence = retireFenceValue;
         mPendingUploads.push_back(std::move(clearCmd));
     }
-    mSubchunkMap.clear();
 }
 
 void GpuDrivenTerrain::ReclaimRetired(uint64_t completedFenceValue) noexcept {
@@ -1457,7 +1517,8 @@ bool GpuDrivenTerrain::CullAndRender(
     const camera::JitterSample&         jitter,
     const TerrainAtlasCapture&          atlasCapture,
     uint32_t                            frameIndex,
-    uint32_t                            frameSlot
+    uint32_t                            frameSlot,
+    bool                                opaqueOnly
 ) noexcept {
     if (!mInitialized || cmdList == nullptr || mCullPso == nullptr || mTerrainPso == nullptr ||
         targets.width == 0u || targets.height == 0u) {
@@ -1469,6 +1530,7 @@ bool GpuDrivenTerrain::CullAndRender(
         std::lock_guard<std::mutex> lk(mAllocMutex);
         activeHighWater = mSlotHighWater;
     }
+    mLastActiveHighWater = activeHighWater;
     if (activeHighWater == 0u) {
         return true; // Nothing uploaded yet
     }
@@ -1582,22 +1644,26 @@ bool GpuDrivenTerrain::CullAndRender(
         mDevice->CreateShaderResourceView(mQuadArenaBuf.Get(), &d, cpuAt(3u));
     }
     // t2..t3 (terrain): Uncapped active resource-pack 16x16 RGBA8 Albedo & MERS 64-col 2D Tiled Atlases
-    // t4 (terrain): Dummy 2D normal fallback
+    // t4 (terrain): Track 1 live latched Mojang 1024x1024 atlas.terrain SRV (with animated flipbooks!)
     const bool hasPackAtlas = (mBlockAlbedoArray != nullptr && mBlockMersArray != nullptr && mBlockAtlasRows > 0u);
+    const CapturedAtlasBindings liveAtlas = atlasCapture.Snapshot();
+    const bool hasLiveAtlas = liveAtlas.HasAlbedo();
     {
-        auto write2DSrv = [&](uint32_t localIdx, ID3D12Resource* res) {
+        auto write2DSrv = [&](uint32_t localIdx, ID3D12Resource* res, DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM, UINT mips = 1u) {
             D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-            d.Format                  = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d.Format                  = (fmt != DXGI_FORMAT_UNKNOWN) ? fmt : DXGI_FORMAT_R8G8B8A8_UNORM;
             d.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
             d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            d.Texture2D.MipLevels     = 1u;
+            d.Texture2D.MipLevels     = mips;
             mDevice->CreateShaderResourceView(res, &d, cpuAt(localIdx));
         };
         write2DSrv(5u, hasPackAtlas ? mBlockAlbedoArray.Get() : mDummyBlockArray.Get());
         write2DSrv(6u, hasPackAtlas ? mBlockMersArray.Get()   : mDummyBlockArray.Get());
-        write2DSrv(7u, mDummyBlockArray.Get());
+        mBoundLiveAtlas[slotIdx] = hasLiveAtlas ? liveAtlas.albedoResource : nullptr;
+        write2DSrv(7u, hasLiveAtlas ? liveAtlas.albedoResource.Get() : mDummyBlockArray.Get(),
+                   hasLiveAtlas ? liveAtlas.albedoFormat : DXGI_FORMAT_R8G8B8A8_UNORM,
+                   hasLiveAtlas ? UINT_MAX : 1u);
     }
-    (void)atlasCapture;
 
     // 3. Reset AppendStructuredBuffer draw counter to 0 via CopyBufferRegion
     TransitionResource(cmdList, mIndirectCountBuf.Get(), mIndirectCountState, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1655,7 +1721,7 @@ bool GpuDrivenTerrain::CullAndRender(
     frameCb.renderSize[1]      = targets.height;
     frameCb.hasAlbedoAtlas     = hasPackAtlas ? mBlockAtlasRows : 0u;
     frameCb.hasMersAtlas       = hasPackAtlas ? mBlockAtlasRows : 0u;
-    frameCb.hasNormalAtlas     = 0u;
+    frameCb.hasNormalAtlas     = hasLiveAtlas ? 1u : 0u;
     frameCb.frameIndex         = frameIndex;
     frameCb.normalMapStrength  = 1.0f;
     frameCb.cutoutAlphaRef     = 0.5f;
@@ -1676,13 +1742,57 @@ bool GpuDrivenTerrain::CullAndRender(
     cmdList->OMSetRenderTargets(5u, targets.rtvHandles, FALSE, &targets.dsvHandle);
     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmdList->SetGraphicsRootSignature(mTerrainRootSig.Get());
-    cmdList->SetPipelineState(mTerrainPso.Get());
+    cmdList->SetPipelineState((opaqueOnly && mTerrainOpaquePso != nullptr) ? mTerrainOpaquePso.Get() : mTerrainPso.Get());
     cmdList->SetGraphicsRootConstantBufferView(0u, mFrameCbUpload->GetGPUVirtualAddress() + frameCbOff);
     cmdList->SetGraphicsRootDescriptorTable(1u, gpuAt(3u));
 
     cmdList->ExecuteIndirect(
         mCommandSignature.Get(),
         activeHighWater,
+        mIndirectArgsBuf.Get(),
+        0ull,
+        mIndirectCountBuf.Get(),
+        0ull
+    );
+    return true;
+}
+
+bool GpuDrivenTerrain::RenderTranslucent(
+    ID3D12GraphicsCommandList*        cmdList,
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtvHandles[2],
+    D3D12_CPU_DESCRIPTOR_HANDLE       dsvHandle,
+    uint32_t                          width,
+    uint32_t                          height,
+    uint32_t                          frameSlot
+) noexcept {
+    if (!mInitialized || cmdList == nullptr || mTerrainTransPso == nullptr ||
+        mTerrainRootSig == nullptr || mCommandSignature == nullptr || width == 0u || height == 0u) {
+        return false;
+    }
+    if (mLastActiveHighWater == 0u) {
+        return true;
+    }
+    const uint32_t slotIdx     = frameSlot % kFrameSlots;
+    const uint64_t frameCbOff  = static_cast<uint64_t>(slotIdx) * kFrameCbSlotBytes;
+    const uint32_t heapBaseIdx = slotIdx * kDescriptorsPerSlot;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuTbl = mSrvUavHeap->GetGPUDescriptorHandleForHeapStart();
+    gpuTbl.ptr += static_cast<UINT64>(heapBaseIdx + 3u) * mSrvUavIncSize;
+
+    D3D12_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f };
+    D3D12_RECT scissor{ 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+    ID3D12DescriptorHeap* heaps[1] = { mSrvUavHeap.Get() };
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    cmdList->RSSetViewports(1u, &vp);
+    cmdList->RSSetScissorRects(1u, &scissor);
+    cmdList->OMSetRenderTargets(2u, rtvHandles, FALSE, &dsvHandle);
+    cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmdList->SetGraphicsRootSignature(mTerrainRootSig.Get());
+    cmdList->SetPipelineState(mTerrainTransPso.Get());
+    cmdList->SetGraphicsRootConstantBufferView(0u, mFrameCbUpload->GetGPUVirtualAddress() + frameCbOff);
+    cmdList->SetGraphicsRootDescriptorTable(1u, gpuTbl);
+    cmdList->ExecuteIndirect(
+        mCommandSignature.Get(),
+        mLastActiveHighWater,
         mIndirectArgsBuf.Get(),
         0ull,
         mIndirectCountBuf.Get(),

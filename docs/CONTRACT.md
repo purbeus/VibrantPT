@@ -1,4 +1,4 @@
-# VibrantPT C++/HLSL & RenderDragon Contract (`v1.1.12`)
+# VibrantPT C++/HLSL & RenderDragon Contract (`v2.0.0-dev`)
 
 **Target:** Retail Minecraft Bedrock `1.26.7101.0` (`6B1C57C1_149EE000`) | **Verified automatically on every build by** [tools/check_abi.py](../tools/check_abi.py).
 
@@ -17,7 +17,7 @@
 | `0x04` | `FWD_S8_SIGN` | `GlowInkSignForwardPBR` / `MeshFallbackForwardPBR` -> DXR relighting + glow-ink in `CSGlassComposite` |
 | `0x08` | `FWD_S8_CHUNK_FWD` | `RenderChunkForwardPBR` -> Nether portal vortex (`c7.a > 0.88`), rails, glass |
 | `0x10` | `FWD_S8_ACTOR_FWD` | `ActorForwardPBR` 1-RT translucent -> beacon outer glowing sheath / translucent actors |
-| `0x20` | `FWD_S8_PARTICLE` | `ParticleForwardPBR` -> fireflies, embers, smoke, rain |
+| `0x20` | `FWD_S8_PARTICLE` | `ParticleForwardPBR` & `WeatherForwardPBR` -> fireflies, embers, smoke, rain/snow |
 | `0x40` | `FWD_S8_SEL_LINE` | Selection outline `LINE` PSO -> exact crisp outline in `CSFinalPost` |
 | `0x80` | `FWD_S8_WATER` / pre-clear `0x80` | Pre-clear `mPreActorDepth` holds `MeshFallbackPrepass` (beacon inner core); post-forward holds `WaterPrepass` |
 
@@ -38,7 +38,12 @@
 - `InstanceMetadata`: **`32 B`** (`6` fields)
 - `DIReservoir` (`32 B`), `TexelCacheEntry` (`32 B`, `2^20` entries = 32 MB)
 - **CSGlassComposite Post-Forward Bindings:** `t14` (`g_InTexelSlot`) = `fwdDepthStencil` Plane 1 (`X24_TYPELESS_G8_UINT` swizzled to `.r` -> exact `S8`), `t15` (`g_PrevVolumetric`) = `fwdDepthStencil` Plane 0 (`R24_UNORM_X8_TYPELESS` -> post-forward depth).
-- **Cross-Repo Headers:** Byte-identical `BedrockHostApiV1.h` (3 repos) and `BedrockModInteropV1.h` (2 repos).
+- **Cross-Repo Headers:** Byte-identical `BedrockHostApiV1.h` (3 repos) and `BedrockModInteropV1.h` (2 repos), plus `BedrockHostApiV3.h` (`HOST_DISABLE_BAKED_VERTEX_AO | HOST_SKIP_NATIVE_TERRAIN`).
+- **Simple Mode Track 1 / Track 2 / Pass 4 Contract (`51` DXIL shaders):**
+  - `TerrainQuad` (`56 B`) vertex-pulled into `VSTerrainOpaque`/`PSTerrain` (5 semantic MRTs + Reverse-Z `mDepthD32f`) and `VSTerrainTrans`/`PSTerrainTranslucent` (`mTransC6`/`mTransC7`/`mTransDepthD32f` -> `CSTranslucent`).
+  - `ActorGbufVertex` (`64 B`) GPU-skinned in single-pass `CSActorSkin` (`u0` BLAS `float3`, `u1` G-buffer vertices; `prevPosRel = currPosRel + (currCamPos - prevCamPos)` in previous-camera-relative space), rasterized into `mColortex1..4` + `mDepthD32f` (`c3.a = 0.75`) strictly before `RenderTranslucent`.
+  - `Weather.material.bin` replayed via 1x companion PSO onto `mTransC6` only (`c7.a == 0` -> `CSTranslucent` `isRainOnly`).
+  - `CrossVendorUpscaler` (AMD FSR / Intel XeSS) + `PtDenoiserPass` (Demodulated SVGF) active whenever `!IsDLSSRRSupported()`.
 
 ## 5. HLSL `cs_6_5` Invariants
 - Never hold two live `RayQuery` objects simultaneously; keep `WaveActiveAllTrue` early-outs intact.

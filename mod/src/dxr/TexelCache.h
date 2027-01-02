@@ -76,6 +76,22 @@ public:
         ID3D12Resource*                     fwdDepthStencil = nullptr
     );
 
+    bool DispatchSimpleEntityRelight(
+        ID3D12GraphicsCommandList*          cmdList,
+        ID3D12Resource*                     ldrOutputUav,
+        ID3D12Resource*                     simpleColor,
+        DXGI_FORMAT                         simpleColorFmt,
+        ID3D12Resource*                     simpleDepth,
+        ID3D12Resource*                     terrainRevZDepth,
+        bool                                mojangIsReverseZ,
+        const AccelerationStructureManager& asManager,
+        ID3D12Resource*                     lightTreeBuffer,
+        ID3D12Resource*                     top4GridBuffer,
+        ID3D12Resource*                     blockAtlas,
+        ID3D12Resource*                     dummyBuffer,
+        D3D12_GPU_VIRTUAL_ADDRESS           frameConstantsGpuVa
+    );
+
     [[nodiscard]] bool            IsReady() const noexcept { return mInitialized; }
     [[nodiscard]] ID3D12Resource* CacheBuffer() const noexcept { return mCacheTable.Get(); }
     [[nodiscard]] ID3D12Resource* SlotTexture() const noexcept { return mTexelSlotTex.Get(); }
@@ -104,6 +120,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mPreDlssSkyPadPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mTranslucentPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState>   mGlassCompositePSO;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>   mSimpleEntityRelightPSO;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>   mSimpleEntityRelightMsaaPSO;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> mDispatchCmdSig;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>  mDescriptorHeap;
     Microsoft::WRL::ComPtr<ID3D12Resource>        mCacheTable;

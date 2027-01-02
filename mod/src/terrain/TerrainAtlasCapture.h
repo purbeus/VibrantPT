@@ -44,9 +44,9 @@ struct BlockAtlasUvEntry {
 /// Snapshot of live GPU-resident terrain atlases intercepted directly from RenderDragon D3D12 calls.
 /// Zero disk archive decryption: works identically for vanilla, third-party, and encrypted Marketplace packs.
 struct CapturedAtlasBindings {
-    ID3D12Resource* albedoResource = nullptr;
-    ID3D12Resource* mersResource   = nullptr;
-    ID3D12Resource* normalResource = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> albedoResource;
+    Microsoft::WRL::ComPtr<ID3D12Resource> mersResource;
+    Microsoft::WRL::ComPtr<ID3D12Resource> normalResource;
 
     DXGI_FORMAT albedoFormat = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT mersFormat   = DXGI_FORMAT_UNKNOWN;
@@ -118,7 +118,17 @@ public:
 
     /// Lightweight CPU descriptor -> Texture2D resource map for deterministic terrain PSO SRV latching.
     void CopySrvDescriptors(SIZE_T dstStart, SIZE_T srcStart, uint32_t count, uint32_t incSize) noexcept;
+    struct SrvTexMeta {
+        ID3D12Resource* resource   = nullptr;
+        uint32_t        width      = 0u;
+        uint32_t        height     = 0u;
+        uint16_t        mipLevels  = 1u;
+        DXGI_FORMAT     format     = DXGI_FORMAT_UNKNOWN;
+        uint64_t        seenSeq    = 0ull;
+        bool            isRtDsvUav = false;
+    };
     [[nodiscard]] ID3D12Resource* LookupSrvDescriptor(SIZE_T cpuDescPtr) const noexcept;
+    [[nodiscard]] bool LookupSrvDescriptorMeta(SIZE_T cpuDescPtr, SrvTexMeta& outMeta) const noexcept;
     [[nodiscard]] bool HasConfirmedAlbedo() const noexcept { return mHasConfirmedAlbedo.load(std::memory_order_acquire); }
 
     /// Deterministic latch called when a verified terrain PSO draw binds its atlas SRVs.

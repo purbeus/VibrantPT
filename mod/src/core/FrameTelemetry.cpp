@@ -349,6 +349,14 @@ void FrameTelemetry::WriteTimestamp(ID3D12GraphicsCommandList* cmdList, uint32_t
     cmdList->EndQuery(mTimestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * kQueriesPerSlot + queryIdx);
 }
 
+void FrameTelemetry::MarkQueryRangeWritten(uint32_t slot, uint32_t startQuery, uint32_t count) noexcept {
+    if (!mTimestampHeap || slot >= kTimestampRingSlots || startQuery >= kQueriesPerSlot) return;
+    const uint32_t endQ = std::min(startQuery + count, kQueriesPerSlot);
+    for (uint32_t q = startQuery; q < endQ; ++q) {
+        mSlotQueryMask[slot] |= (1u << q);
+    }
+}
+
 void FrameTelemetry::ResolveSlice(ID3D12GraphicsCommandList* cmdList, uint32_t slot, uint32_t startQuery, uint32_t count) noexcept {
     if (!mTimestampHeap || !mTimestampReadback || cmdList == nullptr) return;
     if (slot >= kTimestampRingSlots || startQuery + count > kQueriesPerSlot) return;
@@ -556,7 +564,11 @@ void FrameTelemetry::OnPresent(
             snap.unpackMs      = deltaQ(kQ_A1Start,       kQ_A1End);
             snap.actorSkinMs   = deltaQ(kQ_A2Start,       kQ_PostActorSkin);
             snap.tlasMs        = deltaQ(kQ_PostActorSkin, kQ_PostTlas);
-            snap.transUnpackMs = deltaQ(kQ_PostTlas,      kQ_PostTransUnp);
+            const double rawTransUnp = deltaQ(kQ_PostTlas, kQ_PostTransUnp);
+            const uint32_t nestedNeed = (1u << kQ_A1Start) | (1u << kQ_A1End) | (1u << kQ_PostTlas) | (1u << kQ_PostTransUnp);
+            const bool unpackNested = ((qMask & nestedNeed) == nestedNeed) &&
+                                      (ts[kQ_A1Start] >= ts[kQ_PostTlas]) && (ts[kQ_PostTransUnp] >= ts[kQ_A1End]);
+            snap.transUnpackMs = unpackNested ? std::max(0.0, rawTransUnp - snap.unpackMs) : rawTransUnp;
             snap.b0Ms          = deltaQ(kQ_PostTransUnp,  kQ_PostB0);
             snap.b1VisMs       = deltaQ(kQ_PostB0,        kQ_PostB1);
             snap.b2TraceMs     = deltaQ(kQ_PostB1,        kQ_PostB2);
@@ -578,7 +590,7 @@ void FrameTelemetry::OnPresent(
             snap.mojangPreMs   = deltaQ(kQ_A1End, kQ_A2Start);
             snap.mojangMidMs   = mSlotHasFwdSplice[readSlot] ? deltaQ(kQ_PostC2, kQ_CPreStart) : 0.0;
             snap.mojangFwdMs   = mSlotHasFwdSplice[readSlot] ? deltaQ(kQ_CPreEnd, kQ_CStart) : deltaQ(kQ_PostC2, kQ_CStart);
-            snap.mojangPostMs  = mSlotHasFwdSplice[readSlot] ? deltaQ(kQ_PostFinalPost, kQ_BStart) : deltaQ(kQ_PostC2, kQ_BStart);
+            snap.mojangPostMs  = deltaQ(kQ_PostFinalPost, kQ_BStart);
 
             snap.totalVptGpuMs = snap.unpackMs + snap.actorSkinMs + snap.tlasMs + snap.transUnpackMs +
                                  snap.rayqueryMs + snap.dlssMs + snap.c2TransMs + snap.hdrBlitMs +

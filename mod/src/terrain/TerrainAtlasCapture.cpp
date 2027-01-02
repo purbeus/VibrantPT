@@ -185,8 +185,8 @@ void TerrainAtlasCapture::OnCreateCommittedResource(
     if (!IsPowerOfTwo(w) || !IsPowerOfTwo(h)) {
         return;
     }
-    // Terrain atlases are 1:1 or 2:1 (e.g., 1024x512, 2048x1024, 2048x2048, 4096x2048, 4096x4096)
-    const bool validAspect = (w == h) || (w == h * 2u) || (h == w * 2u);
+    // Terrain atlases can be 1:1, 2:1, or 4:1 (e.g., 1024x1024, 2048x1024, 4096x1024 with large packs)
+    const bool validAspect = (w <= h * 4u) && (h <= w * 4u);
     if (!validAspect || !IsSupportedAtlasFormat(desc.Format)) {
         return;
     }
@@ -194,7 +194,9 @@ void TerrainAtlasCapture::OnCreateCommittedResource(
     const bool isRt  = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
     const bool isDsv = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
     const bool isUav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-    if (isRt || isDsv) {
+    // Mojang creates atlas.terrain (1024x1024 / 2048x1024) with ALLOW_RENDER_TARGET (flags=0x1) for GPU flipbook/mip blits;
+    // IsPowerOfTwo(w) && IsPowerOfTwo(h) already excludes all screen-sized scene RTs.
+    if (isDsv || isUav) {
         return;
     }
 
@@ -225,10 +227,18 @@ void TerrainAtlasCapture::OnCreateShaderResourceView(
     D3D12_CPU_DESCRIPTOR_HANDLE            destDescriptor
 ) noexcept {
     (void)device;
+    auto eraseSrvSlot = [&]() noexcept {
+        if (destDescriptor.ptr != 0u) {
+            std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
+            mCpuSrvMap.erase(destDescriptor.ptr);
+        }
+    };
     if (resource == nullptr) {
+        eraseSrvSlot();
         return;
     }
     if (desc != nullptr && desc->ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D) {
+        eraseSrvSlot();
         return;
     }
 
@@ -240,14 +250,16 @@ void TerrainAtlasCapture::OnCreateShaderResourceView(
         if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
             rd.DepthOrArraySize != 1u ||
             rd.SampleDesc.Count > 1u ||
-            (rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0) {
+            (rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0) {
+            eraseSrvSlot();
             return;
         }
         const uint32_t w = static_cast<uint32_t>(rd.Width);
         const uint32_t h = rd.Height;
-        const bool validAspect = (w == h) || (w == h * 2u) || (h == w * 2u);
+        const bool validAspect = (w <= h * 4u) && (h <= w * 4u);
         if (w < 256u || h < 256u || !IsPowerOfTwo(w) || !IsPowerOfTwo(h) || !validAspect ||
             !IsSupportedAtlasFormat(rd.Format)) {
+            eraseSrvSlot();
             return;
         }
         TrackedTexInfo info{};
@@ -256,6 +268,7 @@ void TerrainAtlasCapture::OnCreateShaderResourceView(
         info.mipLevels      = rd.MipLevels;
         info.arraySize      = rd.DepthOrArraySize;
         info.resourceFormat = rd.Format;
+        info.isRenderTarget = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
         info.isUav          = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
         info.firstSeenSeq   = ++mEventSeq;
         it = mTrackedTextures.emplace(resource, info).first;
@@ -326,9 +339,12 @@ void TerrainAtlasCapture::CopySrvDescriptors(SIZE_T dstStart, SIZE_T srcStart, u
     std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
     if (mCpuSrvMap.empty()) return;
     for (uint32_t i = 0u; i < count; ++i) {
+        const SIZE_T dstPtr = dstStart + static_cast<SIZE_T>(i) * incSize;
         auto it = mCpuSrvMap.find(srcStart + static_cast<SIZE_T>(i) * incSize);
         if (it != mCpuSrvMap.end()) {
-            mCpuSrvMap[dstStart + static_cast<SIZE_T>(i) * incSize] = it->second;
+            mCpuSrvMap[dstPtr] = it->second;
+        } else {
+            mCpuSrvMap.erase(dstPtr);
         }
     }
 }
@@ -338,6 +354,22 @@ ID3D12Resource* TerrainAtlasCapture::LookupSrvDescriptor(SIZE_T cpuDescPtr) cons
     std::shared_lock<std::shared_mutex> slk(mSrvDescMutex);
     auto it = mCpuSrvMap.find(cpuDescPtr);
     return (it != mCpuSrvMap.end()) ? it->second : nullptr;
+}
+
+bool TerrainAtlasCapture::LookupSrvDescriptorMeta(SIZE_T cpuDescPtr, SrvTexMeta& outMeta) const noexcept {
+    ID3D12Resource* res = LookupSrvDescriptor(cpuDescPtr);
+    if (res == nullptr) return false;
+    std::shared_lock<std::shared_mutex> lk(mTexMutex);
+    auto it = mTrackedTextures.find(res);
+    if (it == mTrackedTextures.end()) return false;
+    outMeta.resource   = res;
+    outMeta.width      = it->second.width;
+    outMeta.height     = it->second.height;
+    outMeta.mipLevels  = it->second.mipLevels;
+    outMeta.format     = SanitizeSrvFormat(it->second.resourceFormat, it->second.srvFormat);
+    outMeta.seenSeq    = it->second.firstSeenSeq;
+    outMeta.isRtDsvUav = it->second.isDepthStencil || it->second.isUav;
+    return true;
 }
 
 void TerrainAtlasCapture::ConfirmBoundTerrainAtlases(
@@ -369,7 +401,9 @@ void TerrainAtlasCapture::ConfirmBoundTerrainAtlases(
             fmt  = SanitizeSrvFormat(rd.Format, DXGI_FORMAT_UNKNOWN);
         }
 
-        if (role == AtlasRole::Albedo && mLatched.albedoResource != res) {
+        if (role == AtlasRole::Albedo) {
+            if (w < 512u || h < 256u) return;
+            if (mLatched.albedoResource.Get() == res) return;
             mLatched.albedoResource = res;
             mLatched.albedoFormat   = fmt;
             mLatched.albedoWidth    = w;
@@ -377,14 +411,14 @@ void TerrainAtlasCapture::ConfirmBoundTerrainAtlases(
             mLatched.albedoMips     = mips;
             mLatched.albedoScore    = 1000u;
             changed = true;
-        } else if (role == AtlasRole::Mers && mLatched.mersResource != res) {
+        } else if (role == AtlasRole::Mers && mLatched.mersResource.Get() != res) {
             mLatched.mersResource = res;
             mLatched.mersFormat   = fmt;
             mLatched.mersWidth    = w;
             mLatched.mersHeight   = h;
             mLatched.mersScore    = 1000u;
             changed = true;
-        } else if (role == AtlasRole::Normal && mLatched.normalResource != res) {
+        } else if (role == AtlasRole::Normal && mLatched.normalResource.Get() != res) {
             mLatched.normalResource = res;
             mLatched.normalFormat   = fmt;
             mLatched.normalWidth    = w;
@@ -398,7 +432,7 @@ void TerrainAtlasCapture::ConfirmBoundTerrainAtlases(
     applyRole(mersRes, AtlasRole::Mers);
     applyRole(normalRes, AtlasRole::Normal);
 
-    if (mLatched.albedoResource != nullptr) {
+    if (mLatched.HasAlbedo()) {
         mHasConfirmedAlbedo.store(true, std::memory_order_release);
     }
     if (changed) {
@@ -422,17 +456,12 @@ void TerrainAtlasCapture::ConfirmBoundTerrainAtlases(
 
 void TerrainAtlasCapture::OnWorldReset() noexcept {
     std::unique_lock<std::shared_mutex> lk(mTexMutex);
-    // Keep resource metadata? No — Bedrock may recreate atlas.terrain on pack/world switch;
-    // reset latched pointers so we never dereference freed textures.
-    mTrackedTextures.clear();
+    // Release latched ComPtrs so the next world re-latches its active atlas.terrain from a live draw,
+    // while preserving mCpuSrvMap & mTrackedTextures so persistent staging SRVs survive world switches.
     mLatched = {};
     mHasConfirmedAlbedo.store(false, std::memory_order_release);
-    mTrackedCandidateCount.store(0u, std::memory_order_relaxed);
+    mDiagLogCount = 0u;
     mAtlasRevision.fetch_add(1ull, std::memory_order_acq_rel);
-    {
-        std::unique_lock<std::shared_mutex> slk(mSrvDescMutex);
-        mCpuSrvMap.clear();
-    }
 }
 
 void TerrainAtlasCapture::OnBeforeResize() noexcept {
@@ -475,9 +504,9 @@ uint32_t TerrainAtlasCapture::WriteAtlasSrvs(
         }
     };
 
-    writeOne(0u, snap.HasAlbedo() ? snap.albedoResource : nullptr, snap.albedoFormat, mDummyAlbedoTex.Get(), 1u << 0);
-    writeOne(1u, snap.HasMers() ? snap.mersResource : nullptr, snap.mersFormat, mDummyMersTex.Get(), 1u << 1);
-    writeOne(2u, snap.HasNormal() ? snap.normalResource : nullptr, snap.normalFormat, mDummyNormalTex.Get(), 1u << 2);
+    writeOne(0u, snap.HasAlbedo() ? snap.albedoResource.Get() : nullptr, snap.albedoFormat, mDummyAlbedoTex.Get(), 1u << 0);
+    writeOne(1u, snap.HasMers() ? snap.mersResource.Get() : nullptr, snap.mersFormat, mDummyMersTex.Get(), 1u << 1);
+    writeOne(2u, snap.HasNormal() ? snap.normalResource.Get() : nullptr, snap.normalFormat, mDummyNormalTex.Get(), 1u << 2);
     return boundMask;
 }
 

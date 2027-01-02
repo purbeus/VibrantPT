@@ -168,10 +168,49 @@ using FnGetElement = const void*(__fastcall*)(const void* storage, uint16_t inde
 using FnRenderChunkBuilderBuildAo = void(__fastcall*)(
     void* self, void* renderChunkGeometry, uint8_t transparentLeaves, int32_t lightingType, uint8_t forExport, const void* lightingModelCapabilities
 );
+using FnTessellatorEnd = void*(__fastcall*)(
+    void* self, void* outMceMesh, uint32_t storageType, const void* debugNameView, uint16_t flags
+);
 FnRenderChunkBuilderBuild   g_OrigRenderChunkBuilderBuild   = nullptr;
 FnRenderChunkBuilderBuildAo g_OrigRenderChunkBuilderBuildAo = nullptr;
-void*                     g_BuildHookTarget            = nullptr;
+FnTessellatorEnd            g_OrigTessellatorEnd            = nullptr;
+void*                       g_BuildHookTarget               = nullptr;
+void*                       g_BuildAoHookTarget             = nullptr;
+void*                       g_TessEndHookTarget             = nullptr;
+
+struct ActiveBuildAoCtx {
+    void*   builder = nullptr;
+    void*   rcg     = nullptr;
+    int32_t cx      = 0;
+    int32_t cy      = 0;
+    int32_t cz      = 0;
+    bool    active  = false;
+};
+thread_local ActiveBuildAoCtx tl_BuildAoCtx{};
+std::atomic<uint32_t>         g_Track1HarvestLogs{ 0u };
+std::atomic<uint32_t>         g_Track1HarvestCount{ 0u };
+
 BedrockStructOffsets      g_Structs{};
+bool TryReadRcgSubchunkPosSeh(const void* renderChunkGeometry, uint32_t rcgPosOff, int32_t& outCx, int32_t& outCy, int32_t& outCz) noexcept {
+    if (renderChunkGeometry == nullptr) return false;
+    VibrantPtBeginSehProbe();
+    bool ok = false;
+    __try {
+        const auto* pos = reinterpret_cast<const int32_t*>(
+            static_cast<const uint8_t*>(renderChunkGeometry) + rcgPosOff
+        );
+        outCx = pos[0] >> 4;
+        outCy = pos[1] >> 4;
+        outCz = pos[2] >> 4;
+        ok    = (outCy >= -8 && outCy <= 24);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    VibrantPtEndSehProbe();
+    return ok;
+}
+
+void HarvestTerrainMeshFromTessellatorSafe(const ActiveBuildAoCtx& ctx, void* tessellator) noexcept;
 void (*g_LogFn)(const char*) = nullptr;
 std::atomic<void*>        g_LatestChunkSource{ nullptr };
 std::atomic<void*>        g_FallbackChunkSource{ nullptr };
@@ -424,8 +463,9 @@ void __fastcall DetourRenderChunkBuilderBuildAo(
             stripAo = (sHostV3->GetPassSkipFlags() & HOST_DISABLE_BAKED_VERTEX_AO) != 0u;
         }
     }
-    // BakedBlockLightType: 0=None, 1=Flat (no corner AO, keeps biome tint + UV1 lightmap), 2=Smooth
-    const int32_t effectiveLighting = (stripAo && lightingType == 2) ? 1 : lightingType;
+    // Force Flat lighting (zero baked corner AO) whenever stripAo or Simple Mode frontend is active
+    const bool simpleFeOn = core::SettingsStore::Instance().Snapshot().enableSimpleFrontend;
+    const int32_t effectiveLighting = ((stripAo || simpleFeOn) && lightingType == 2) ? 1 : lightingType;
     static std::atomic<uint32_t> sAoLogCount{ 0u };
     if (sAoLogCount.fetch_add(1u, std::memory_order_relaxed) < 5u && g_LogFn != nullptr) {
         char abuf[224]{};
@@ -437,7 +477,31 @@ void __fastcall DetourRenderChunkBuilderBuildAo(
         );
         g_LogFn(abuf);
     }
+    const ActiveBuildAoCtx prevCtx = tl_BuildAoCtx;
+    ActiveBuildAoCtx nextCtx{};
+    if (self != nullptr && renderChunkGeometry != nullptr && simpleFeOn) {
+        if (TryReadRcgSubchunkPosSeh(renderChunkGeometry, g_Structs.rcgPosition, nextCtx.cx, nextCtx.cy, nextCtx.cz)) {
+            nextCtx.builder = self;
+            nextCtx.rcg     = renderChunkGeometry;
+            nextCtx.active  = true;
+        }
+    }
+    tl_BuildAoCtx = nextCtx;
+    struct BuildAoCtxGuard {
+        ActiveBuildAoCtx saved;
+        ~BuildAoCtxGuard() { tl_BuildAoCtx = saved; }
+    } ctxGuard{ prevCtx };
     g_OrigRenderChunkBuilderBuildAo(self, renderChunkGeometry, transparentLeaves, effectiveLighting, forExport, lightingModelCapabilities);
+}
+
+void* __fastcall DetourTessellatorEnd(
+    void* self, void* outMceMesh, uint32_t storageType, const void* debugNameView, uint16_t flags
+) {
+    if (tl_BuildAoCtx.active && self != nullptr && tl_BuildAoCtx.builder != nullptr &&
+        hook::SimpleGBufferFrontend::Instance().IsInstalled()) {
+        HarvestTerrainMeshFromTessellatorSafe(tl_BuildAoCtx, self);
+    }
+    return g_OrigTessellatorEnd(self, outMceMesh, storageType, debugNameView, flags);
 }
 
 uint32_t PackNormal24(float nx, float ny, float nz, uint8_t flags) noexcept {
@@ -732,10 +796,20 @@ struct DecodedBlockStates {
     bool    validStates    = false;
     bool    extinguished   = false;
     bool    litBit         = false;
+    bool    hasLitBit      = false;
+    bool    deadBit        = false;
+    uint8_t respawnCharge  = 0u;
     uint8_t torchFacing    = 0u;
     bool    hanging        = false;
     uint8_t liquidDepth    = 0u; // 0=source, 1..7=flowing slope, 8..15=falling
     uint8_t pillarAxis     = 0u; // 0=y, 1=x, 2=z
+    uint8_t facingDir      = 1u; // 0=down, 1=up, 2=north(-Z), 3=south(+Z), 4=west(-X), 5=east(+X)
+    bool    hasFacingDir   = false;
+    uint8_t candles        = 0u; // 0..3 -> 1..4 candles / pickles
+    bool    itemFrameMapBit = false;
+    bool    itemFramePhotoBit = false;
+    uint8_t multiFaceBits  = 0u; // multi_face_direction_bits (bit0=down,1=up,2=north,3=south,4=west,5=east)
+    uint8_t portalAxis     = 0u; // 0=x, 1=z
 };
 
 void DumpCompoundMapStatesNoSeh(const uint8_t* compoundTag, const char* blockName, const DecodedBlockStates& ds) noexcept {
@@ -964,7 +1038,16 @@ bool TryReadBlockStatesSafe(const void* blkPtr, DecodedBlockStates& out) noexcep
         }
         if (const uint8_t* litV = FindCompoundMapValueNoSeh(statesVar, "lit"); litV != nullptr) {
             out.litBit      = (*reinterpret_cast<const uint8_t*>(litV + 8u)) != 0u;
+            out.hasLitBit   = true;
             out.validStates = true;
+        }
+        if (const uint8_t* deadV = FindCompoundMapValueNoSeh(statesVar, "dead_bit"); deadV != nullptr) {
+            out.deadBit     = (*reinterpret_cast<const uint8_t*>(deadV + 8u)) != 0u;
+            out.validStates = true;
+        }
+        if (const uint8_t* rcV = FindCompoundMapValueNoSeh(statesVar, "respawn_anchor_charge"); rcV != nullptr) {
+            const int32_t v = *reinterpret_cast<const int32_t*>(rcV + 8u);
+            if (v >= 0 && v <= 4) { out.respawnCharge = static_cast<uint8_t>(v); out.validStates = true; }
         }
         if (const uint8_t* ld = FindCompoundMapValueNoSeh(statesVar, "liquid_depth"); ld != nullptr) {
             const int32_t v = *reinterpret_cast<const int32_t*>(ld + 8u);
@@ -977,6 +1060,49 @@ bool TryReadBlockStatesSafe(const void* blkPtr, DecodedBlockStates& out) noexcep
                 if (abuf[0] == 'x' || abuf[0] == 'X')      out.pillarAxis = 1u;
                 else if (abuf[0] == 'z' || abuf[0] == 'Z') out.pillarAxis = 2u;
                 else                                        out.pillarAxis = 0u;
+                out.validStates = true;
+            }
+        }
+        if (const uint8_t* fd = FindCompoundMapValueNoSeh(statesVar, "facing_direction"); fd != nullptr) {
+            const int32_t v = *reinterpret_cast<const int32_t*>(fd + 8u);
+            if (v >= 0 && v <= 5) { out.facingDir = static_cast<uint8_t>(v); out.hasFacingDir = true; out.validStates = true; }
+        } else if (const uint8_t* bf = FindCompoundMapValueNoSeh(statesVar, "minecraft:block_face"); bf != nullptr) {
+            char fbuf[16]{};
+            size_t flen = 0u;
+            if (ReadStdStringRawNoSeh(bf + 8u, fbuf, sizeof(fbuf), flen)) {
+                if (std::strcmp(fbuf, "down") == 0)       out.facingDir = 0u;
+                else if (std::strcmp(fbuf, "up") == 0)    out.facingDir = 1u;
+                else if (std::strcmp(fbuf, "north") == 0) out.facingDir = 2u;
+                else if (std::strcmp(fbuf, "south") == 0) out.facingDir = 3u;
+                else if (std::strcmp(fbuf, "west") == 0)  out.facingDir = 4u;
+                else if (std::strcmp(fbuf, "east") == 0)  out.facingDir = 5u;
+                out.hasFacingDir = true; out.validStates = true;
+            }
+        }
+        if (const uint8_t* cn = FindCompoundMapValueNoSeh(statesVar, "candles"); cn != nullptr) {
+            const int32_t v = *reinterpret_cast<const int32_t*>(cn + 8u);
+            if (v >= 0 && v <= 3) { out.candles = static_cast<uint8_t>(v); out.validStates = true; }
+        } else if (const uint8_t* cc = FindCompoundMapValueNoSeh(statesVar, "cluster_count"); cc != nullptr) {
+            const int32_t v = *reinterpret_cast<const int32_t*>(cc + 8u);
+            if (v >= 0 && v <= 3) { out.candles = static_cast<uint8_t>(v); out.validStates = true; }
+        }
+        if (const uint8_t* ifm = FindCompoundMapValueNoSeh(statesVar, "item_frame_map_bit"); ifm != nullptr) {
+            out.itemFrameMapBit = (*reinterpret_cast<const uint8_t*>(ifm + 8u)) != 0u;
+            out.validStates     = true;
+        }
+        if (const uint8_t* ifp = FindCompoundMapValueNoSeh(statesVar, "item_frame_photo_bit"); ifp != nullptr) {
+            out.itemFramePhotoBit = (*reinterpret_cast<const uint8_t*>(ifp + 8u)) != 0u;
+            out.validStates       = true;
+        }
+        if (const uint8_t* mfd = FindCompoundMapValueNoSeh(statesVar, "multi_face_direction_bits"); mfd != nullptr) {
+            const int32_t v = *reinterpret_cast<const int32_t*>(mfd + 8u);
+            if (v >= 0 && v <= 63) { out.multiFaceBits = static_cast<uint8_t>(v); out.validStates = true; }
+        }
+        if (const uint8_t* px = FindCompoundMapValueNoSeh(statesVar, "portal_axis"); px != nullptr) {
+            char pbuf[16]{};
+            size_t plen = 0u;
+            if (ReadStdStringRawNoSeh(px + 8u, pbuf, sizeof(pbuf), plen)) {
+                out.portalAxis  = (pbuf[0] == 'z' || pbuf[0] == 'Z') ? 1u : 0u;
                 out.validStates = true;
             }
         }
@@ -1215,17 +1341,17 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         has("pink_petals") || has("wildflowers") || has("leaf_litter") || has("bush") ||
         has("mushroom") || has("fungus") || has("roots") || has("sprouts") || has("seagrass") ||
         has("kelp") || has("coral_fan") || has("rail") || has("torch") || has("candle") ||
-        has("sea_pickle") || has("glow_lichen") || has("with_berries") || has("glow_berries") ||
-        has("snow_layer") || has("carpet") || has("pressure_plate") || has("button") ||
+        has("sea_pickle") || has("with_berries") || has("glow_berries") ||
+        has("snow_layer") || has("pressure_plate") || has("button") ||
         has("lever") || has("redstone_wire") || has("repeater") || has("comparator") ||
         has("tripwire") || has("sign") || has("banner") || has("waterlily") ||
-        has("lily_pad") || has("moss_carpet") ||
+        has("lily_pad") ||
         has("chain") || has("ladder") || has("invisible_bedrock") ||
         has("web") || has("crop") || has("wheat") || has("cane") ||
-        has("reeds") || has("sapling") || has("portal") ||
+        has("reeds") || has("sapling") ||
         has("amethyst_bud") || has("amethyst_cluster") || has("lantern");
     const bool isTrueFoliageCutout =
-        has("leaves") || has("vine") || has("azalea") || has("cactus") || has("mangrove_roots");
+        has("leaves") || (has("vine") && !has("cave_vines")) || has("azalea") || has("cactus") || has("mangrove_roots");
     const bool isBambooStalk =
         has("bamboo") && !has("shelf") && !has("planks") && !has("block") && !has("mosaic") && !has("slab") &&
         !has("stairs") && !has("fence") && !has("door") && !has("trapdoor") && !has("sign") &&
@@ -1241,22 +1367,35 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
     const bool isCampfireBlk  = has("campfire");
     const bool isLowPropBlk   = has("enchanting_table") || has("daylight_detector") || has("stonecutter") ||
                                 has("sculk_sensor") || has("sculk_shrieker") || has("end_portal_frame") ||
-                                has("cake") || has("snow_layer") || has("dirt_path") || has("grass_path") || has("farmland");
+                                has("cake") || has("snow_layer") || has("dirt_path") || has("grass_path") || has("farmland") ||
+                                has("carpet");
     const bool isMidPropBlk   = has("hopper") || has("cauldron") || has("composter") || has("anvil") ||
-                                has("grindstone") || has("lectern") || has("brewing_stand") || has("bell") ||
+                                has("grindstone") || has("lectern") || has("bell") ||
                                 has("heavy_core") || has("flower_pot") || has("skull") || (has("_head") && !has("cave_vines")) ||
-                                has("conduit") || has("copper_golem_statue") || has("pointed_dripstone") ||
+                                has("conduit") || has("copper_golem_statue") ||
                                 has("chorus_plant") || has("chorus_flower") || has("sniffer_egg") ||
                                 has("turtle_egg") || has("dragon_egg");
-    const bool isStairBlk    = has("stairs");
-    const bool isHalfSlabBlk = has("slab") && !has("double_");
-    const bool isWallBlk     = has("wall") && !has("sign") && !has("torch") && !has("banner") && !has("fan") && !has("coral");
-    const bool isFenceBlk    = has("fence") && !has("fence_gate");
-    const bool isBarsBlk     = has("_bars");
-    const bool isChainBlk    = has("chain") || has("lightning_rod");
-    const bool isGrateBlk    = has("grate");
+    const bool isBrewingStandBlk = has("brewing_stand");
+    const bool isGlowLichenBlk   = has("glow_lichen");
+    const bool isNetherPortalBlk = (typeName == "minecraft:portal");
+    const bool isCaveVinesBlk    = has("cave_vines");
+    const bool isStairBlk       = has("stairs");
+    const bool isHalfSlabBlk    = has("slab") && !has("double_");
+    const bool isWallBlk        = has("wall") && !has("sign") && !has("torch") && !has("banner") && !has("fan") && !has("coral");
+    const bool isFenceBlk       = has("fence") && !has("fence_gate");
+    const bool isBarsBlk        = has("_bars");
+    const bool isChainBlk       = has("chain");
+    const bool isLightningRodBlk = has("lightning_rod");
+    const bool isEndRodBlk      = has("end_rod");
+    const bool isLeverBlk       = (typeName == "minecraft:lever") || has(":lever");
+    const bool isCandleBlk      = has("candle") && !has("cake");
+    const bool isSeaPickleBlk   = has("sea_pickle");
+    const bool isLadderBlk      = (typeName == "minecraft:ladder") || has("_ladder");
+    const bool isItemFrameBlk   = (typeName == "minecraft:frame") || (typeName == "minecraft:glow_frame") || has("item_frame");
+    const bool isSpikeCutoutBlk = has("amethyst_cluster") || has("amethyst_bud") || has("pointed_dripstone");
+    const bool isGrateBlk       = has("grate");
 
-    const bool isTorchShadowBlk   = has("torch") && !has("redstone_torch") && !has("unlit_redstone_torch") && !has("torchflower");
+    const bool isTorchShadowBlk   = has("torch") && !has("torchflower");
     const bool isLanternShadowBlk = has("lantern") && !has("sea_lantern") && !has("jack_o_lantern");
     const bool isGlassPaneBlk = has("glass_pane");
     const bool isGlassCubeBlk = (has("glass") && !has("glass_pane")) || (has("ice") && !has("packed_ice") && !has("blue_ice") && !has("frosted_ice")) || has("slime") || has("honey_block");
@@ -1286,12 +1425,104 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         DecodedBlockStates tds{}; TryReadBlockStatesSafe(blkPtr, tds);
         // w82: Restore torch stick shadow proxy in BLAS (shapeKind=8 handles wall clearance so walls never self-shadow).
         info.voxelClass = 4u; info.shapeKind = 8u; info.shapeMeta = tds.torchFacing; info.matIdTop = 3u; info.matIdSide = 3u;
+        if (has("unlit_redstone_torch"))      tileLookupKey = "redstone_torch_off";
+        else if (has("redstone_torch"))       tileLookupKey = "redstone_torch_on";
         static std::atomic<uint32_t> sTorchLogs{ 0u };
         if (sTorchLogs.fetch_add(1u, std::memory_order_relaxed) < 4u && g_LogFn != nullptr) {
             char tbuf[192]{};
             std::snprintf(tbuf, sizeof(tbuf), "[STANDALONE_TORCH] name=%s facing=%u valid=%d", nameBuf, static_cast<unsigned>(tds.torchFacing), tds.validStates ? 1 : 0);
             g_LogFn(tbuf);
         }
+    } else if (isLightningRodBlk || isEndRodBlk) {
+        DecodedBlockStates rds{}; TryReadBlockStatesSafe(blkPtr, rds);
+        info.voxelClass = 4u;
+        info.shapeKind  = isEndRodBlk ? 24u : 23u;
+        info.shapeMeta  = rds.hasFacingDir ? (rds.facingDir & 7u) : 1u;
+        info.matIdTop   = resolveMat64(0);
+        info.matIdSide  = resolveMat64(2);
+    } else if (isLeverBlk || isCandleBlk || isSeaPickleBlk || isLadderBlk || isItemFrameBlk) {
+        DecodedBlockStates pds{}; TryReadBlockStatesSafe(blkPtr, pds);
+        info.voxelClass = 4u;
+        info.matIdTop   = resolveMat64(0);
+        info.matIdSide  = resolveMat64(2);
+        if (isLeverBlk) {
+            info.shapeKind = 25u; info.shapeMeta = 0u;
+        } else if (isCandleBlk) {
+            info.shapeKind = 26u;
+            info.shapeMeta = static_cast<uint8_t>((pds.candles & 3u) | ((pds.litBit || lightEmission > 0u) ? 4u : 0u));
+        } else if (isSeaPickleBlk) {
+            info.shapeKind = 27u;
+            info.shapeMeta = pds.candles & 3u;
+        } else if (isItemFrameBlk) {
+            if (pds.itemFrameMapBit) {
+                // Skip emitting 12x12 wooden frame when holding a 16x16 map so Mojang's map renders cleanly!
+                info.voxelClass = 0u;
+                info.shapeKind  = 0u;
+            } else {
+                info.shapeKind = 29u;
+                info.shapeMeta = static_cast<uint8_t>((pds.hasFacingDir ? (pds.facingDir & 7u) : 2u) | (has("glow") ? 8u : 0u));
+                info.matIdTop  = 9u;
+                info.matIdSide = 9u;
+                tileLookupKey  = has("glow") ? "glow_item_frame" : "itemframe_background";
+            }
+        } else {
+            info.shapeKind = 28u;
+            info.shapeMeta = pds.hasFacingDir ? (pds.facingDir & 7u) : 2u;
+        }
+    } else if (isBrewingStandBlk) {
+        info.voxelClass   = 7u;
+        info.shapeKind    = 30u;
+        info.shapeMeta    = 0u;
+        info.matIdTop     = 17u;
+        info.matIdSide    = 8u;
+        tileLookupKey     = "brewing_stand";
+        info.cutoutMaskId = static_cast<uint16_t>(dxr::CutoutAlphaAtlas::Instance().LookupMaskId("brewing_stand"));
+    } else if (isGlowLichenBlk) {
+        DecodedBlockStates glds{}; TryReadBlockStatesSafe(blkPtr, glds);
+        info.voxelClass   = 7u;
+        info.shapeKind    = 31u;
+        info.shapeMeta    = glds.multiFaceBits & 0x3Fu;
+        info.matIdTop     = 15u;
+        info.matIdSide    = 15u;
+        forceNoBiomeTint  = true;
+        tileLookupKey     = "glow_lichen";
+        info.cutoutMaskId = static_cast<uint16_t>(dxr::CutoutAlphaAtlas::Instance().LookupMaskId("glow_lichen"));
+    } else if (isNetherPortalBlk) {
+        DecodedBlockStates npds{}; TryReadBlockStatesSafe(blkPtr, npds);
+        info.voxelClass   = 4u;
+        info.shapeKind    = 32u;
+        info.shapeMeta    = npds.portalAxis & 1u;
+        info.matIdTop     = 19u;
+        info.matIdSide    = 19u;
+        tileLookupKey     = "portal";
+    } else if (isCaveVinesBlk) {
+        info.voxelClass  = 6u;
+        info.shapeKind   = 2u;
+        info.shapeMeta   = 1u;
+        forceNoBiomeTint = true;
+        if (has("head") && has("berries"))      tileLookupKey = "cave_vines_head_berries";
+        else if (has("body") && has("berries")) tileLookupKey = "cave_vines_body_berries";
+        else if (has("head"))                   tileLookupKey = "cave_vines_head";
+        else                                    tileLookupKey = "cave_vines_body";
+        info.cutoutMaskId = static_cast<uint16_t>(dxr::CutoutAlphaAtlas::Instance().LookupMaskId(tileLookupKey));
+        info.matIdTop     = 1u;
+        info.matIdSide    = 1u;
+    } else if (isSpikeCutoutBlk) {
+        DecodedBlockStates sds{};
+        if (has("pointed_dripstone")) TryReadBlockStatesSafe(blkPtr, sds);
+        const char* shortName = (std::strncmp(nameBuf, "minecraft:", 10) == 0) ? (nameBuf + 10) : nameBuf;
+        info.voxelClass = 6u;
+        info.shapeKind  = 2u;
+        info.shapeMeta  = 0u;
+        forceNoBiomeTint = true;
+        if (has("pointed_dripstone")) {
+            tileLookupKey = sds.hanging ? "pointed_dripstone_down_tip" : "pointed_dripstone_up_tip";
+        }
+        uint32_t sMask = !tileLookupKey.empty() ? dxr::CutoutAlphaAtlas::Instance().LookupMaskId(tileLookupKey) : 0u;
+        if (sMask == 0u) sMask = dxr::CutoutAlphaAtlas::Instance().LookupMaskId(shortName);
+        info.cutoutMaskId = static_cast<uint16_t>(sMask);
+        info.matIdTop   = resolveMat64(0);
+        info.matIdSide  = info.matIdTop;
     } else if (isLanternShadowBlk) {
         DecodedBlockStates lds{}; TryReadBlockStatesSafe(blkPtr, lds);
         info.voxelClass = 4u; info.shapeKind = 9u; info.shapeMeta = lds.hanging ? 1u : 0u; info.matIdTop = 4u; info.matIdSide = 4u;
@@ -1421,16 +1652,17 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         else if (has("snow_layer")) { info.shapeKind = 18u; info.shapeMeta = pds.snowHeight; }
         else if (isLowPropBlk)   {
             info.shapeKind = 19u;
-            info.shapeMeta = (has("dirt_path") || has("grass_path") || has("farmland")) ? 3u
-                : (has("daylight_detector") ? 1u : (has("enchanting_table") || has("end_portal_frame") ? 2u : 0u));
+            info.shapeMeta = has("carpet") ? 4u
+                : ((has("dirt_path") || has("grass_path") || has("farmland")) ? 3u
+                : (has("daylight_detector") ? 1u : (has("enchanting_table") || has("end_portal_frame") ? 2u : 0u)));
         }
-        else                     { info.shapeKind = 20u; info.shapeMeta = has("hopper") ? 1u : ((has("cauldron") || has("composter")) ? 2u : 0u); }
+        else                     { info.shapeKind = 20u; info.shapeMeta = has("flower_pot") ? 3u : (has("hopper") ? 1u : ((has("cauldron") || has("composter")) ? 2u : 0u)); }
     } else if (isStairBlk || isHalfSlabBlk || isWallBlk || isFenceBlk || isBarsBlk || isChainBlk) {
         DecodedBlockStates ds{};
         if (isStairBlk || isHalfSlabBlk || isWallBlk || isChainBlk) {
             TryReadBlockStatesSafe(blkPtr, ds);
         }
-        info.voxelClass = (isChainBlk && has("chain")) ? 7u : 4u; // Crossed cutout chain vs partial opaque
+        info.voxelClass = ((isChainBlk && has("chain")) || isBarsBlk) ? 7u : 4u; // Crossed cutout chain & perforated bars vs partial opaque
         info.matIdTop   = resolveMat64(0);
         info.matIdSide  = resolveMat64(2);
         if (isStairBlk) {
@@ -1446,7 +1678,10 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
             info.shapeKind = 4u;
             info.shapeMeta = 0u;
         } else if (isBarsBlk) {
-            info.shapeKind = 5u; info.shapeMeta = 0u;
+            const char* shortName = (std::strncmp(nameBuf, "minecraft:", 10) == 0) ? (nameBuf + 10) : nameBuf;
+            info.shapeKind    = 5u;
+            info.shapeMeta    = 0u;
+            info.cutoutMaskId = static_cast<uint16_t>(dxr::CutoutAlphaAtlas::Instance().LookupMaskId(shortName));
         } else if (isChainBlk) {
             info.shapeKind = 6u; info.shapeMeta = ds.pillarAxis & 3u;
             if (has("chain")) {
@@ -1592,28 +1827,58 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         info.matIdSide  = 0u;
     }
 
-    const bool isUnlitRedstoneTorch = has("unlit_redstone_torch");
+    const bool isUnlitRedstoneTorch = has("unlit_redstone_torch") || (has("torch") && has("unlit"));
     bool isExtinguishedCampfire = false;
     if (has("campfire")) {
         DecodedBlockStates cds{};
         if (TryReadBlockStatesSafe(blkPtr, cds) && cds.extinguished) isExtinguishedCampfire = true;
     }
+    bool isUnlitLantern = false;
+    if (isLanternShadowBlk) {
+        DecodedBlockStates lds{};
+        TryReadBlockStatesSafe(blkPtr, lds);
+        if (has("unlit") || lds.extinguished || (lds.hasLitBit && !lds.litBit)) {
+            isUnlitLantern = true;
+        }
+    }
     const bool isCopperBulb = has("copper_bulb");
     bool isLitCopperBulb = false;
     if (isCopperBulb) {
         DecodedBlockStates bulbStates{};
-        if (TryReadBlockStatesSafe(blkPtr, bulbStates)) {
+        if (TryReadBlockStatesSafe(blkPtr, bulbStates) && bulbStates.hasLitBit) {
             isLitCopperBulb = bulbStates.litBit;
         } else {
             isLitCopperBulb = (lightEmission > 0u);
         }
     }
+    bool isLitCandle = false;
+    if (has("candle")) {
+        DecodedBlockStates cndStates{};
+        if (TryReadBlockStatesSafe(blkPtr, cndStates) && cndStates.hasLitBit) {
+            isLitCandle = cndStates.litBit;
+        } else {
+            isLitCandle = (lightEmission > 0u);
+        }
+    }
+    bool isLitSeaPickle = false;
+    if (has("sea_pickle")) {
+        DecodedBlockStates spStates{};
+        TryReadBlockStatesSafe(blkPtr, spStates);
+        isLitSeaPickle = (lightEmission > 0u) && !spStates.deadBit;
+    }
+    bool isLitRespawnAnchor = false;
+    if (has("respawn_anchor")) {
+        DecodedBlockStates raStates{};
+        TryReadBlockStatesSafe(blkPtr, raStates);
+        isLitRespawnAnchor = (lightEmission > 0u) || (raStates.respawnCharge > 0u);
+    }
     const bool isFireBlk = (typeName == "minecraft:fire") || (typeName == "minecraft:soul_fire");
     const bool isStateLitEmitter =
-        (lightEmission > 0u) &&
-        (has("candle") || has("respawn_anchor") || has("creaking_heart") || has("sea_pickle") || has("end_portal_frame"));
+        isLitCandle || isLitSeaPickle || isLitRespawnAnchor ||
+        ((lightEmission > 0u) && (has("creaking_heart") || has("end_portal_frame")));
     const bool isKnownEmitter =
-        isFireBlk || (!isUnlitRedstoneTorch && has("torch") && !has("torchflower")) || has("lantern") || has("glowstone") ||
+        isFireBlk || (!isUnlitRedstoneTorch && has("torch") && !has("torchflower")) ||
+        (!isUnlitLantern && isLanternShadowBlk) || has("glowstone") ||
         has("sea_lantern") || has("lava") || has("magma") || has("shroomlight") ||
         has("froglight") || (!isExtinguishedCampfire && has("campfire")) || has("soul_fire") || has("beacon") ||
         has("end_rod") || has("portal") || has("crying_obsidian") || has("lit_redstone_lamp") ||
@@ -1694,8 +1959,8 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         if (has("amethyst_cluster") || has("amethyst_bud")) return 36u; if (has("glow_lichen")) return 37u;
         if (has("enchanting_table") || has("sculk")) return 11u;
         if (has("end_portal_frame") || has("ender_chest") || has("firefly_bush") || (!has("closed_eyeblossom") && has("eyeblossom"))) return 13u;
-        if (has("candle")) return (lightEmission > 0u) ? 14u : 39u;
-        if (has("crying_obsidian") || (has("respawn_anchor") && lightEmission > 0u)) return 15u;
+        if (has("candle")) return isLitCandle ? 14u : 39u;
+        if (has("crying_obsidian") || isLitRespawnAnchor) return 15u;
         if (has("brewing_stand")) return 26u;
         if (has("magma") || has("lava_cauldron") || has("with_berries") || has("glow_berries")) return 16u;
         if ((!isUnlitRedstoneTorch && has("redstone_torch")) || has("powered_repeater") || has("powered_comparator")) return 17u;
@@ -1705,9 +1970,10 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
         if (typeName == "minecraft:soul_fire") return 58u;
         if (typeName == "minecraft:fire") return 57u;
         if (has("soul_campfire") || has("campfire") || has("jack_o_lantern") || has("lit_pumpkin")) return 62u;
+        if (isUnlitLantern) return 30u;
         if (has("soul_torch") || has("soul_lantern")) return 19u;
         if (has("torch") && !isUnlitRedstoneTorch) return 20u;
-        if (has("sea_lantern") || has("conduit") || (has("sea_pickle") && lightEmission > 0u)) return 24u;
+        if (has("sea_lantern") || has("conduit") || isLitSeaPickle) return 24u;
         if (isCopperBulb) { if (!isLitCopperBulb) return 30u; return (has("weathered_copper_bulb") || has("oxidized_copper_bulb")) ? 54u : 55u; }
         if (has("lantern") || has("ochre_froglight") || (has("creaking_heart") && lightEmission > 0u)) return 21u;
         if (has("glowstone") || has("lit_redstone_lamp") || (has("redstone_lamp") && lightEmission > 0u) || has("shroomlight")) return 22u;
@@ -1755,6 +2021,9 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
                 if (info.packTintMode == 0u && tile.tintMode != 0u) {
                     info.packTintMode = tile.tintMode;
                 }
+                if ((isDoorBlk || isTrapdoorBlk) && (info.tileFlags & BEDROCK_TILE_FLAG_ALPHA_CUTOUT) != 0u) {
+                    info.voxelClass = 7u;
+                }
             }
         }
         if (forceNoBiomeTint) {
@@ -1778,7 +2047,24 @@ CachedBlockInfo ClassifyBlockRaw(const void* blkPtr, const BedrockStructOffsets&
             info.surfaceExtraFlags |= static_cast<uint8_t>(terrain::kTerrainQuadExtraGlassClear);
         }
         if (isTorchShadowBlk) {
-            info.surfaceExtraFlags |= static_cast<uint8_t>(terrain::kTerrainQuadExtraTorchFlame);
+            info.surfaceExtraFlags = static_cast<uint8_t>((info.surfaceExtraFlags & 0x03u) |
+                terrain::MakeModelUvExtraFlags(isUnlitRedstoneTorch ? terrain::kModelUvTorchUnlit : terrain::kModelUvTorchLit));
+        } else if (isLightningRodBlk) {
+            info.surfaceExtraFlags = static_cast<uint8_t>((info.surfaceExtraFlags & 0x03u) |
+                terrain::MakeModelUvExtraFlags(terrain::kModelUvLightningRod));
+        } else if (isCampfireBlk) {
+            info.surfaceExtraFlags = static_cast<uint8_t>((info.surfaceExtraFlags & 0x03u) |
+                terrain::MakeModelUvExtraFlags(terrain::kModelUvCampfireLog));
+        } else if (has("flower_pot")) {
+            info.surfaceExtraFlags = static_cast<uint8_t>((info.surfaceExtraFlags & 0x03u) |
+                terrain::MakeModelUvExtraFlags(terrain::kModelUvFlowerPot));
+        } else if (has("bell")) {
+            info.surfaceExtraFlags = static_cast<uint8_t>((info.surfaceExtraFlags & 0x03u) |
+                terrain::MakeModelUvExtraFlags(terrain::kModelUvTopLeftHalf));
+        } else if (isCandleBlk) {
+            const bool candleLit = ((info.shapeMeta & 4u) != 0u);
+            info.surfaceExtraFlags = static_cast<uint8_t>((info.surfaceExtraFlags & 0x03u) |
+                terrain::MakeModelUvExtraFlags(candleLit ? terrain::kModelUvCandleLit : terrain::kModelUvCandleUnlit));
         }
     }
     if (has("egg")) {
@@ -1871,6 +2157,448 @@ const void* SafeGetElement(const void* storage, uint16_t idx, uint32_t vidx) noe
         return (fn != nullptr) ? fn(storage, idx) : nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
+    }
+}
+
+struct RawMeshView {
+    uint8_t         primMode   = 0u;
+    const float*    positions  = nullptr; // 3 floats/vert
+    size_t          vertCount  = 0u;
+    const uint32_t* colors     = nullptr; // 1 uint32_t/vert (R8G8B8A8_UNORM)
+    size_t          colorCount = 0u;
+    const float*    uv0        = nullptr; // 2 floats/vert (raw [0..1] atlas.terrain)
+    size_t          uv0Count   = 0u;
+    const float*    uv1        = nullptr; // 2 floats/vert (lightmap)
+    size_t          uv1Count   = 0u;
+    uint32_t        layerStart[22]{};
+    uint32_t        layerCount[22]{};
+    bool            valid      = false;
+};
+
+bool TryExtractRawMeshViewSeh(void* builder, void* tessellator, RawMeshView& out) noexcept {
+    VibrantPtBeginSehProbe();
+    bool ok = false;
+    __try {
+        const auto* bBytes = static_cast<const uint8_t*>(builder);
+        void* builderTess  = *reinterpret_cast<void* const*>(bBytes + 0x2B0u);
+        if (builderTess == tessellator) {
+            const auto* md = static_cast<const uint8_t*>(tessellator) + 0x08u;
+            out.primMode = md[0];
+            if (out.primMode == 1u || out.primMode == 2u) {
+                const uint8_t* posBeg = *reinterpret_cast<const uint8_t* const*>(md + 0x08u);
+                const uint8_t* posEnd = *reinterpret_cast<const uint8_t* const*>(md + 0x10u);
+                if (posBeg != nullptr && posEnd > posBeg) {
+                    const size_t posBytes = static_cast<size_t>(posEnd - posBeg);
+                    if ((posBytes % 12u) == 0u) {
+                        const size_t vCnt = posBytes / 12u;
+                        if (vCnt >= 3u && vCnt <= 262144u) {
+                            out.positions = reinterpret_cast<const float*>(posBeg);
+                            out.vertCount = vCnt;
+
+                            const uint8_t* colBeg = *reinterpret_cast<const uint8_t* const*>(md + 0x68u);
+                            const uint8_t* colEnd = *reinterpret_cast<const uint8_t* const*>(md + 0x70u);
+                            if (colBeg != nullptr && colEnd > colBeg && ((static_cast<size_t>(colEnd - colBeg) & 3u) == 0u)) {
+                                out.colors     = reinterpret_cast<const uint32_t*>(colBeg);
+                                out.colorCount = static_cast<size_t>(colEnd - colBeg) / 4u;
+                            }
+
+                            const uint8_t* uv0Beg = *reinterpret_cast<const uint8_t* const*>(md + 0x98u);
+                            const uint8_t* uv0End = *reinterpret_cast<const uint8_t* const*>(md + 0xA0u);
+                            if (uv0Beg != nullptr && uv0End > uv0Beg && ((static_cast<size_t>(uv0End - uv0Beg) & 7u) == 0u)) {
+                                out.uv0      = reinterpret_cast<const float*>(uv0Beg);
+                                out.uv0Count = static_cast<size_t>(uv0End - uv0Beg) / 8u;
+                            }
+
+                            const uint8_t* uv1Beg = *reinterpret_cast<const uint8_t* const*>(md + 0xB0u);
+                            const uint8_t* uv1End = *reinterpret_cast<const uint8_t* const*>(md + 0xB8u);
+                            if (uv1Beg != nullptr && uv1End > uv1Beg && ((static_cast<size_t>(uv1End - uv1Beg) & 7u) == 0u)) {
+                                out.uv1      = reinterpret_cast<const float*>(uv1Beg);
+                                out.uv1Count = static_cast<size_t>(uv1End - uv1Beg) / 8u;
+                            }
+
+                            const auto* spans = reinterpret_cast<const uint32_t*>(bBytes + 0xC8u);
+                            for (uint32_t li = 0u; li < 22u; ++li) {
+                                out.layerStart[li] = spans[li * 2u + 0u];
+                                out.layerCount[li] = spans[li * 2u + 1u];
+                            }
+                            out.valid = (out.uv0Count >= vCnt);
+                            ok = out.valid;
+                        }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out.valid = false;
+        ok = false;
+    }
+    VibrantPtEndSehProbe();
+    return ok;
+}
+
+bool TryFetchExistingChunkLocalSeh(void* chunkSrc, int32_t cx, int32_t cz, std::shared_ptr<void>* outLc) noexcept {
+    if (chunkSrc == nullptr || outLc == nullptr) return false;
+    VibrantPtBeginSehProbe();
+    bool ok = false;
+    __try {
+        void* const* vtbl = *reinterpret_cast<void* const* const*>(chunkSrc);
+        if (vtbl != nullptr) {
+            auto fn = reinterpret_cast<FnGetExistingChunk>(vtbl[g_Structs.csGetExistingChunkVidx]);
+            if (fn != nullptr) {
+                const int32_t cpos[2] = { cx, cz };
+                fn(chunkSrc, outLc, cpos);
+                ok = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    VibrantPtEndSehProbe();
+    return ok;
+}
+
+uint32_t PackSnorm8Normal24(float nx, float ny, float nz) noexcept {
+    auto enc = [](float v) noexcept -> uint32_t {
+        const int s = static_cast<int>(std::clamp(v, -1.0f, 1.0f) * 127.0f);
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(s)));
+    };
+    return enc(nx) | (enc(ny) << 8u) | (enc(nz) << 16u);
+}
+
+void HarvestTerrainMeshFromTessellatorSafe(const ActiveBuildAoCtx& ctx, void* tessellator) noexcept {
+    RawMeshView mv{};
+    if (!TryExtractRawMeshViewSeh(ctx.builder, tessellator, mv) || !mv.valid) {
+        return;
+    }
+
+    void* chunkSrc = g_ActiveDimChunkSource.load(std::memory_order_acquire);
+    if (chunkSrc == nullptr) chunkSrc = g_FallbackChunkSource.load(std::memory_order_acquire);
+    if (chunkSrc == nullptr) chunkSrc = g_LatestChunkSource.load(std::memory_order_acquire);
+    std::shared_ptr<void> lcC;
+    const void* stor0 = nullptr;
+    const void* stor1 = nullptr;
+    if (chunkSrc != nullptr && TryFetchExistingChunkLocalSeh(chunkSrc, ctx.cx, ctx.cz, &lcC) && lcC) {
+        int32_t minY = -64;
+        stor0 = ResolveSubChunkStorage(lcC.get(), ctx.cy, g_Structs, minY, 0u);
+        stor1 = ResolveSubChunkStorage(lcC.get(), ctx.cy, g_Structs, minY, 1u);
+    }
+
+    const uint32_t vPerPrim  = (mv.primMode == 1u) ? 4u : 3u;
+    const size_t   primCount = mv.vertCount / vPerPrim;
+    if (primCount == 0u) return;
+
+    std::vector<terrain::TerrainQuad> quads;
+    quads.reserve(primCount + primCount / 4u);
+    float    minY    = 16.0f;
+    float    maxY    = 0.0f;
+    uint32_t scFlags = 0u;
+
+    uint32_t layersMask = 0u;
+    for (uint32_t li = 0u; li < 22u; ++li) {
+        if (mv.layerCount[li] > 0u) layersMask |= (1u << li);
+    }
+
+    auto sampleVoxelInfo = [&](float cx, float cy, float cz, float nx, float ny, float nz, bool preferFront) noexcept -> CachedBlockInfo {
+        if (stor0 == nullptr && stor1 == nullptr) return CachedBlockInfo{};
+        auto lookupAt = [&](float px, float py, float pz) noexcept -> CachedBlockInfo {
+            const int bx = std::clamp(static_cast<int>(std::floor(px)), 0, 15);
+            const int by = std::clamp(static_cast<int>(std::floor(py)), 0, 15);
+            const int bz = std::clamp(static_cast<int>(std::floor(pz)), 0, 15);
+            const uint16_t idx = static_cast<uint16_t>((bx << 8) | (bz << 4) | by);
+            if (stor0 != nullptr) {
+                if (const void* blk = SafeGetElement(stor0, idx, g_Structs.scsGetElementVidx)) {
+                    const CachedBlockInfo bi = ClassifyBlockRaw(blk, g_Structs);
+                    if (bi.voxelClass != 0u) return bi;
+                }
+            }
+            if (stor1 != nullptr) {
+                if (const void* blk = SafeGetElement(stor1, idx, g_Structs.scsGetElementVidx)) {
+                    const CachedBlockInfo bi = ClassifyBlockRaw(blk, g_Structs);
+                    if (bi.voxelClass != 0u) return bi;
+                }
+            }
+            return CachedBlockInfo{};
+        };
+        // Flush alpha-test decals (glow_lichen, leaf_litter, waterlily, vines) sit 0.01m off a solid block;
+        // probe +normal first so we classify the decal itself instead of the wall/floor behind it.
+        if (preferFront) {
+            const CachedBlockInfo fbi = lookupAt(cx + nx * 0.02f, cy + ny * 0.02f, cz + nz * 0.02f);
+            const CachedBlockInfo bbi = lookupAt(cx - nx * 0.02f, cy - ny * 0.02f, cz - nz * 0.02f);
+            auto isDecalOrFlora = [](const CachedBlockInfo& v) noexcept {
+                return (v.voxelClass == 6u || v.voxelClass == 7u || v.voxelClass == 2u || v.isEmissive != 0u);
+            };
+            if (isDecalOrFlora(fbi)) return fbi;
+            if (isDecalOrFlora(bbi)) return bbi;
+            return (fbi.voxelClass != 0u) ? fbi : bbi;
+        }
+        CachedBlockInfo bi = lookupAt(cx - nx * 0.02f, cy - ny * 0.02f, cz - nz * 0.02f);
+        if (bi.voxelClass == 0u) {
+            bi = lookupAt(cx + nx * 0.02f, cy + ny * 0.02f, cz + nz * 0.02f);
+        }
+        return bi;
+    };
+    auto sampleLiquidLayer1 = [&](float cx, float cy, float cz, float nx, float ny, float nz) noexcept -> CachedBlockInfo {
+        if (stor1 == nullptr) return CachedBlockInfo{};
+        auto lookupL1 = [&](float px, float py, float pz) noexcept -> CachedBlockInfo {
+            const int bx = std::clamp(static_cast<int>(std::floor(px)), 0, 15);
+            const int by = std::clamp(static_cast<int>(std::floor(py)), 0, 15);
+            const int bz = std::clamp(static_cast<int>(std::floor(pz)), 0, 15);
+            const uint16_t idx = static_cast<uint16_t>((bx << 8) | (bz << 4) | by);
+            if (const void* blk = SafeGetElement(stor1, idx, g_Structs.scsGetElementVidx)) {
+                return ClassifyBlockRaw(blk, g_Structs);
+            }
+            return CachedBlockInfo{};
+        };
+        CachedBlockInfo liq = lookupL1(cx - nx * 0.02f, cy - ny * 0.02f, cz - nz * 0.02f);
+        if (liq.voxelClass == 0u) {
+            liq = lookupL1(cx + nx * 0.02f, cy + ny * 0.02f, cz + nz * 0.02f);
+        }
+        return liq;
+    };
+
+    uint32_t curLayer = 0u;
+    bool loggedSample = false;
+    float sP0[3]{}, sUv0[2]{}, sUv2[2]{}, sDUv0[2]{}, sDUv2[2]{}, sN[3]{};
+    uint32_t sCol = 0xFFFFFFFFu;
+    float sUv1[2]{};
+
+    for (size_t qi = 0u; qi < primCount; ++qi) {
+        const uint32_t idxPos = static_cast<uint32_t>(qi * ((vPerPrim == 4u) ? 6u : 3u));
+        if (curLayer >= 22u || mv.layerCount[curLayer] == 0u ||
+            idxPos < mv.layerStart[curLayer] || idxPos >= (mv.layerStart[curLayer] + mv.layerCount[curLayer])) {
+            for (uint32_t li = 0u; li < 22u; ++li) {
+                if (mv.layerCount[li] > 0u && idxPos >= mv.layerStart[li] && idxPos < (mv.layerStart[li] + mv.layerCount[li])) {
+                    curLayer = li;
+                    break;
+                }
+            }
+        }
+
+        const size_t b0 = qi * vPerPrim;
+        const size_t b1 = b0 + 1u;
+        const size_t b2 = b0 + 2u;
+        const size_t b3 = (vPerPrim == 4u) ? (b0 + 3u) : b2;
+
+        const float p0[3] = { mv.positions[b0 * 3u + 0u], mv.positions[b0 * 3u + 1u], mv.positions[b0 * 3u + 2u] };
+        const float p1[3] = { mv.positions[b1 * 3u + 0u], mv.positions[b1 * 3u + 1u], mv.positions[b1 * 3u + 2u] };
+        const float p2[3] = { mv.positions[b2 * 3u + 0u], mv.positions[b2 * 3u + 1u], mv.positions[b2 * 3u + 2u] };
+        const float p3[3] = { mv.positions[b3 * 3u + 0u], mv.positions[b3 * 3u + 1u], mv.positions[b3 * 3u + 2u] };
+
+        const float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+        const float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+        float nx = e1y * e2z - e1z * e2y;
+        float ny = e1z * e2x - e1x * e2z;
+        float nz = e1x * e2y - e1y * e2x;
+        const float nLenSq = nx * nx + ny * ny + nz * nz;
+        if (nLenSq < 1e-10f) continue;
+        const float invN = 1.0f / std::sqrt(nLenSq);
+        nx *= invN; ny *= invN; nz *= invN;
+
+        const float qcx = 0.25f * (p0[0] + p1[0] + p2[0] + p3[0]);
+        const float qcy = 0.25f * (p0[1] + p1[1] + p2[1] + p3[1]);
+        const float qcz = 0.25f * (p0[2] + p1[2] + p2[2] + p3[2]);
+
+        minY = std::min(minY, std::min(std::min(p0[1], p1[1]), std::min(p2[1], p3[1])));
+        maxY = std::max(maxY, std::max(std::max(p0[1], p1[1]), std::max(p2[1], p3[1])));
+
+        // Authoritative Mojang RenderChunk alpha-test TerrainLayers (7=single-sided leaves/cutout, 8..12=double-sided flora/leaf_litter/lilypads)
+        const bool rawLayerAlphaTest = (curLayer == 7u || curLayer == 8u || curLayer == 9u || curLayer == 10u || curLayer == 11u || curLayer == 12u);
+        const CachedBlockInfo info = sampleVoxelInfo(qcx, qcy, qcz, nx, ny, nz, rawLayerAlphaTest);
+        const uint8_t ipbr = info.ipbrClass;
+        const bool isGlass      = (info.voxelClass == 5u) || (info.voxelClass == 3u && info.transTintId > 0u);
+        const bool isClearGlass = isGlass && (info.transTintId == 17u);
+        const bool isPortal     = (ipbr == 4u);
+        bool isWater            = (info.voxelClass == 3u && info.transTintId == 0u);
+        if (!isWater && !isGlass && !isPortal && curLayer == 3u) {
+            // Waterlogged stairs/slabs/fences/walls: stor0 holds the solid block while stor1 holds water on Blend layer 3.
+            const CachedBlockInfo liq = sampleLiquidLayer1(qcx, qcy, qcz, nx, ny, nz);
+            if (liq.voxelClass == 3u && liq.transTintId == 0u) {
+                isWater = true;
+            }
+        }
+        const bool isFoliage    = (info.voxelClass == 2u) || (info.voxelClass == 6u && ipbr != 36u);
+        const bool isTileCutout = (!isWater && !isGlass && !isPortal && info.voxelClass != 1u &&
+                                   ((info.tileFlags & BEDROCK_TILE_FLAG_ALPHA_CUTOUT) != 0u));
+        const bool isLayerAlpha = (!isWater && !isGlass && !isPortal) && rawLayerAlphaTest;
+        const bool isCutout     = (info.voxelClass == 2u || info.voxelClass == 6u || info.voxelClass == 7u || isTileCutout || isLayerAlpha);
+
+        if (isWater)  scFlags |= terrain::kSubchunkFlagHasWater;
+        if (isCutout) scFlags |= terrain::kSubchunkFlagHasCutout;
+
+        const uint32_t rawCol = (b0 < mv.colorCount) ? mv.colors[b0] : 0xFFFFFFFFu;
+        const float ax = std::fabs(nx), ay = std::fabs(ny), az = std::fabs(nz);
+        const float faceShade = (ay >= ax && ay >= az) ? ((ny >= 0.0f) ? 1.0f : 0.5f)
+                              : ((az >= ax) ? 0.8f : 0.6f);
+        const float invShade = 1.0f / faceShade;
+        const float cr = std::min(static_cast<float>(rawCol & 0xFFu) * (1.0f / 255.0f) * invShade, 1.0f);
+        const float cg = std::min(static_cast<float>((rawCol >> 8u) & 0xFFu) * (1.0f / 255.0f) * invShade, 1.0f);
+        const float cb = std::min(static_cast<float>((rawCol >> 16u) & 0xFFu) * (1.0f / 255.0f) * invShade, 1.0f);
+        const float minC = std::min(cr, std::min(cg, cb));
+        const float maxC = std::max(cr, std::max(cg, cb));
+        uint32_t tintRgb24 = 0xFFFFFFu;
+        if (minC < 0.93f || (maxC - minC) > 0.04f) {
+            const uint32_t ir = static_cast<uint32_t>(std::clamp(cr, 0.0f, 1.0f) * 255.0f + 0.5f);
+            const uint32_t ig = static_cast<uint32_t>(std::clamp(cg, 0.0f, 1.0f) * 255.0f + 0.5f);
+            const uint32_t ib = static_cast<uint32_t>(std::clamp(cb, 0.0f, 1.0f) * 255.0f + 0.5f);
+            tintRgb24 = (ir << 16u) | (ig << 8u) | ib;
+        }
+
+        uint8_t skyLight4 = 15u;
+        if (b0 < mv.uv1Count) {
+            const float u1y = mv.uv1[b0 * 2u + 1u];
+            if (u1y >= 0.0f && u1y <= 1.0f) {
+                // Verified via [TRACK1_HARVEST]: raw pre-packed mUV1 stores (blockLight<<4 | skyLight) in q16
+                // (e.g. outdoor top faces = 0x5F/0x3F -> sky=15; underground/ceilings = 0x70 -> sky=0).
+                const uint32_t q16 = static_cast<uint32_t>(u1y * 65535.0f + 0.5f);
+                const uint32_t skyNib = q16 & 15u;
+                skyLight4 = (q16 <= 512u) ? static_cast<uint8_t>(skyNib)
+                                          : static_cast<uint8_t>(std::clamp(static_cast<int>(u1y * 16.0f + 0.1f), 0, 15));
+            }
+        }
+
+        const uint16_t faceTileId = (ny > 0.5f) ? info.topTileId : ((ny < -0.5f) ? info.bottomTileId : info.sideTileId);
+        const bool faceHasMers = (faceTileId > 0u) && !isWater && !isGlass &&
+                                 ((ny > 0.5f) ? ((info.tileFlags & BEDROCK_TILE_FLAG_TOP_MERS) != 0u)
+                                              : ((ny < -0.5f) ? ((info.tileFlags & BEDROCK_TILE_FLAG_BOTTOM_MERS) != 0u)
+                                                              : ((info.tileFlags & BEDROCK_TILE_FLAG_SIDE_MERS) != 0u)));
+        uint8_t qFlags = 0u;
+        if (isCutout)    qFlags |= static_cast<uint8_t>(terrain::kTerrainQuadFlagCutout);
+        if (isWater)     qFlags |= static_cast<uint8_t>(terrain::kTerrainQuadFlagWater);
+        if (isFoliage)   qFlags |= static_cast<uint8_t>(terrain::kTerrainQuadFlagFoliage);
+        if (isGlass)     qFlags |= static_cast<uint8_t>(terrain::kTerrainQuadFlagGlass);
+        if (faceHasMers) qFlags |= static_cast<uint8_t>(terrain::kTerrainQuadFlagHasMers);
+        if (tintRgb24 != 0xFFFFFFu) qFlags |= static_cast<uint8_t>(terrain::kTerrainQuadFlagBiomeTint);
+
+        uint8_t extraFlags8 = static_cast<uint8_t>(
+            terrain::kTerrainQuadExtraModelUv | ((terrain::kModelUvLiveAtlas & 0x1Fu) << 2u)
+        );
+        if ((info.surfaceExtraFlags & terrain::kTerrainQuadExtraSparkle) != 0u) {
+            extraFlags8 |= static_cast<uint8_t>(terrain::kTerrainQuadExtraSparkle);
+        }
+        if (isClearGlass) {
+            // Bit 0 (TQUAD_EXTRA_ALPHA_TINT) is guarded by !TQUAD_FLAG_GLASS in PSTerrain, cleanly marking clear glass.
+            extraFlags8 |= static_cast<uint8_t>(terrain::kTerrainQuadExtraAlphaTint);
+        } else if ((info.surfaceExtraFlags & terrain::kTerrainQuadExtraAlphaTint) != 0u && ay < 0.5f) {
+            extraFlags8 |= static_cast<uint8_t>(terrain::kTerrainQuadExtraAlphaTint);
+        }
+
+        const uint8_t matId = (ay > 0.5f) ? info.matIdTop : info.matIdSide;
+        uint8_t rough8 = 204u;
+        uint8_t metal4 = 0u;
+        uint8_t emis4  = 0u;
+        uint8_t sss4   = 0u;
+        if (isWater) {
+            rough8 = 14u;
+        } else if (isGlass) {
+            rough8 = isClearGlass ? 16u : 22u;
+        } else if (isFoliage || ipbr == 1u || ipbr == 64u) {
+            rough8 = 204u; sss4 = 10u;
+        } else if (ipbr == 28u || ipbr == 30u || matId == 11u || matId == 24u || matId == 25u || matId == 54u || matId == 56u || matId == 57u || matId == 58u) {
+            metal4 = 13u; rough8 = 64u;
+        } else if (ipbr == 31u || ipbr == 32u) {
+            rough8 = 72u;
+        } else if (ipbr == 38u) {
+            rough8 = 178u;
+        } else if (ipbr == 39u || ipbr == 60u) {
+            rough8 = 246u;
+        } else if (isPortal) {
+            rough8 = 64u;
+        }
+        // Decouple emis4 from metal/foliage branches; let per-texel MERS drive patterned emitters (firefly_bush, torch, lantern, bulbs, ores).
+        const bool isPartialMersEmitter = faceHasMers &&
+            (ipbr == 13u || ipbr == 14u || ipbr == 15u || ipbr == 17u || ipbr == 18u ||
+             ipbr == 19u || ipbr == 20u || ipbr == 21u || ipbr == 26u || ipbr == 54u ||
+             ipbr == 55u || ipbr == 62u);
+        if (!isWater && !isGlass) {
+            if (isPortal) {
+                emis4 = 15u;
+            } else if (ipbr == 37u) {
+                emis4 = 4u;
+            } else if (info.isEmissive != 0u && !isPartialMersEmitter) {
+                emis4 = 15u;
+                if (metal4 == 0u) rough8 = 96u;
+            }
+        }
+        {
+            static std::atomic<uint32_t> sPortalDiag{ 0u }, sGlassDiag{ 0u }, sCutDiag{ 0u };
+            const bool logP = isPortal && (sPortalDiag.fetch_add(1u, std::memory_order_relaxed) < 3u);
+            const bool logG = isGlass && (sGlassDiag.fetch_add(1u, std::memory_order_relaxed) < 3u);
+            const bool logC = (info.voxelClass == 6u) && (sCutDiag.fetch_add(1u, std::memory_order_relaxed) < 3u);
+            if ((logP || logG || logC) && g_LogFn != nullptr) {
+                char mbuf[280]{};
+                std::snprintf(mbuf, sizeof(mbuf),
+                    "[TRACK1_MAT_DIAG] kind=%s sub=(%d,%d,%d) layer=%u vcls=%u ipbr=%u tint=%u clr=%d em=%u tile=%u/%u cut=%d tf=0x%02X col=0x%08X",
+                    logP ? "portal" : (logG ? "glass" : "flora6"), ctx.cx, ctx.cy, ctx.cz,
+                    curLayer, static_cast<unsigned>(info.voxelClass), static_cast<unsigned>(ipbr),
+                    static_cast<unsigned>(info.transTintId), isClearGlass ? 1 : 0,
+                    static_cast<unsigned>(emis4), static_cast<unsigned>(info.topTileId),
+                    static_cast<unsigned>(info.sideTileId), isCutout ? 1 : 0,
+                    static_cast<unsigned>(info.tileFlags), rawCol);
+                g_LogFn(mbuf);
+            }
+        }
+        if (info.shapeKind == 19u && info.shapeMeta == 4u && !isWater && !isGlass && !isCutout) {
+            sss4 = 12u;
+        }
+
+        // Verified via [TRACK1_HARVEST]: raw mUV0 before Tessellator::end is exact [0..1] atlas.terrain UV
+        // (1/64 x 1/64 on vanilla 1024x1024; 1/128 x 1/64 on Actions & Stuff 2048x1024).
+        const float du0 = mv.uv0[b0 * 2u + 0u], dv0 = mv.uv0[b0 * 2u + 1u];
+        const float du1 = mv.uv0[b1 * 2u + 0u], dv1 = mv.uv0[b1 * 2u + 1u];
+        const float du2 = mv.uv0[b2 * 2u + 0u], dv2 = mv.uv0[b2 * 2u + 1u];
+        const float du3 = mv.uv0[b3 * 2u + 0u], dv3 = mv.uv0[b3 * 2u + 1u];
+        const uint32_t uv0 = terrain::PackQuadUv16(du0, dv0);
+        const uint32_t uv1 = terrain::PackQuadUv16(du1, dv1);
+        const uint32_t uv2 = terrain::PackQuadUv16(du2, dv2);
+        const uint32_t uv3 = terrain::PackQuadUv16(du3, dv3);
+
+        if (!loggedSample) {
+            loggedSample = true;
+            sP0[0] = p0[0]; sP0[1] = p0[1]; sP0[2] = p0[2];
+            sUv0[0] = mv.uv0[b0 * 2u + 0u]; sUv0[1] = mv.uv0[b0 * 2u + 1u];
+            sUv2[0] = mv.uv0[b2 * 2u + 0u]; sUv2[1] = mv.uv0[b2 * 2u + 1u];
+            sDUv0[0] = du0; sDUv0[1] = dv0; sDUv2[0] = du2; sDUv2[1] = dv2;
+            sN[0] = nx; sN[1] = ny; sN[2] = nz;
+            sCol = rawCol;
+            if (b0 < mv.uv1Count) { sUv1[0] = mv.uv1[b0 * 2u + 0u]; sUv1[1] = mv.uv1[b0 * 2u + 1u]; }
+        }
+
+        const uint32_t norm24 = PackSnorm8Normal24(nx, ny, nz);
+        quads.push_back(terrain::PackExactTerrainQuad(
+            p0, p3, p2, p1, norm24, qFlags, faceTileId,
+            rough8, emis4, metal4, tintRgb24, sss4, skyLight4,
+            static_cast<uint16_t>(matId), ipbr, extraFlags8,
+            uv0, uv3, uv2, uv1
+        ));
+
+        if (isCutout || isFoliage || isWater || isGlass || isPortal) {
+            const uint32_t backNorm24 = PackSnorm8Normal24(-nx, -ny, -nz);
+            quads.push_back(terrain::PackExactTerrainQuad(
+                p0, p1, p2, p3, backNorm24, qFlags, faceTileId,
+                rough8, emis4, metal4, tintRgb24, sss4, skyLight4,
+                static_cast<uint16_t>(matId), ipbr, extraFlags8,
+                uv0, uv1, uv2, uv3
+            ));
+        }
+    }
+
+    if (minY > maxY) { minY = 0.0f; maxY = 16.0f; }
+    minY = std::clamp(minY, -0.125f, 16.125f);
+    maxY = std::clamp(maxY, minY + 0.05f, 16.125f);
+
+    if (hook::SimpleGBufferFrontend::Instance().QueueHarvestedSubchunkQuads(
+            dxr::SubchunkKey{ ctx.cx, ctx.cy, ctx.cz }, std::move(quads), minY, maxY, scFlags, 0ull)) {
+        const uint32_t cnt = g_Track1HarvestCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (g_LogFn != nullptr && g_Track1HarvestLogs.fetch_add(1u, std::memory_order_relaxed) < 6u) {
+            char hbuf[320]{};
+            std::snprintf(
+                hbuf, sizeof(hbuf),
+                "[TRACK1_HARVEST] #%u sub=(%d,%d,%d) prims=%zu layers=0x%06X uv0=(%.4f,%.4f..%.4f,%.4f) uv1=(%.5f,%.5f) col=0x%08X n=%.1f,%.1f,%.1f",
+                cnt, ctx.cx, ctx.cy, ctx.cz, primCount, layersMask,
+                sUv0[0], sUv0[1], sUv2[0], sUv2[1], sUv1[0], sUv1[1], sCol, sN[0], sN[1], sN[2]
+            );
+            g_LogFn(hbuf);
+        }
     }
 }
 
@@ -2036,6 +2764,26 @@ bool BuildSubchunkMeshFromChunks(
         l.radiance[2] = info.radiance[2];
         l.blockTypeId = packedId;
         outMesh.emissiveLights.push_back(l);
+
+        // Secondary soft carpet-colored surrounding spill when a buried emitter sits directly beneath a carpet/moss carpet
+        const CachedBlockInfo nbUp = sampleNeighborInfo(x, y + 1, z);
+        if (nbUp.shapeKind == 19u && nbUp.shapeMeta == 4u) {
+            const uint32_t cRgb = (nbUp.packTopRgb24 != 0u) ? nbUp.packTopRgb24 : ((nbUp.packSideRgb24 != 0u) ? nbUp.packSideRgb24 : 0x80A848u);
+            auto linCh = [](uint32_t ch) noexcept -> float {
+                const float s = static_cast<float>(ch & 0xFFu) * (1.0f / 255.0f);
+                return std::clamp(std::pow(s, 2.2f), 0.08f, 1.0f);
+            };
+            BridgeEmissiveLight spill{};
+            spill.position[0] = outMesh.origin[0] + static_cast<float>(x) + 0.5f;
+            spill.position[1] = outMesh.origin[1] + static_cast<float>(y) + 1.12f;
+            spill.position[2] = outMesh.origin[2] + static_cast<float>(z) + 0.5f;
+            spill.radius      = std::min(info.radius * 0.55f, 5.5f);
+            spill.radiance[0] = info.radiance[0] * linCh(cRgb >> 16u) * 0.45f;
+            spill.radiance[1] = info.radiance[1] * linCh(cRgb >> 8u)  * 0.45f;
+            spill.radiance[2] = info.radiance[2] * linCh(cRgb)        * 0.45f;
+            spill.blockTypeId = packedId & ~abi::kEmitterFlagSolidCube;
+            outMesh.emissiveLights.push_back(spill);
+        }
     }
     if (!anySolid && outMesh.emissiveLights.empty()) {
         return true; // Empty subchunk (still valid, clears stale mesh if any)
@@ -2170,7 +2918,11 @@ bool BuildSubchunkMeshFromChunks(
                             }
                         } else {
                             if (sliceKind == 1u) {
-                                flags |= (1u << 2); // kSimpleMetaFlagCutout
+                                // Band 5 (u0 >= 8191.5) = procedural thin transmissive sheets (carpets/moss_carpet/1-layer snow):
+                                // solid rasterized surface (no alpha-clip), non-opaque in DXR for physical light transmission!
+                                if (u0 < 8191.5f) {
+                                    flags |= (1u << 2); // kSimpleMetaFlagCutout
+                                }
                                 if (c.voxelClass == 6u) flags |= (1u << 5); // kSimpleMetaFlagCrossQuad
                                 if (c.voxelClass == 2u || c.voxelClass == 6u) flags |= (1u << 7); // kSimpleMetaFlagFoliage
                             }
@@ -2206,6 +2958,14 @@ bool BuildSubchunkMeshFromChunks(
                                 qExtra |= ((qi - idxStart) >= 36u)
                                     ? static_cast<uint8_t>(terrain::kTerrainQuadExtraLanternCap)
                                     : static_cast<uint8_t>(terrain::kTerrainQuadExtraLanternBody);
+                            } else if (c.voxelClass == 4u && c.shapeKind == 24u) {
+                                // End rod: purpur base emitted first (36 indices), glowing white shaft second
+                                qExtra = static_cast<uint8_t>((qExtra & 0x03u) |
+                                    terrain::MakeModelUvExtraFlags(((qi - idxStart) < 36u) ? terrain::kModelUvEndRodBase : terrain::kModelUvEndRod));
+                            } else if (c.voxelClass == 4u && c.shapeKind == 25u && (qi - idxStart) >= 36u) {
+                                // Lever: base emitted first (36 indices), stick second
+                                qExtra = static_cast<uint8_t>((qExtra & 0x03u) |
+                                    terrain::MakeModelUvExtraFlags(terrain::kModelUvTorchUnlit));
                             }
                             m.tintRgb24 = (m.tintRgb24 & 0x00FFFFFFu) | (static_cast<uint32_t>(qExtra) << 24u);
                         }
@@ -2259,6 +3019,73 @@ bool BuildSubchunkMeshFromChunks(
                             emitChainQuad(q1, 0.7071f, 0.0f, -0.7071f);
                             emitChainQuad(q2, 0.7071f, 0.0f,  0.7071f);
                         }
+                    } else if (c.shapeKind == 5u) {
+                        // Exact Mojang cutout iron_bars / copper_bars: 2/16-thick center post + connected cutout arms
+                        // Emitted into cutoutVerts with Band 4 WIC mask so transparent gaps clip cleanly (zero black pixels)
+                        // and DXR casts perforated bar shadows!
+                        auto barConn = [&](int qx, int qy, int qz) noexcept {
+                            const CachedBlockInfo ni = sampleNeighborInfo(qx, qy, qz);
+                            return (ni.voxelClass == 1u) || (ni.voxelClass == 5u) ||
+                                   (ni.voxelClass == 4u && (ni.shapeKind == 3u || ni.shapeKind == 4u)) ||
+                                   (ni.voxelClass == 7u && (ni.shapeKind == 5u || ni.shapeKind == 3u));
+                        };
+                        const float bBase = (c.cutoutMaskId > 0u) ? (6144.0f + static_cast<float>(c.cutoutMaskId)) : 12.0f;
+                        auto emitBarBox = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+                            const size_t s = outMesh.cutoutVerts.size();
+                            EmitSubBox(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, x0, y0, z0, x1, y1, z1, c.matIdTop, c.matIdSide, 0u);
+                            for (size_t i = s; i < outMesh.cutoutVerts.size(); ++i) {
+                                auto& vert = outMesh.cutoutVerts[i];
+                                const int8_t nx = static_cast<int8_t>(vert.packedNormalFlags & 0xFFu);
+                                const int8_t ny = static_cast<int8_t>((vert.packedNormalFlags >> 8u) & 0xFFu);
+                                const float lx = std::clamp(vert.position[0] - static_cast<float>(x), 0.004f, 0.996f);
+                                const float ly = std::clamp(vert.position[1] - static_cast<float>(y), 0.004f, 0.996f);
+                                const float lz = std::clamp(vert.position[2] - static_cast<float>(z), 0.004f, 0.996f);
+                                if (ny > 64 || ny < -64)       { vert.uv[0] = bBase + lx; vert.uv[1] = lz; }
+                                else if (nx > 64 || nx < -64)  { vert.uv[0] = bBase + lz; vert.uv[1] = ly; }
+                                else                           { vert.uv[0] = bBase + lx; vert.uv[1] = ly; }
+                            }
+                        };
+                        const bool cPX = barConn(x + 1, y, z), cNX = barConn(x - 1, y, z);
+                        const bool cPZ = barConn(x, y, z + 1), cNZ = barConn(x, y, z - 1);
+                        emitBarBox(0.4375f, 0.0f, 0.4375f, 0.5625f, 1.0f, 0.5625f);
+                        if (cPX) emitBarBox(0.5625f, 0.0f, 0.4375f, 1.0f,    1.0f, 0.5625f);
+                        if (cNX) emitBarBox(0.0f,    0.0f, 0.4375f, 0.4375f, 1.0f, 0.5625f);
+                        if (cPZ) emitBarBox(0.4375f, 0.0f, 0.5625f, 0.5625f, 1.0f, 1.0f);
+                        if (cNZ) emitBarBox(0.4375f, 0.0f, 0.0f,    0.5625f, 1.0f, 0.4375f);
+                    } else if (c.shapeKind == 30u) {
+                        // Brewing stand: 3 thin 6x2x6 base pads + central 2x14x2 blaze rod + 2 crossed cutout bottle-holder planes
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0625f, 0.0f, 0.3125f, 0.4375f, 0.125f, 0.6875f, 8u, 8u, 0u);
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.5625f, 0.0f, 0.0625f, 0.9375f, 0.125f, 0.4375f, 8u, 8u, 0u);
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.5625f, 0.0f, 0.5625f, 0.9375f, 0.125f, 0.9375f, 8u, 8u, 0u);
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.0f, 0.4375f, 0.5625f, 0.875f, 0.5625f, 17u, 17u, 0u);
+                        // Band 4 structural cutout (6144 + id) so glossy floor reflections never skip brewing-stand bottle holders
+                        const float bsBase = (c.cutoutMaskId > 0u) ? (6144.0f + static_cast<float>(c.cutoutMaskId)) : 12.0f;
+                        EmitCrossQuadFlora(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, 0.875f, c.matIdSide, bsBase);
+                    } else if (c.shapeKind == 31u) {
+                        // Glow lichen: 1/16-thick cutout panels on each active multi_face_direction_bits face (fallback down/floor)
+                        const uint8_t mask = (c.shapeMeta != 0u) ? c.shapeMeta : 1u;
+                        const float glBase = (c.cutoutMaskId > 0u) ? (6144.0f + static_cast<float>(c.cutoutMaskId)) : 12.0f;
+                        auto emitLichenFace = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+                            const size_t s = outMesh.cutoutVerts.size();
+                            EmitSubBox(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, x0, y0, z0, x1, y1, z1, c.matIdTop, c.matIdSide, 0u);
+                            for (size_t i = s; i < outMesh.cutoutVerts.size(); ++i) {
+                                auto& vert = outMesh.cutoutVerts[i];
+                                const int8_t nx = static_cast<int8_t>(vert.packedNormalFlags & 0xFFu);
+                                const int8_t ny = static_cast<int8_t>((vert.packedNormalFlags >> 8u) & 0xFFu);
+                                const float lx = std::clamp(vert.position[0] - static_cast<float>(x), 0.004f, 0.996f);
+                                const float ly = std::clamp(vert.position[1] - static_cast<float>(y), 0.004f, 0.996f);
+                                const float lz = std::clamp(vert.position[2] - static_cast<float>(z), 0.004f, 0.996f);
+                                if (ny > 64 || ny < -64)       { vert.uv[0] = glBase + lx; vert.uv[1] = lz; }
+                                else if (nx > 64 || nx < -64)  { vert.uv[0] = glBase + lz; vert.uv[1] = ly; }
+                                else                           { vert.uv[0] = glBase + lx; vert.uv[1] = ly; }
+                            }
+                        };
+                        if (mask & 1u)  emitLichenFace(0.0f, 0.0f,    0.0f, 1.0f, 0.0625f, 1.0f); // down (floor)
+                        if (mask & 2u)  emitLichenFace(0.0f, 0.9375f, 0.0f, 1.0f, 1.0f,    1.0f); // up (ceiling)
+                        if (mask & 4u)  emitLichenFace(0.0f, 0.0f, 0.0f,    1.0f, 1.0f, 0.0625f); // north (-Z)
+                        if (mask & 8u)  emitLichenFace(0.0f, 0.0f, 0.9375f, 1.0f, 1.0f, 1.0f);    // south (+Z)
+                        if (mask & 16u) emitLichenFace(0.0f,    0.0f, 0.0f, 0.0625f, 1.0f, 1.0f); // west (-X)
+                        if (mask & 32u) emitLichenFace(0.9375f, 0.0f, 0.0f, 1.0f,    1.0f, 1.0f); // east (+X)
                     } else if (c.shapeKind == 3u) {
                         // w66c/w76: Full-cube copper grate (Band 4: 6144+id, fallback 12.0 lattice; isolated from doors/trapdoors!)
                         const float gBase = (c.cutoutMaskId > 0u) ? (6144.0f + static_cast<float>(c.cutoutMaskId)) : 12.0f;
@@ -2488,12 +3315,13 @@ bool BuildSubchunkMeshFromChunks(
                         EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.875f, 0.0f, 0.125f, 1.0f, 0.125f, 0.875f, c.matIdTop, c.matIdSide, cullMask);
                         EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.875f, 0.875f, 0.125f, 1.0f, 1.0f, 0.875f, c.matIdTop, c.matIdSide, cullMask);
                     } else if (c.shapeKind == 8u) {
-                    // Exact Minecraft 2x10 texel torch geometry [7/16..9/16, 0..10/16] matching torch_on.png 1:1 (includes glowing flame tip!)
-                    if (c.shapeMeta == 0u)      EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.0f,    0.4375f, 0.5625f, 0.625f, 0.5625f, c.matIdTop, c.matIdSide, 0u);
-                    else if (c.shapeMeta == 1u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.78125f, 0.1875f, 0.4375f, 0.90625f, 0.8125f, 0.5625f, c.matIdTop, c.matIdSide, 0u);
-                    else if (c.shapeMeta == 2u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.09375f, 0.1875f, 0.4375f, 0.21875f, 0.8125f, 0.5625f, c.matIdTop, c.matIdSide, 0u);
-                    else if (c.shapeMeta == 3u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.1875f, 0.78125f, 0.5625f, 0.8125f, 0.90625f, c.matIdTop, c.matIdSide, 0u);
-                    else if (c.shapeMeta == 4u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.1875f, 0.09375f, 0.5625f, 0.8125f, 0.21875f, c.matIdTop, c.matIdSide, 0u);
+                    // Wooden torch stick BLAS shadow proxy strictly below flame origin (floor oy=0.62, wall oy=0.76)
+                    // so flames never self-shadow the supporting wall or their own head.
+                    if (c.shapeMeta == 0u)      EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.0f,    0.4375f, 0.5625f, 0.50f,   0.5625f, c.matIdTop, c.matIdSide, 0u);
+                    else if (c.shapeMeta == 1u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.84f,   0.1875f, 0.4375f, 0.96f,   0.58f,   0.5625f, c.matIdTop, c.matIdSide, 0u);
+                    else if (c.shapeMeta == 2u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.04f,   0.1875f, 0.4375f, 0.16f,   0.58f,   0.5625f, c.matIdTop, c.matIdSide, 0u);
+                    else if (c.shapeMeta == 3u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.1875f, 0.84f,   0.5625f, 0.58f,   0.96f,   c.matIdTop, c.matIdSide, 0u);
+                    else if (c.shapeMeta == 4u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.1875f, 0.04f,   0.5625f, 0.58f,   0.16f,   c.matIdTop, c.matIdSide, 0u);
                 } else if (c.shapeKind == 9u) {
                     // Exact Minecraft 6x7x6 lantern body + 4x2x4 top cap (matches lantern.png UV layout 1:1, includes full glowing glass body!)
                     const float yOff = (c.shapeMeta != 0u) ? 0.0625f : 0.0f;
@@ -2556,11 +3384,13 @@ bool BuildSubchunkMeshFromChunks(
                         const CachedBlockInfo ni = sampleNeighborInfo(qx, qy, qz);
                         return ni.voxelClass == 4u && ni.shapeKind == 15u && ni.shapeMeta == 0u;
                     };
-                    const float x0 = isAdjChest(x - 1, y, z) ? 0.0f : 0.0585f;
-                    const float x1 = isAdjChest(x + 1, y, z) ? 1.0f : 0.9415f;
-                    const float z0 = isAdjChest(x, y, z - 1) ? 0.0f : 0.0585f;
-                    const float z1 = isAdjChest(x, y, z + 1) ? 1.0f : 0.9415f;
-                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, x0, 0.0f, z0, x1, 0.879f, z1, c.matIdTop, c.matIdSide, 0u);
+                    // Keep static chest proxy inset inside Mojang's exact 0.0625..0.9375, 0..0.875 chest mesh
+                    // so unified Simple Actor G-buffer faces never self-shadow against RAY_MASK_OPAQUE!
+                    const float x0 = isAdjChest(x - 1, y, z) ? 0.0f : 0.066f;
+                    const float x1 = isAdjChest(x + 1, y, z) ? 1.0f : 0.934f;
+                    const float z0 = isAdjChest(x, y, z - 1) ? 0.0f : 0.066f;
+                    const float z1 = isAdjChest(x, y, z + 1) ? 1.0f : 0.934f;
+                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, x0, 0.004f, z0, x1, 0.870f, z1, c.matIdTop, c.matIdSide, 0u);
                 } else if (c.shapeKind == 22u) {
                     // Standalone decorated_pot (14x16x14 px body, never merges with adjacent pots or chests)
                     EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0625f, 0.0f, 0.0625f, 0.9375f, 1.0f, 0.9375f, c.matIdTop, c.matIdSide, 0u);
@@ -2609,10 +3439,20 @@ bool BuildSubchunkMeshFromChunks(
                     }
                 } else if (c.shapeKind == 18u) {
                     const float h = std::min(1.0f, static_cast<float>(c.shapeMeta + 1u) * 0.125f);
-                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f, 0.0f, 0.0f, 1.0f, h, 1.0f, c.matIdTop, c.matIdSide, 0u);
+                    if (h <= 0.126f) {
+                        // Procedural thin sheet (1-layer snow <= 2/16m): emit into cutoutVerts with Band 5 (8192.0f) for physical light transmission
+                        EmitSubBoxUv(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, 0.0f, 0.0f, 0.0f, 1.0f, h, 1.0f, c.matIdTop, c.matIdSide, 0u, 8192.0f);
+                    } else {
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f, 0.0f, 0.0f, 1.0f, h, 1.0f, c.matIdTop, c.matIdSide, 0u);
+                    }
                 } else if (c.shapeKind == 19u) {
-                    const float h = (c.shapeMeta == 3u) ? 0.9375f : ((c.shapeMeta == 1u) ? 0.375f : ((c.shapeMeta == 2u) ? 0.75f : 0.50f));
-                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f, 0.0f, 0.0f, 1.0f, h, 1.0f, c.matIdTop, c.matIdSide, 0u);
+                    const float h = (c.shapeMeta == 4u) ? 0.0625f : ((c.shapeMeta == 3u) ? 0.9375f : ((c.shapeMeta == 1u) ? 0.375f : ((c.shapeMeta == 2u) ? 0.75f : 0.50f)));
+                    if (h <= 0.126f) {
+                        // Procedural thin sheet (carpets, moss carpets <= 2/16m): emit into cutoutVerts with Band 5 (8192.0f) for physical light transmission
+                        EmitSubBoxUv(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, 0.0f, 0.0f, 0.0f, 1.0f, h, 1.0f, c.matIdTop, c.matIdSide, 0u, 8192.0f);
+                    } else {
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f, 0.0f, 0.0f, 1.0f, h, 1.0f, c.matIdTop, c.matIdSide, 0u);
+                    }
                 } else if (c.shapeKind == 20u) {
                     if (c.shapeMeta == 1u) {
                         EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f, 0.625f, 0.0f, 1.0f, 1.0f, 1.0f, c.matIdTop, c.matIdSide, 0u);
@@ -2623,9 +3463,84 @@ bool BuildSubchunkMeshFromChunks(
                         EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f, 0.25f, 0.875f, 1.0f, 1.0f, 1.0f, c.matIdTop, c.matIdSide, 0u);
                         EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f, 0.25f, 0.125f, 0.125f, 1.0f, 0.875f, c.matIdTop, c.matIdSide, 0u);
                         EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.875f, 0.25f, 0.125f, 1.0f, 1.0f, 0.875f, c.matIdTop, c.matIdSide, 0u);
+                    } else if (c.shapeMeta == 3u) {
+                        // Exact Minecraft 6x6x6 flower_pot ([5..11]/16 XZ, [0..6]/16 Y) matching flower_pot.png UV layout 1:1
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.3125f, 0.0f, 0.3125f, 0.6875f, 0.375f, 0.6875f, c.matIdTop, c.matIdSide, 0u);
                     } else {
                         EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.1875f, 0.0f, 0.1875f, 0.8125f, 0.75f, 0.8125f, c.matIdTop, c.matIdSide, 0u);
                     }
+                } else if (c.shapeKind == 23u || c.shapeKind == 24u) {
+                    // Exact 6-way Minecraft lightning_rod (2x12 shaft + 4x4 bulb) & end_rod (4x1 base + 2x15 glowing shaft)
+                    auto emitOrientedBox = [&](float u0, float v0, float w0, float u1, float v1, float w1) {
+                        // Local (u, v=along-axis 0..1, w) -> world-oriented block box for facing_direction 0..5
+                        switch (c.shapeMeta & 7u) {
+                        case 0u: EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, u0, 1.0f - v1, w0, u1, 1.0f - v0, w1, c.matIdTop, c.matIdSide, 0u); break; // down (-Y)
+                        case 2u: EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, u0, w0, 1.0f - v1, u1, w1, 1.0f - v0, c.matIdTop, c.matIdSide, 0u); break; // north (-Z)
+                        case 3u: EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, u0, w0, v0,        u1, w1, v1,        c.matIdTop, c.matIdSide, 0u); break; // south (+Z)
+                        case 4u: EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 1.0f - v1, u0, w0, 1.0f - v0, u1, w1, c.matIdTop, c.matIdSide, 0u); break; // west (-X)
+                        case 5u: EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, v0,        u0, w0, v1,        u1, w1, c.matIdTop, c.matIdSide, 0u); break; // east (+X)
+                        default: EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, u0, v0,        w0, u1, v1,        w1, c.matIdTop, c.matIdSide, 0u); break; // up (+Y)
+                        }
+                    };
+                    if (c.shapeKind == 23u) {
+                        emitOrientedBox(0.4375f, 0.0f,   0.4375f, 0.5625f, 0.75f, 0.5625f); // 2x12x2 shaft
+                        emitOrientedBox(0.375f,  0.75f,  0.375f,  0.625f,  1.0f,  0.625f);  // 4x4x4 head bulb
+                    } else {
+                        emitOrientedBox(0.375f,  0.0f,    0.375f,  0.625f,  0.0625f, 0.625f);  // 4x1x4 purpur base (first 36 indices)
+                        emitOrientedBox(0.4375f, 0.0625f, 0.4375f, 0.5625f, 1.0f,    0.5625f); // 2x15x2 white glowing rod
+                    }
+                } else if (c.shapeKind == 25u) {
+                    // Lever: 6x3x8 stone base (first 36 indices) + 2x10x2 stick
+                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.3125f, 0.0f, 0.25f, 0.6875f, 0.1875f, 0.75f, 8u, 8u, 0u);
+                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.125f, 0.4375f, 0.5625f, 0.6875f, 0.5625f, c.matIdTop, c.matIdSide, 0u);
+                } else if (c.shapeKind == 26u) {
+                    // 1..4 Candles (2x6x2 px each)
+                    const uint8_t cnt = static_cast<uint8_t>((c.shapeMeta & 3u) + 1u);
+                    if (cnt == 1u) {
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.4375f, 0.0f, 0.4375f, 0.5625f, 0.375f, 0.5625f, c.matIdTop, c.matIdSide, 0u);
+                    } else {
+                        static constexpr float kCandlePos[4][3] = {
+                            { 0.3125f, 0.3125f, 0.375f }, { 0.5625f, 0.375f,  0.3125f },
+                            { 0.375f,  0.5625f, 0.25f  }, { 0.5625f, 0.5625f, 0.375f  }
+                        };
+                        for (uint8_t ci = 0u; ci < cnt; ++ci) {
+                            EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z,
+                                kCandlePos[ci][0], 0.0f, kCandlePos[ci][1],
+                                kCandlePos[ci][0] + 0.125f, kCandlePos[ci][2], kCandlePos[ci][1] + 0.125f,
+                                c.matIdTop, c.matIdSide, 0u);
+                        }
+                    }
+                } else if (c.shapeKind == 27u) {
+                    // Sea pickle (4x6x4 px)
+                    EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.375f, 0.0f, 0.375f, 0.625f, 0.375f, 0.625f, c.matIdTop, c.matIdSide, 0u);
+                } else if (c.shapeKind == 32u) {
+                    // Nether portal 4/16-thick glowing panel oriented along portal_axis (0=X, 1=Z)
+                    if ((c.shapeMeta & 1u) != 0u) {
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.375f, 0.0f, 0.0f, 0.625f, 1.0f, 1.0f, c.matIdTop, c.matIdSide, 0u);
+                    } else {
+                        EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f, 0.0f, 0.375f, 1.0f, 1.0f, 0.625f, c.matIdTop, c.matIdSide, 0u);
+                    }
+                } else if (c.shapeKind == 29u) {
+                    // Exact 6-way 12x12x1 px item_frame / glow_item_frame mounted flush against supporting wall
+                    const uint8_t fd = c.shapeMeta & 7u;
+                    if (fd == 0u)      EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.125f, 0.9375f, 0.125f, 0.875f, 1.0f,    0.875f, c.matIdTop, c.matIdSide, 0u); // down (-Y, on ceiling)
+                    else if (fd == 1u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.125f, 0.0f,    0.125f, 0.875f, 0.0625f, 0.875f, c.matIdTop, c.matIdSide, 0u); // up (+Y, on floor)
+                    else if (fd == 3u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.125f, 0.125f,  0.0f,   0.875f, 0.875f,  0.0625f, c.matIdTop, c.matIdSide, 0u); // south (+Z)
+                    else if (fd == 4u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.9375f,0.125f,  0.125f, 1.0f,   0.875f,  0.875f, c.matIdTop, c.matIdSide, 0u); // west (-X)
+                    else if (fd == 5u) EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.0f,   0.125f,  0.125f, 0.0625f,0.875f,  0.875f, c.matIdTop, c.matIdSide, 0u); // east (+X)
+                    else               EmitSubBox(outMesh.opaqueVerts, outMesh.opaqueIdx, x, y, z, 0.125f, 0.125f,  0.9375f,0.875f, 0.875f,  1.0f,   c.matIdTop, c.matIdSide, 0u); // north (-Z)
+                } else if (c.shapeKind == 28u) {
+                    // Wall-mounted cutout ladder panel (1/16 thick against supporting wall)
+                    const size_t ladIdxStart = outMesh.cutoutIdx.size();
+                    const uint8_t ld = c.shapeMeta & 7u;
+                    if (ld == 3u)      EmitSubBox(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, 0.0f, 0.0f, 0.0f,    1.0f, 1.0f, 0.0625f, c.matIdTop, c.matIdSide, 0u);
+                    else if (ld == 4u) EmitSubBox(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, 0.9375f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f,    c.matIdTop, c.matIdSide, 0u);
+                    else if (ld == 5u) EmitSubBox(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, 0.0f, 0.0f, 0.0f,    0.0625f, 1.0f, 1.0f, c.matIdTop, c.matIdSide, 0u);
+                    else               EmitSubBox(outMesh.cutoutVerts, outMesh.cutoutIdx, x, y, z, 0.0f, 0.0f, 0.9375f, 1.0f, 1.0f, 1.0f,    c.matIdTop, c.matIdSide, 0u);
+                    if (outMesh.cutoutIdx.size() > ladIdxStart) {
+                        appendSliceMeta(outMesh.cutoutVerts, outMesh.cutoutIdx, ladIdxStart, outMesh.cutoutMeta, 1u);
+                    }
+                    continue;
                 }
                     tagBlockVerts();
                     continue;
@@ -2904,16 +3819,30 @@ bool StandaloneChunkStreamer::Install(
     dxr::CutoutAlphaAtlas::Instance().InitializeFromHostExe(logFn);
     StartMeshWorker(bridge, &mStreamedCount, &mLoggedFirstMesh);
 
-    // w66-ao: Install verified Smooth Lighting AO strip detour on RenderChunkBuilder::build_ao (RVA 0x77BB600)
+    // w66-ao: Install verified Smooth Lighting AO strip detour on RenderChunkBuilder::build_ao
     if (void* aoTarget = reinterpret_cast<void*>(offsets.ResolveVA("RenderChunkBuilder::build_ao")); aoTarget != nullptr) {
         if (MH_CreateHook(aoTarget, reinterpret_cast<void*>(&DetourRenderChunkBuilderBuildAo),
                           reinterpret_cast<void**>(&g_OrigRenderChunkBuilderBuildAo)) == MH_OK &&
             MH_EnableHook(aoTarget) == MH_OK) {
+            g_BuildAoHookTarget = aoTarget;
             if (logFn) {
                 char abuf[192]{};
                 std::snprintf(abuf, sizeof(abuf), "[STANDALONE_AO] Hooked RenderChunkBuilder::build_ao at %p (active=%d)",
                     aoTarget, core::SettingsStore::Instance().StripVanillaVertexAO() ? 1 : 0);
                 logFn(abuf);
+            }
+        }
+    }
+    // Track 1: Hook verified Tessellator::end (RVA 0x2238370) for zero-heuristic Mojang terrain mesh harvesting
+    if (void* tessTarget = reinterpret_cast<void*>(offsets.ResolveVA("Tessellator::end")); tessTarget != nullptr) {
+        if (MH_CreateHook(tessTarget, reinterpret_cast<void*>(&DetourTessellatorEnd),
+                          reinterpret_cast<void**>(&g_OrigTessellatorEnd)) == MH_OK &&
+            MH_EnableHook(tessTarget) == MH_OK) {
+            g_TessEndHookTarget = tessTarget;
+            if (logFn) {
+                char tbuf[192]{};
+                std::snprintf(tbuf, sizeof(tbuf), "[TRACK1_HARVEST] Hooked Tessellator::end at %p", tessTarget);
+                logFn(tbuf);
             }
         }
     }
@@ -2923,6 +3852,16 @@ bool StandaloneChunkStreamer::Install(
 void StandaloneChunkStreamer::Uninstall() noexcept {
     if (!mInstalled.exchange(false, std::memory_order_acq_rel)) return;
     StopMeshWorker();
+    if (g_TessEndHookTarget != nullptr) {
+        MH_DisableHook(g_TessEndHookTarget);
+        MH_RemoveHook(g_TessEndHookTarget);
+        g_TessEndHookTarget = nullptr;
+    }
+    if (g_BuildAoHookTarget != nullptr) {
+        MH_DisableHook(g_BuildAoHookTarget);
+        MH_RemoveHook(g_BuildAoHookTarget);
+        g_BuildAoHookTarget = nullptr;
+    }
     if (g_BuildHookTarget != nullptr) {
         MH_DisableHook(g_BuildHookTarget);
         MH_RemoveHook(g_BuildHookTarget);
@@ -2943,6 +3882,7 @@ void StandaloneChunkStreamer::SetFallbackChunkSource(void* chunkSrc) noexcept {
         if (prev != nullptr && prev != chunkSrc) {
             g_LatestChunkSource.store(nullptr, std::memory_order_release);
             g_WorldResetPending.store(true, std::memory_order_release);
+    g_Track1HarvestLogs.store(0u, std::memory_order_relaxed);
         }
     }
 }

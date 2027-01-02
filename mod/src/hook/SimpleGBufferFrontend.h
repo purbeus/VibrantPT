@@ -16,7 +16,26 @@
 
 namespace vibrantpt::hook {
 
-/// Per-vertex payload matching ActorGbufVertex in terrain_render.hlsl (48 bytes).
+/// Captured Simple-mode Weather.material.bin draw for replay into mTransC6 (Pass 4).
+struct CapturedWeatherDraw {
+    ID3D12PipelineState*        companionPso = nullptr;
+    ID3D12RootSignature*        rootSig      = nullptr;
+    ID3D12DescriptorHeap*       heaps[2]{};
+    uint32_t                    heapCount    = 0u;
+    D3D12_GPU_VIRTUAL_ADDRESS   rootCbvs[16]{};
+    D3D12_GPU_DESCRIPTOR_HANDLE rootTables[16]{};
+    D3D12_VERTEX_BUFFER_VIEW    vbViews[8]{};
+    uint8_t                     vbValidMask  = 0u;
+    D3D12_INDEX_BUFFER_VIEW     ibView{};
+    bool                        isIndexed    = true;
+    uint32_t                    countPerInst = 0u;
+    uint32_t                    instCount    = 1u;
+    uint32_t                    startIdxOrV  = 0u;
+    int32_t                     baseVertex   = 0;
+    uint32_t                    startInst    = 0u;
+};
+
+/// Per-vertex payload matching ActorGbufVertex in terrain_render.hlsl (64 bytes).
 struct alignas(4) ActorGbufVertexCpu {
     float    currPosRel[3]{};
     uint32_t packedAlbedo = 0xFFFFFFFFu;
@@ -24,8 +43,11 @@ struct alignas(4) ActorGbufVertexCpu {
     uint32_t packedPbr    = 0x000000D9u; // rough=0.85, metal=0, emissive=0, sss=0
     float    worldNormal[3]{ 0.0f, 1.0f, 0.0f };
     uint32_t blockOrEntId = 0u;
+    float    uv0[2]{ 0.0f, 0.0f };
+    uint32_t drawMeta     = 1u;
+    uint32_t pad0         = 0u;
 };
-static_assert(sizeof(ActorGbufVertexCpu) == 48u, "ActorGbufVertexCpu must match terrain_render.hlsl (48 B)");
+static_assert(sizeof(ActorGbufVertexCpu) == 64u, "ActorGbufVertexCpu must match terrain_render.hlsl (64 B)");
 
 /// Phase 5C — Clean Semantic IGBufferFrontend for Simple Mode (Zero Vibrant Visuals Overhead).
 ///
@@ -46,8 +68,8 @@ public:
     bool Initialize(ID3D12Device* device, uint32_t initialWidth = 0u, uint32_t initialHeight = 0u) noexcept;
     void Shutdown() noexcept;
 
-    /// Ensures the 5 semantic MRTs, Reverse-Z D32_FLOAT, and native RGBA16F HDR target match (w, h).
-    bool EnsureRenderTargets(uint32_t width, uint32_t height) noexcept;
+    /// Ensures the 5 semantic MRTs, Reverse-Z D32_FLOAT, native RGBA16F HDR, and optional translucent c6/c7/depth targets match (w, h).
+    bool EnsureRenderTargets(uint32_t width, uint32_t height, bool allocTranslucent = false) noexcept;
 
     /// Enables/disables Simple-mode GPU-driven terrain frontend and syncs HOST_SKIP_NATIVE_TERRAIN via HostApiV3.
     void SetEnabled(bool enabled, bool allowSkipNativeTerrain = true) noexcept;
@@ -60,12 +82,26 @@ public:
         const dxr::SubchunkMeshData& mesh,
         uint64_t                     currentFenceValue
     ) noexcept;
+    /// Track 1: Queues exact Mojang Tessellator-harvested quads (authoritative over legacy manual mesh).
+    bool QueueHarvestedSubchunkQuads(
+        const dxr::SubchunkKey&           key,
+        std::vector<terrain::TerrainQuad> quads,
+        float                             boundsMinY,
+        float                             boundsMaxY,
+        uint32_t                          subchunkFlags,
+        uint64_t                          currentFenceValue
+    ) noexcept;
     void RemoveSubchunk(const dxr::SubchunkKey& key, uint64_t retireFenceValue) noexcept;
     void OnWorldReset(uint64_t retireFenceValue) noexcept;
     void OnBeforeResize() noexcept;
 
     /// Replaces the current frame's GPU-skinned actor triangle vertices (per-bone curr/prev positions).
     void SetFrameActorVertices(const std::vector<ActorGbufVertexCpu>& verts) noexcept;
+
+    /// Pass 4: Capture & replay Simple-mode Weather.material.bin draws into mTransC6 (c7.a == 0 -> CSTranslucent isRainOnly).
+    void OnWeatherCmdListReset(ID3D12GraphicsCommandList* cmdList) noexcept;
+    void CaptureWeatherDraw(ID3D12GraphicsCommandList* cmdList, const CapturedWeatherDraw& draw) noexcept;
+    void ClearCapturedWeather() noexcept;
 
     /// Executes one full Simple-mode G-buffer frame:
     ///   1. Reclaim retired GPU quad ranges & flush staged subchunk uploads
@@ -91,7 +127,8 @@ public:
         DXGI_FORMAT                         mojangColorFmt     = DXGI_FORMAT_UNKNOWN,
         D3D12_RESOURCE_STATES               mojangColorState   = D3D12_RESOURCE_STATE_RENDER_TARGET,
         const float*                        sunDir3            = nullptr,
-        const float*                        skyAmbient3        = nullptr
+        const float*                        skyAmbient3        = nullptr,
+        bool                                splitTranslucent   = false
     ) noexcept;
 
     [[nodiscard]] terrain::GpuDrivenTerrain& GpuTerrain() noexcept { return mGpuTerrain; }
@@ -102,6 +139,11 @@ public:
     [[nodiscard]] ID3D12Resource* DepthD32fResource() const noexcept { return mDepthD32f.Get(); }
     [[nodiscard]] ID3D12Resource* SemanticMatResource() const noexcept { return mSemanticMat.Get(); }
     [[nodiscard]] ID3D12Resource* NativeHdrRgba16fResource() const noexcept { return mNativeHdrRgba16f.Get(); }
+    [[nodiscard]] ID3D12Resource* TransC6Resource() const noexcept { return mTransC6.Get(); }
+    [[nodiscard]] ID3D12Resource* TransC7Resource() const noexcept { return mTransC7.Get(); }
+    [[nodiscard]] ID3D12Resource* TransDepthD32fResource() const noexcept { return mTransDepthD32f.Get(); }
+    [[nodiscard]] bool            HasTranslucentTargets() const noexcept { return mTransC6 != nullptr && mTransC7 != nullptr && mTransDepthD32f != nullptr; }
+    [[nodiscard]] bool            HasActorGbufPipeline() const noexcept { return mActorPso != nullptr && mActorTexSrvHeap != nullptr; }
     [[nodiscard]] uint32_t        Width() const noexcept { return mWidth; }
     [[nodiscard]] uint32_t        Height() const noexcept { return mHeight; }
 
@@ -141,7 +183,8 @@ public:
         ID3D12Resource*                     mojangDepthTarget,
         D3D12_RESOURCE_STATES               mojangDepthState,
         const camera::CameraHistoryTracker& ptCam,
-        bool                                mojangIsReverseZ
+        bool                                mojangIsReverseZ,
+        bool                                entitiesAlreadyComposited = false
     ) noexcept;
 
     // ========================================================================
@@ -189,12 +232,22 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> mSemanticMat;      // R16G16B16A16_UINT (blockId16, PBR, octNormal16)
     Microsoft::WRL::ComPtr<ID3D12Resource> mDepthD32f;        // R32_TYPELESS / D32_FLOAT Reverse-Z
     Microsoft::WRL::ComPtr<ID3D12Resource> mNativeHdrRgba16f; // R16G16B16A16_FLOAT HDR output
+    Microsoft::WRL::ComPtr<ID3D12Resource> mTransC6;          // R8G8B8A8_UNORM translucent albedo + alpha
+    Microsoft::WRL::ComPtr<ID3D12Resource> mTransC7;          // R16G16B16A16_FLOAT translucent normal + classId
+    Microsoft::WRL::ComPtr<ID3D12Resource> mTransDepthD32f;   // R32_TYPELESS / D32_FLOAT Reverse-Z translucent depth
+    Microsoft::WRL::ComPtr<ID3D12Resource> mWeatherDepthD32f; // Lazy 1x D32_FLOAT Standard-Z depth for Weather.material.bin replay
     std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Resource>, uint32_t>> mDeferredRtReleases;
+    std::mutex                                                                mWeatherMutex;
+    std::unordered_map<ID3D12GraphicsCommandList*, std::vector<CapturedWeatherDraw>> mWeatherDrawsByList;
 
-    // Actor G-Buffer PSO + per-slot upload vertex buffers
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> mActorRootSig;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> mActorPso;
-    Microsoft::WRL::ComPtr<ID3D12Resource>      mActorVbUpload[kFrameSlots];
+    // Actor G-Buffer PSO + per-slot upload vertex buffers + per-batch texture SRV heap
+    static constexpr uint32_t kMaxActorTexBatches = 1024u;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature>  mActorRootSig;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>  mActorPso;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mActorTexSrvHeap; // kFrameSlots * kMaxActorTexBatches
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mActorDummyWhiteTex;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mBoundActorTextures[kFrameSlots]; // Keep per-slot actor SRV textures alive across GPU in-flight frames
+    Microsoft::WRL::ComPtr<ID3D12Resource>       mActorVbUpload[kFrameSlots];
     uint8_t*                                    mActorVbMapped[kFrameSlots]{};
     Microsoft::WRL::ComPtr<ID3D12Resource>      mActorCbUpload[kFrameSlots];
     uint8_t*                                    mActorCbMapped[kFrameSlots]{};

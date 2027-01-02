@@ -83,6 +83,9 @@ RuntimeDiagnostics RuntimeBridge::Load(const std::wstring& modDirectory, const P
     hook.SetGlassCompositeCallback([this](ID3D12GraphicsCommandList* cmdList, const abi::VibrantPtFrameResources& glassRes, ID3D12Resource* deferredHdr, ID3D12Resource* opaqueDepth, ID3D12Resource* handDepth, ID3D12Resource* fwdDepthStencil) {
         mImpl->lightingPass.DispatchGlassComposite(cmdList, glassRes, deferredHdr, opaqueDepth, handDepth, fwdDepthStencil);
     });
+    hook.SetSimpleEntityRelightCallback([this](ID3D12GraphicsCommandList* cmdList, ID3D12Resource* ldrOutputUav, ID3D12Resource* simpleColor, DXGI_FORMAT simpleColorFmt, ID3D12Resource* simpleDepth, ID3D12Resource* terrainRevZDepth, bool mojangIsReverseZ) {
+        return mImpl->lightingPass.DispatchSimpleEntityRelight(cmdList, ldrOutputUav, simpleColor, simpleColorFmt, simpleDepth, terrainRevZDepth, mojangIsReverseZ);
+    });
     hook.SetRayQueryCallback([this](
         ID3D12GraphicsCommandList*          cmdList,
         const abi::VibrantPtFrameResources&      frameRes,
@@ -99,6 +102,7 @@ RuntimeDiagnostics RuntimeBridge::Load(const std::wstring& modDirectory, const P
     });
     hook.SetWorldResetCallback([this]() {
         mImpl->asManager.ClearAllWorldGeometry();
+        hook::SimpleGBufferFrontend::Instance().OnWorldReset(0ull);
         mImpl->lightingPass.RequestFullWorldReset();
         dxr::RenderDragonUnpackPass::ClearVoxelBlockIdVolume();
         mImpl->stateTracker.RequestVolumetricReset();

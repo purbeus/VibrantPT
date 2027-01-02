@@ -10,6 +10,7 @@
         "MouseDevice::feed": "0xF4A630",
         "RenderChunkBuilder::build": "0x77DAD40",
         "RenderChunkBuilder::build_ao": "0x77E0830",
+        "Tessellator::end": "0x2238370",
         "BlockSource::getBiome": "0xE689290",
         "Dimension::$onBlockChanged": "0x3D7F410"
       },

@@ -42,6 +42,7 @@ constexpr size_t kIdxDeviceCreateCBV                   = 17;
 constexpr size_t kIdxDeviceCreateSRV                   = 18;
 constexpr size_t kIdxDeviceCreateRTV                   = 20;
 constexpr size_t kIdxDeviceCreateDSV                   = 21;
+constexpr size_t kIdxDeviceCopyDescriptors             = 23;
 constexpr size_t kIdxDeviceCopyDescriptorsSimple       = 24;
 constexpr size_t kIdxDeviceCreateCommitted             = 27;
 
@@ -353,6 +354,7 @@ void D3D12Runtime::LazyHookDevice(ID3D12Device* device) {
     InstallSingleHook(vtbl[kIdxDeviceCreateSRV], reinterpret_cast<void*>(&HookCreateShaderResourceView), reinterpret_cast<void**>(&mOrigCreateShaderResourceView));
     InstallSingleHook(vtbl[kIdxDeviceCreateRTV], reinterpret_cast<void*>(&HookCreateRenderTargetView), reinterpret_cast<void**>(&mOrigCreateRenderTargetView));
     InstallSingleHook(vtbl[kIdxDeviceCreateDSV], reinterpret_cast<void*>(&HookCreateDepthStencilView), reinterpret_cast<void**>(&mOrigCreateDepthStencilView));
+    InstallSingleHook(vtbl[kIdxDeviceCopyDescriptors], reinterpret_cast<void*>(&HookCopyDescriptors), reinterpret_cast<void**>(&mOrigCopyDescriptors));
     InstallSingleHook(vtbl[kIdxDeviceCopyDescriptorsSimple], reinterpret_cast<void*>(&HookCopyDescriptorsSimple), reinterpret_cast<void**>(&mOrigCopyDescriptorsSimple));
     InstallSingleHook(vtbl[kIdxDeviceCreateCommitted], reinterpret_cast<void*>(&HookCreateCommittedResource), reinterpret_cast<void**>(&mOrigCreateCommittedResource));
     Microsoft::WRL::ComPtr<ID3D12Device2> dev2;
@@ -2171,8 +2173,11 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                 // Pick the depth segment with the LARGEST total draw count on simpleColor (the true world pass!),
                 // and splice strictly AFTER the last S list of that winning world segment (before held item H and resolve R).
                 auto& rdFeSf = RenderDragonFrontend::Instance();
+                // Disarm Vibrant Visuals splice/skip flags immediately on live VV -> Simple switches.
+                rdFeSf.SetLastFrameSpliced(false, false, false, false);
                 int firstResolveIdx = static_cast<int>(NumCommandLists);
                 int firstStopIdx    = -1;
+                int firstSceneIdx = -1;
                 int lastSceneIdx    = -1;
                 uint32_t winSegDraws = 0u;
                 if (runSimpleFe || runLod) {
@@ -2183,20 +2188,44 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                             break;
                         }
                     }
-                    int      curSegLastS  = -1;
-                    uint32_t curSegDraws  = 0u;
-                    bool     curSegHasS   = false;
-                    int      bestSegLastS = -1;
-                    uint32_t bestSegDraws = 0u;
-                    int      bestSegStop  = firstResolveIdx;
+                    int      curSegFirstS  = -1;
+                    int      curSegLastS   = -1;
+                    uint32_t curSegDraws   = 0u;
+                    uint32_t curSegSCount  = 0u;
+                    bool     curSegHasS    = false;
+                    bool     curSegHasH    = false;
+                    bool     curSegHasUi   = false;
+                    int      bestSegFirstS = -1;
+                    int      bestSegLastS  = -1;
+                    uint32_t bestSegDraws  = 0u;
+                    uint32_t bestSegSCount = 0u;
+                    bool     bestSegHasH   = false;
+                    bool     bestSegHasUi  = false;
+                    int      bestSegStop   = firstResolveIdx;
 
                     auto flushSeg = [&](int stopAt) noexcept {
                         if (!curSegHasS) return;
-                        // Prefer strictly higher draw count; on 0-draw ties (e.g. startup frame), prefer later world segment
-                        if (bestSegLastS < 0 || curSegDraws > bestSegDraws || (curSegDraws == bestSegDraws && curSegDraws == 0u)) {
-                            bestSegLastS = curSegLastS;
-                            bestSegDraws = curSegDraws;
-                            bestSegStop  = stopAt;
+                        bool better = (bestSegLastS < 0);
+                        if (!better) {
+                            if (curSegHasUi != bestSegHasUi) {
+                                better = !curSegHasUi; // Never anchor world blit after a UI/Pause-Menu segment
+                            } else if (curSegDraws != bestSegDraws) {
+                                better = (curSegDraws > bestSegDraws);
+                            } else if (curSegHasH != bestSegHasH) {
+                                better = curSegHasH; // Prefer first world ClearDepth segment over pre-clear init
+                            } else if (curSegSCount != bestSegSCount) {
+                                better = (curSegSCount > bestSegSCount);
+                            }
+                            // Equal 0-draw ties keep the EARLIER world segment (never jump onto post-world hand/UI pass)
+                        }
+                        if (better) {
+                            bestSegFirstS = curSegFirstS;
+                            bestSegLastS  = curSegLastS;
+                            bestSegDraws  = curSegDraws;
+                            bestSegSCount = curSegSCount;
+                            bestSegHasH   = curSegHasH;
+                            bestSegHasUi  = curSegHasUi;
+                            bestSegStop   = stopAt;
                         }
                     };
 
@@ -2204,23 +2233,33 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                         auto* gcl = static_cast<ID3D12GraphicsCommandList*>(ppCommandLists[i]);
                         const bool isH = rdFeSf.IsSimpleHandClearCmdList(gcl);
                         const bool isS = rdFeSf.IsSimpleSceneCmdList(gcl);
-                        if (isH && curSegHasS) {
-                            flushSeg(i);
-                            curSegLastS = -1;
-                            curSegDraws = 0u;
-                            curSegHasS  = false;
+                        if (isH) {
+                            if (curSegHasS) {
+                                flushSeg(i);
+                                curSegFirstS = -1;
+                                curSegLastS  = -1;
+                                curSegDraws  = 0u;
+                                curSegSCount = 0u;
+                                curSegHasS   = false;
+                                curSegHasUi  = false;
+                            }
+                            curSegHasH = true;
                         }
                         if (isS) {
+                            if (!curSegHasS) curSegFirstS = i;
                             curSegHasS  = true;
                             curSegLastS = i;
+                            ++curSegSCount;
                             curSegDraws += rdFeSf.GetSimpleSceneDrawCount(gcl);
+                            if (rdFeSf.HasSimpleUiDraws(gcl)) curSegHasUi = true;
                         }
                     }
                     flushSeg(firstResolveIdx);
 
-                    lastSceneIdx = bestSegLastS;
-                    firstStopIdx = bestSegStop;
-                    winSegDraws  = bestSegDraws;
+                    firstSceneIdx = bestSegFirstS;
+                    lastSceneIdx  = bestSegLastS;
+                    firstStopIdx  = bestSegStop;
+                    winSegDraws   = bestSegDraws;
                 }
                 const UINT insertPos = (lastSceneIdx >= 0) ? static_cast<UINT>(lastSceneIdx + 1)
                                      : ((firstResolveIdx > 0 && firstResolveIdx < static_cast<int>(NumCommandLists))
@@ -2245,14 +2284,29 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                         }
                         if (fenceOk && slot.allocA && slot.listA &&
                             SUCCEEDED(slot.allocA->Reset()) && SUCCEEDED(slot.listA->Reset(slot.allocA.Get(), nullptr))) {
-                            // CRITICAL: Pop latest live camera from g_PendingCamQueue (exact 0-frame lag; never freeze at frame 0!)
+                            // Match VV steady-state FIFO camera pop (front/pop_front) so Simple-mode terrain/depth
+                            // locks 1:1 to Mojang's frame-N entities/banners/chests/pots (drain only on startup/resize/gap).
                             camera::CameraHistoryTracker camSnap{};
                             uint32_t sfFrameIdx = 0u;
                             {
                                 std::lock_guard<std::mutex> lock(hook.mMutex);
                                 if (!g_PendingCamQueue.empty()) {
-                                    const PendingCameraFrame f = g_PendingCamQueue.back();
-                                    g_PendingCamQueue.clear();
+                                    const bool frameGap  = (g_RdLastSpliceFrame != 0u) &&
+                                                           (hook.mFrameIndex < g_RdLastSpliceFrame || (hook.mFrameIndex - g_RdLastSpliceFrame) > 2u);
+                                    const bool hardDrain = g_RdNeedsCamDrain.exchange(false, std::memory_order_acq_rel) || frameGap;
+                                    PendingCameraFrame f{};
+                                    if (hardDrain) {
+                                        f = g_PendingCamQueue.back();
+                                        g_PendingCamQueue.clear();
+                                    } else {
+                                        // Trim backlog during world-load hitches without starving FIFO phase for frame N+1!
+                                        while (g_PendingCamQueue.size() > 2u) {
+                                            g_PendingCamQueue.pop_front();
+                                        }
+                                        f = g_PendingCamQueue.front();
+                                        g_PendingCamQueue.pop_front();
+                                    }
+                                    g_RdLastSpliceFrame = hook.mFrameIndex;
                                     hook.mCamera.SetCurrentCamera(
                                         f.view, f.proj, f.pos,
                                         f.nearP, f.farP, f.fov, f.aspect, f.depthInverted
@@ -2280,9 +2334,13 @@ void STDMETHODCALLTYPE D3D12Runtime::HookExecuteCommandLists(
                             //    Falls back cleanly to lightweight lit-albedo GPU terrain + BedrockLOD if disabled or non-RTX.
                             bool didSimplePt = false;
                             if (runSimpleFe && curSfCfg.enableSimplePathTracing) {
+                                const bool hasActorRange = (firstSceneIdx >= 0 && lastSceneIdx >= firstSceneIdx);
                                 didSimplePt = hook.RecordSimplePtSplice(
                                     slot.listA.Get(), targets, camSnap, sfFrameIdx, slotIdx,
-                                    completedFence, nextFenceVal, curColorState, curDepthState, runLod
+                                    completedFence, nextFenceVal, curColorState, curDepthState, runLod,
+                                    hasActorRange ? ppCommandLists : nullptr,
+                                    hasActorRange ? static_cast<uint32_t>(firstSceneIdx) : 0u,
+                                    hasActorRange ? static_cast<uint32_t>(lastSceneIdx) : 0u
                                 );
                                 if (didSimplePt) {
                                     recordedAny = true;
@@ -2597,6 +2655,7 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCmdListReset(
         hook.ResetCmdListStateFast(self);
         RenderDragonFrontend::Instance().OnCommandListReset(self);
         dxr::ActorGeometryCapture::Instance().OnCmdListReset(self);
+        SimpleGBufferFrontend::Instance().OnWeatherCmdListReset(self);
         if (pInitialState != nullptr) {
             RenderDragonFrontend::Instance().OnSetPipelineState(self, pInitialState);
             if (RenderDragonDumper::Instance().IsRecording()) RenderDragonDumper::Instance().RecordSetPipelineState(self, pInitialState);
@@ -2627,6 +2686,43 @@ void STDMETHODCALLTYPE D3D12Runtime::HookCreateConstantBufferView(
         dxr::ActorGeometryCapture::Instance().RecordCbvDescriptor(DestDescriptor.ptr, pDesc->BufferLocation);
     }
     hook.mOrigCreateCbv(self, pDesc, DestDescriptor);
+}
+
+void STDMETHODCALLTYPE D3D12Runtime::HookCopyDescriptors(
+    ID3D12Device*                      self,
+    UINT                               NumDestDescriptorRanges,
+    const D3D12_CPU_DESCRIPTOR_HANDLE* pDestDescriptorRangeStarts,
+    const UINT*                        pDestDescriptorRangeSizes,
+    UINT                               NumSrcDescriptorRanges,
+    const D3D12_CPU_DESCRIPTOR_HANDLE* pSrcDescriptorRangeStarts,
+    const UINT*                        pSrcDescriptorRangeSizes,
+    D3D12_DESCRIPTOR_HEAP_TYPE         DescriptorHeapsType
+) {
+    auto& hook = Instance();
+    if (g_InternalCallDepth == 0 && DescriptorHeapsType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+        hook.mCbvDescriptorSize > 0u && NumDestDescriptorRanges > 0u && NumSrcDescriptorRanges > 0u &&
+        pDestDescriptorRangeStarts != nullptr && pSrcDescriptorRangeStarts != nullptr) {
+        UINT di = 0u, dOff = 0u, si = 0u, sOff = 0u;
+        while (di < NumDestDescriptorRanges && si < NumSrcDescriptorRanges) {
+            const UINT dSz = (pDestDescriptorRangeSizes != nullptr) ? pDestDescriptorRangeSizes[di] : 1u;
+            const UINT sSz = (pSrcDescriptorRangeSizes  != nullptr) ? pSrcDescriptorRangeSizes[si]  : 1u;
+            if (dOff >= dSz) { ++di; dOff = 0u; continue; }
+            if (sOff >= sSz) { ++si; sOff = 0u; continue; }
+            const UINT dRem = dSz - dOff;
+            const UINT sRem = sSz - sOff;
+            const UINT step = (dRem < sRem) ? dRem : sRem;
+            const SIZE_T dstPtr = pDestDescriptorRangeStarts[di].ptr + static_cast<SIZE_T>(dOff) * hook.mCbvDescriptorSize;
+            const SIZE_T srcPtr = pSrcDescriptorRangeStarts[si].ptr  + static_cast<SIZE_T>(sOff) * hook.mCbvDescriptorSize;
+            dxr::ActorGeometryCapture::Instance().CopyCbvDescriptors(dstPtr, srcPtr, step, hook.mCbvDescriptorSize);
+            terrain::TerrainAtlasCapture::Instance().CopySrvDescriptors(dstPtr, srcPtr, step, hook.mCbvDescriptorSize);
+            dOff += step;
+            sOff += step;
+        }
+    }
+    hook.mOrigCopyDescriptors(
+        self, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
+        NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, DescriptorHeapsType
+    );
 }
 
 void STDMETHODCALLTYPE D3D12Runtime::HookCopyDescriptorsSimple(
@@ -2757,8 +2853,35 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
         if (RenderDragonDumper::Instance().IsRecording()) RenderDragonDumper::Instance().RecordDraw(self, skip);
         if (skip) return;
         if (RenderDragonFrontend::Instance().IsCommandListSelectionOutline(self)) { static std::atomic<uint32_t> sSelN{0u}; if (sSelN.fetch_add(1u, std::memory_order_relaxed) < 4u) { char b[160]{}; std::snprintf(b, sizeof(b), "[RD_SEL_DRAW] indexed=0 cnt=%u inst=%u cmd=%p", VertexCountPerInstance, InstanceCount, static_cast<void*>(self)); D3D12Runtime::LogInfoLine(b); } }
+        if (!core::IsBypassToVibrantVisuals() &&
+            RenderDragonFrontend::Instance().IsCommandListSimpleWeatherOnScene(self) &&
+            SimpleGBufferFrontend::Instance().IsEnabled() &&
+            SimpleGBufferFrontend::Instance().HasTranslucentTargets() &&
+            RenderDragonFrontend::Instance().SkipSimpleTerrainChunks()) {
+            if (const auto* stPtr = hook.FindCmdListStateFast(self); stPtr != nullptr && stPtr->graphicsRootSig != nullptr) {
+                if (auto* wPso = RenderDragonFrontend::Instance().ResolveSimpleWeatherPso(stPtr->pipelineState)) {
+                    CapturedWeatherDraw wd{};
+                    wd.companionPso = wPso;
+                    wd.rootSig      = stPtr->graphicsRootSig;
+                    wd.heapCount    = std::min<uint32_t>(stPtr->descriptorHeapCount, 2u);
+                    for (uint32_t hi = 0u; hi < wd.heapCount; ++hi) wd.heaps[hi] = stPtr->descriptorHeaps[hi];
+                    std::memcpy(wd.rootCbvs, stPtr->rootCbvs, sizeof(wd.rootCbvs));
+                    std::memcpy(wd.rootTables, stPtr->rootTables, sizeof(wd.rootTables));
+                    std::memcpy(wd.vbViews, stPtr->vbViews, sizeof(wd.vbViews));
+                    wd.vbValidMask  = stPtr->vbValidMask;
+                    wd.isIndexed    = false;
+                    wd.countPerInst = VertexCountPerInstance;
+                    wd.instCount    = InstanceCount;
+                    wd.startIdxOrV  = StartVertexLocation;
+                    wd.startInst    = StartInstanceLocation;
+                    SimpleGBufferFrontend::Instance().CaptureWeatherDraw(self, wd);
+                    return;
+                }
+            }
+        }
+        const bool isSimpleActor = RenderDragonFrontend::Instance().IsCommandListSimpleActorOnScene(self);
         if (!core::IsBypassToVibrantVisuals() && VertexCountPerInstance <= 30000u && InstanceCount > 0u && InstanceCount <= 512u &&
-            RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self)) {
+            (RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self) || isSimpleActor)) {
             if (const auto* stPtr = hook.FindCmdListStateFast(self)) {
                 const auto& st = *stPtr;
                 dxr::ActorPsoLayout layout{};
@@ -2769,6 +2892,7 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
                         dxr::CapturedActorDraw draw{};
                         draw.layout            = layout;
                         draw.isIndexed         = false;
+                        draw.isSimpleMode      = isSimpleActor;
                         draw.indexCountPerInst = VertexCountPerInstance;
                         draw.instanceCount     = InstanceCount;
                         draw.startIndex        = StartVertexLocation;
@@ -2784,19 +2908,55 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
                         for (UINT rp = 0u; rp < 16u; ++rp) {
                             if (st.rootCbvs[rp] != 0ull) { draw.cb0GpuVa = st.rootCbvs[rp]; break; }
                         }
-                        if (draw.cb0GpuVa == 0ull && st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
+                        if (st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
                             const auto& hm = LookupHeapMetaFast(st.cbvSrvUavHeap);
                             const UINT64 heapSpanBytes = static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
-                            for (UINT rp = 0u; rp < 16u; ++rp) {
-                                if (st.rootTables[rp].ptr >= hm.gpuStart.ptr && (st.rootTables[rp].ptr - hm.gpuStart.ptr) < heapSpanBytes) {
-                                    const SIZE_T cpuPtr = hm.cpuStart.ptr + static_cast<SIZE_T>(st.rootTables[rp].ptr - hm.gpuStart.ptr);
-                                    const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(cpuPtr);
-                                    if (va != 0ull) { draw.cb0GpuVa = va; draw.cbvFromTable = true; break; }
+                            if (draw.cb0GpuVa == 0ull) {
+                                for (UINT rp = 0u; rp < 16u; ++rp) {
+                                    if (st.rootTables[rp].ptr >= hm.gpuStart.ptr && (st.rootTables[rp].ptr - hm.gpuStart.ptr) < heapSpanBytes) {
+                                        const SIZE_T cpuPtr = hm.cpuStart.ptr + static_cast<SIZE_T>(st.rootTables[rp].ptr - hm.gpuStart.ptr);
+                                        const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(cpuPtr);
+                                        if (va != 0ull) { draw.cb0GpuVa = va; draw.cbvFromTable = true; break; }
+                                    }
+                                }
+                            }
+                            if (isSimpleActor) {
+                                auto& atlasCap = terrain::TerrainAtlasCapture::Instance();
+                                uint64_t bestTexScore = 0ull;
+                                for (UINT rp = 0u; rp < 16u; ++rp) {
+                                    if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
+                                    const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
+                                    if (byteOff >= heapSpanBytes) continue;
+                                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
+                                    for (UINT slotOff = 0u; slotOff < 4u; ++slotOff) {
+                                        const UINT64 sOff = byteOff + static_cast<UINT64>(slotOff) * hook.mCbvDescriptorSize;
+                                        if (sOff >= heapSpanBytes) continue;
+                                        terrain::TerrainAtlasCapture::SrvTexMeta meta{};
+                                        if (!atlasCap.LookupSrvDescriptorMeta(baseCpu + static_cast<SIZE_T>(slotOff) * hook.mCbvDescriptorSize, meta) ||
+                                            meta.resource == nullptr || meta.isRtDsvUav || meta.width < 8u || meta.height < 8u) continue;
+                                        const bool isTiny16 = (meta.width == 16u && meta.height == 16u);
+                                        const uint64_t score = (static_cast<uint64_t>(meta.width) * meta.height) +
+                                                               ((slotOff == 0u) ? (1ull << 40) : 0ull) +
+                                                               (isTiny16 ? 0ull : (1ull << 38));
+                                        if (score > bestTexScore) {
+                                            bestTexScore      = score;
+                                            draw.albedoTex    = meta.resource;
+                                            draw.albedoFmt    = meta.format;
+                                            draw.albedoWidth  = meta.width;
+                                            draw.albedoHeight = meta.height;
+                                        }
+                                    }
                                 }
                             }
                         }
                         if (draw.cb0GpuVa != 0ull) {
-                            dxr::ActorGeometryCapture::Instance().CaptureDraw(self, draw);
+                            const bool captured = dxr::ActorGeometryCapture::Instance().CaptureDraw(self, draw);
+                            if (captured && isSimpleActor && draw.layout.allowUnifiedGbuf && draw.albedoTex != nullptr &&
+                                SimpleGBufferFrontend::Instance().IsEnabled() &&
+                                SimpleGBufferFrontend::Instance().HasActorGbufPipeline() &&
+                                RenderDragonFrontend::Instance().SkipSimpleTerrainChunks()) {
+                                return; // Track 2 Phase B: rasterized directly into unified Simple Actor G-Buffer!
+                            }
                         }
                     }
                 }
@@ -2825,20 +2985,55 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
                 stPtr != nullptr && stPtr->cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
                 const auto& hm = LookupHeapMetaFast(stPtr->cbvSrvUavHeap);
                 const UINT64 heapSpanBytes = static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
-                // Verified RenderChunk.material.bin bindings: t0=s_LightMapTexture, t1=s_MatTexture (atlas.terrain), t2=s_SeasonsTexture
-                ID3D12Resource* foundAlb = nullptr;
-                for (UINT rp = 0u; rp < 16u && foundAlb == nullptr; ++rp) {
+                // Verified RenderChunk.material.bin PS bindings: t0=s_LightMapTexture, t1=s_MatTexture (atlas.terrain), t2=s_SeasonsTexture
+                // Use cached SrvTexMeta (zero GetDesc on adjacent heap slots), prefer exact t1 (slot 1) & highest area, and log candidates.
+                auto& atlasCap = terrain::TerrainAtlasCapture::Instance();
+                ID3D12Resource* bestTex   = nullptr;
+                uint64_t        bestScore = 0ull;
+                char            scanBuf[384]{};
+                int             scanLen   = 0;
+                for (UINT rp = 0u; rp < 16u; ++rp) {
                     if (stPtr->rootTables[rp].ptr < hm.gpuStart.ptr) continue;
                     const UINT64 byteOff = stPtr->rootTables[rp].ptr - hm.gpuStart.ptr;
                     if (byteOff >= heapSpanBytes) continue;
                     const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
-                    const SIZE_T t1Cpu   = baseCpu + static_cast<SIZE_T>(1u) * hook.mCbvDescriptorSize;
-                    if (ID3D12Resource* tex = terrain::TerrainAtlasCapture::Instance().LookupSrvDescriptor(t1Cpu)) {
-                        foundAlb = tex;
+                    for (UINT slotOff = 0u; slotOff < 8u; ++slotOff) {
+                        const UINT64 slotByteOff = byteOff + static_cast<UINT64>(slotOff) * hook.mCbvDescriptorSize;
+                        if (slotByteOff >= heapSpanBytes) continue;
+                        const SIZE_T sCpu = baseCpu + static_cast<SIZE_T>(slotOff) * hook.mCbvDescriptorSize;
+                        terrain::TerrainAtlasCapture::SrvTexMeta meta{};
+                        if (!atlasCap.LookupSrvDescriptorMeta(sCpu, meta) || meta.resource == nullptr) continue;
+                        if (scanLen < static_cast<int>(sizeof(scanBuf)) - 64) {
+                            scanLen += std::snprintf(scanBuf + scanLen, sizeof(scanBuf) - scanLen,
+                                " [rp=%u s=%u %ux%u m=%u f=%u bad=%u seq=%llu]", rp, slotOff, meta.width, meta.height,
+                                static_cast<unsigned>(meta.mipLevels), static_cast<unsigned>(meta.format),
+                                meta.isRtDsvUav ? 1u : 0u, static_cast<unsigned long long>(meta.seenSeq));
+                        }
+                        if (meta.isRtDsvUav || meta.width < 512u || meta.height < 256u) continue;
+                        const uint64_t score = (static_cast<uint64_t>(meta.width) * meta.height) +
+                                               ((meta.width >= 1024u && meta.height >= 512u) ? (1ull << 42) : 0ull) +
+                                               ((slotOff == 1u) ? (1ull << 40) : 0ull) +
+                                               ((meta.mipLevels > 1u) ? (1ull << 38) : 0ull);
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestTex   = meta.resource;
+                        }
                     }
                 }
-                if (foundAlb != nullptr) {
-                    terrain::TerrainAtlasCapture::Instance().ConfirmBoundTerrainAtlases(foundAlb, nullptr, nullptr);
+                if (bestTex != nullptr) {
+                    atlasCap.ConfirmBoundTerrainAtlases(bestTex, nullptr, nullptr);
+                    if (atlasCap.HasConfirmedAlbedo()) {
+                        char lbuf[448]{};
+                        std::snprintf(lbuf, sizeof(lbuf), "[TERRAIN_ATLAS_SCAN] latched=%p candidates:%s", static_cast<void*>(bestTex), scanBuf);
+                        D3D12Runtime::LogInfoLine(lbuf);
+                    }
+                } else {
+                    static std::atomic<uint32_t> sMissLogs{ 0u };
+                    if (sMissLogs.fetch_add(1u, std::memory_order_relaxed) < 3u) {
+                        char lbuf[448]{};
+                        std::snprintf(lbuf, sizeof(lbuf), "[TERRAIN_ATLAS_MISS] tracked=%u candidates:%s", atlasCap.TrackedCandidateCount(), scanBuf[0] ? scanBuf : " <none>");
+                        D3D12Runtime::LogInfoLine(lbuf);
+                    }
                 }
             }
         }
@@ -2849,8 +3044,38 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
             return;
         }
         if (RenderDragonFrontend::Instance().IsCommandListSelectionOutline(self)) { static std::atomic<uint32_t> sSelI{0u}; if (sSelI.fetch_add(1u, std::memory_order_relaxed) < 4u) { char b[160]{}; std::snprintf(b, sizeof(b), "[RD_SEL_DRAW] indexed=1 cnt=%u inst=%u cmd=%p", IndexCountPerInstance, InstanceCount, static_cast<void*>(self)); D3D12Runtime::LogInfoLine(b); } }
+        if (!core::IsBypassToVibrantVisuals() &&
+            RenderDragonFrontend::Instance().IsCommandListSimpleWeatherOnScene(self) &&
+            SimpleGBufferFrontend::Instance().IsEnabled() &&
+            SimpleGBufferFrontend::Instance().HasTranslucentTargets() &&
+            RenderDragonFrontend::Instance().SkipSimpleTerrainChunks()) {
+            if (const auto* stPtr = hook.FindCmdListStateFast(self); stPtr != nullptr && stPtr->ibValid && stPtr->graphicsRootSig != nullptr) {
+                if (auto* wPso = RenderDragonFrontend::Instance().ResolveSimpleWeatherPso(stPtr->pipelineState)) {
+                    CapturedWeatherDraw wd{};
+                    wd.companionPso = wPso;
+                    wd.rootSig      = stPtr->graphicsRootSig;
+                    wd.heapCount    = std::min<uint32_t>(stPtr->descriptorHeapCount, 2u);
+                    for (uint32_t hi = 0u; hi < wd.heapCount; ++hi) wd.heaps[hi] = stPtr->descriptorHeaps[hi];
+                    std::memcpy(wd.rootCbvs, stPtr->rootCbvs, sizeof(wd.rootCbvs));
+                    std::memcpy(wd.rootTables, stPtr->rootTables, sizeof(wd.rootTables));
+                    std::memcpy(wd.vbViews, stPtr->vbViews, sizeof(wd.vbViews));
+                    wd.vbValidMask  = stPtr->vbValidMask;
+                    wd.ibView       = stPtr->ibView;
+                    wd.isIndexed    = true;
+                    wd.countPerInst = IndexCountPerInstance;
+                    wd.instCount    = InstanceCount;
+                    wd.startIdxOrV  = StartIndexLocation;
+                    wd.baseVertex   = BaseVertexLocation;
+                    wd.startInst    = StartInstanceLocation;
+                    SimpleGBufferFrontend::Instance().CaptureWeatherDraw(self, wd);
+                    if (profDraw) { QueryPerformanceCounter(&hd1); core::FrameTelemetry::Instance().AddCpuHookQpcTicks(hd1.QuadPart - hd0.QuadPart); }
+                    return;
+                }
+            }
+        }
+        const bool isSimpleActor = RenderDragonFrontend::Instance().IsCommandListSimpleActorOnScene(self);
         if (!core::IsBypassToVibrantVisuals() && IndexCountPerInstance <= 30000u && InstanceCount > 0u && InstanceCount <= 512u &&
-            RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self)) {
+            (RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self) || isSimpleActor)) {
             if (const auto* stPtr = hook.FindCmdListStateFast(self)) {
                 const auto& st = *stPtr;
                 dxr::ActorPsoLayout layout{};
@@ -2861,6 +3086,7 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
                         dxr::CapturedActorDraw draw{};
                         draw.layout            = layout;
                         draw.isIndexed         = true;
+                        draw.isSimpleMode      = isSimpleActor;
                         draw.indexCountPerInst = IndexCountPerInstance;
                         draw.instanceCount     = InstanceCount;
                         draw.startIndex        = StartIndexLocation;
@@ -2880,19 +3106,56 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
                         for (UINT rp = 0u; rp < 16u; ++rp) {
                             if (st.rootCbvs[rp] != 0ull) { draw.cb0GpuVa = st.rootCbvs[rp]; break; }
                         }
-                        if (draw.cb0GpuVa == 0ull && st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
+                        if (st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
                             const auto& hm = LookupHeapMetaFast(st.cbvSrvUavHeap);
                             const UINT64 heapSpanBytes = static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
-                            for (UINT rp = 0u; rp < 16u; ++rp) {
-                                if (st.rootTables[rp].ptr >= hm.gpuStart.ptr && (st.rootTables[rp].ptr - hm.gpuStart.ptr) < heapSpanBytes) {
-                                    const SIZE_T cpuPtr = hm.cpuStart.ptr + static_cast<SIZE_T>(st.rootTables[rp].ptr - hm.gpuStart.ptr);
-                                    const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(cpuPtr);
-                                    if (va != 0ull) { draw.cb0GpuVa = va; draw.cbvFromTable = true; break; }
+                            if (draw.cb0GpuVa == 0ull) {
+                                for (UINT rp = 0u; rp < 16u; ++rp) {
+                                    if (st.rootTables[rp].ptr >= hm.gpuStart.ptr && (st.rootTables[rp].ptr - hm.gpuStart.ptr) < heapSpanBytes) {
+                                        const SIZE_T cpuPtr = hm.cpuStart.ptr + static_cast<SIZE_T>(st.rootTables[rp].ptr - hm.gpuStart.ptr);
+                                        const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(cpuPtr);
+                                        if (va != 0ull) { draw.cb0GpuVa = va; draw.cbvFromTable = true; break; }
+                                    }
+                                }
+                            }
+                            if (isSimpleActor) {
+                                auto& atlasCap = terrain::TerrainAtlasCapture::Instance();
+                                uint64_t bestTexScore = 0ull;
+                                for (UINT rp = 0u; rp < 16u; ++rp) {
+                                    if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
+                                    const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
+                                    if (byteOff >= heapSpanBytes) continue;
+                                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
+                                    for (UINT slotOff = 0u; slotOff < 4u; ++slotOff) {
+                                        const UINT64 sOff = byteOff + static_cast<UINT64>(slotOff) * hook.mCbvDescriptorSize;
+                                        if (sOff >= heapSpanBytes) continue;
+                                        terrain::TerrainAtlasCapture::SrvTexMeta meta{};
+                                        if (!atlasCap.LookupSrvDescriptorMeta(baseCpu + static_cast<SIZE_T>(slotOff) * hook.mCbvDescriptorSize, meta) ||
+                                            meta.resource == nullptr || meta.isRtDsvUav || meta.width < 8u || meta.height < 8u) continue;
+                                        const bool isTiny16 = (meta.width == 16u && meta.height == 16u);
+                                        const uint64_t score = (static_cast<uint64_t>(meta.width) * meta.height) +
+                                                               ((slotOff == 0u) ? (1ull << 40) : 0ull) +
+                                                               (isTiny16 ? 0ull : (1ull << 38));
+                                        if (score > bestTexScore) {
+                                            bestTexScore      = score;
+                                            draw.albedoTex    = meta.resource;
+                                            draw.albedoFmt    = meta.format;
+                                            draw.albedoWidth  = meta.width;
+                                            draw.albedoHeight = meta.height;
+                                        }
+                                    }
                                 }
                             }
                         }
                         if (draw.cb0GpuVa != 0ull) {
-                            dxr::ActorGeometryCapture::Instance().CaptureDraw(self, draw);
+                            const bool captured = dxr::ActorGeometryCapture::Instance().CaptureDraw(self, draw);
+                            if (captured && isSimpleActor && draw.layout.allowUnifiedGbuf && draw.albedoTex != nullptr &&
+                                SimpleGBufferFrontend::Instance().IsEnabled() &&
+                                SimpleGBufferFrontend::Instance().HasActorGbufPipeline() &&
+                                RenderDragonFrontend::Instance().SkipSimpleTerrainChunks()) {
+                                if (profDraw) { QueryPerformanceCounter(&hd1); core::FrameTelemetry::Instance().AddCpuHookQpcTicks(hd1.QuadPart - hd0.QuadPart); }
+                                return; // Track 2 Phase B: rasterized directly into unified Simple Actor G-Buffer!
+                            }
                         }
                     }
                 }
@@ -2943,11 +3206,12 @@ void STDMETHODCALLTYPE D3D12Runtime::HookSetDescriptorHeaps(
     auto& hook = Instance();
     if (g_InternalCallDepth == 0) {
         auto& state = hook.GetCmdListStateFast(self);
-        const bool rdPrim = RenderDragonFrontend::Instance().IsRenderDragonPrimary();
         state.descriptorHeapCount = 0u;
         state.cbvSrvUavHeap = nullptr;
         if (ppDescriptorHeaps != nullptr && NumDescriptorHeaps > 0u) {
-            if (!rdPrim) { const UINT nCopy = (NumDescriptorHeaps <= 2u) ? NumDescriptorHeaps : 2u; for (UINT hi = 0u; hi < nCopy; ++hi) state.descriptorHeaps[hi] = ppDescriptorHeaps[hi]; state.descriptorHeapCount = nCopy; }
+            const UINT nCopy = (NumDescriptorHeaps <= 2u) ? NumDescriptorHeaps : 2u;
+            for (UINT hi = 0u; hi < nCopy; ++hi) state.descriptorHeaps[hi] = ppDescriptorHeaps[hi];
+            state.descriptorHeapCount = nCopy;
             for (UINT i = 0u; i < NumDescriptorHeaps; ++i) {
                 if (ppDescriptorHeaps[i] != nullptr &&
                     LookupHeapMetaFast(ppDescriptorHeaps[i]).type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {

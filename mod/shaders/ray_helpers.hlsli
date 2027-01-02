@@ -143,13 +143,17 @@ float TraceOpaqueShadowVisibility(
     return (q.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
 }
 
-// Unified 4-band 16x16 WIC texture alpha cutout (g_CutoutAlphaMasks, t17):
-//   uv.x >= 6143.5 -> Band 4 Copper Grates (6144 + id): solid metal cutout grates (never skipped)
+// Unified 5-band 16x16 WIC texture alpha cutout (g_CutoutAlphaMasks, t17):
+//   uv.x >= 8191.5 -> Band 5 Thin Sheet    (8192): carpets, moss carpets, 1-layer snow (procedural light transmission)
+//   uv.x >= 6143.5 -> Band 4 Copper Grates (6144 + id): solid metal cutout grates & bars (never skipped)
 //   uv.x >= 4095.5 -> Band 3 Structural    (4096 + id): doors, trapdoors (never skipped)
 //   uv.x >= 2099.5 -> Band 2 Canopy        (2100 + id): leaves, vines (commit solid > 44 m)
 //   uv.x >=   99.5 -> Band 1 Flora         ( 100 + id): grass, flowers, crops, saplings (skip > 26 m)
 // Compact fallbacks when maskId == 0: uv.x >= 1.5 generic grass, uv.x <= -2.5 porous leaves.
 float EvalProceduralCutoutAlpha(float2 uv, float3 hitWorldPos, bool hasRealAtlas) {
+    if (uv.x >= 8191.5) {
+        return 1.0; // Solid thin-sheet geometry for primary/reflection hits; shadow rays transmit via Beer-Lambert!
+    }
     if (uv.x >= 99.5) {
         uint uInt   = uint(floor(uv.x));
         uint maskId = (uInt >= 6144u) ? (uInt - 6144u)
@@ -255,9 +259,17 @@ float TraceShadowVisibility(
     return (q.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
 }
 
-// w66: Local emitter shadow ray WITHOUT RAY_FLAG_CULL_BACK_FACING_TRIANGLES
-// Eliminates 1-texel diagonal blocklight leaks through 90-degree interior block corners.
-float TraceLocalShadowVisibility(
+// Procedural thin-sheet (Band 5: uv.x >= 8191.5) Beer-Lambert albedo-tinted transmission helper
+float3 EvalThinSheetTransmission(uint instId, uint primId, float2 uv) {
+    uint instFlags = g_InstanceMetadata[instId].instanceFlags;
+    uint matId     = FetchHitMaterialId(instId, primId);
+    float3 sAlb    = DecodePackVertexAlbedo(uv, GetMaterialFallbackAlbedo(matId, instFlags));
+    return lerp(float3(0.42, 0.42, 0.42), clamp(sAlb * 0.85 + 0.15, 0.25, 0.72), 0.55);
+}
+
+// Local emitter shadow ray with procedural thin-block light transmission (carpets, moss carpets, 1-layer snow)
+// and zero 90-degree interior corner leaks (no backface culling).
+float3 TraceLocalTintedShadowVisibility(
     float3 origin,
     float3 dir,
     float  tMin,
@@ -276,16 +288,26 @@ float TraceLocalShadowVisibility(
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(g_SceneTLAS, flags, instanceMask, ray);
 
-    uint cutoutSteps = 0u;
+    float3 trans       = float3(1.0, 1.0, 1.0);
+    uint   thinHits    = 0u;
+    uint   cutoutSteps = 0u;
     while (cutoutSteps < 64u && q.Proceed()) {
         ++cutoutSteps;
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            float  candT = q.CandidateTriangleRayT();
-            float2 uv    = FetchHitUV(
-                q.CandidateInstanceID(),
-                q.CandidatePrimitiveIndex(),
-                q.CandidateTriangleBarycentrics()
-            );
+            float  candT  = q.CandidateTriangleRayT();
+            uint   instId = q.CandidateInstanceID();
+            uint   primId = q.CandidatePrimitiveIndex();
+            float2 uv     = FetchHitUV(instId, primId, q.CandidateTriangleBarycentrics());
+            if (uv.x >= 8191.5) {
+                // Procedural thin sheet (<= 2/16m): transmit Beer-Lambert albedo-tinted irradiance (max 2 sheets)
+                trans *= EvalThinSheetTransmission(instId, primId, uv);
+                ++thinHits;
+                if (thinHits >= 2u) {
+                    q.CommitNonOpaqueTriangleHit();
+                    break;
+                }
+                continue;
+            }
             if (uv.x >= 1.5 && uv.x < 2099.5 && candT > 26.0) {
                 continue;
             }
@@ -301,7 +323,21 @@ float TraceLocalShadowVisibility(
         }
     }
 
-    return (q.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
+    return (q.CommittedStatus() == COMMITTED_NOTHING) ? trans : float3(0.0, 0.0, 0.0);
+}
+
+// w66: Local emitter shadow ray WITHOUT RAY_FLAG_CULL_BACK_FACING_TRIANGLES
+// Eliminates 1-texel diagonal blocklight leaks through 90-degree interior block corners.
+float TraceLocalShadowVisibility(
+    float3 origin,
+    float3 dir,
+    float  tMin,
+    float  tMax,
+    uint   instanceMask,
+    bool   hasRealAtlas
+) {
+    float3 t = TraceLocalTintedShadowVisibility(origin, dir, tMin, tMax, instanceMask, hasRealAtlas);
+    return max(t.r, max(t.g, t.b));
 }
 
 // Milestone 4: Two-query sequential first-hit tinted shadow traversal (CONTRACT.md §4.7: single live RayQuery)
@@ -362,11 +398,21 @@ float3 TraceSoftFoliageShadowVisibility(
             uint   instId = q.CandidateInstanceID();
             uint   primId = q.CandidatePrimitiveIndex();
             float2 uv     = FetchHitUV(instId, primId, q.CandidateTriangleBarycentrics());
+            if (uv.x >= 8191.5) {
+                // Procedural thin sheet (carpets, moss carpets, 1-layer snow): transmit albedo-tinted light
+                foliageTrans *= EvalThinSheetTransmission(instId, primId, uv);
+                ++foliageHits;
+                if (foliageHits >= 2u) {
+                    q.CommitNonOpaqueTriangleHit();
+                    break;
+                }
+                continue;
+            }
             // Distant upright cross-quad flora (>26m) is sub-pixel: skip cleanly
             if (uv.x >= 1.5 && uv.x < 2099.5 && candT > 26.0) {
                 continue;
             }
-            const bool isStructuralCutout = (uv.x >= 4095.5);
+            const bool isStructuralCutout = (uv.x >= 4095.5 && uv.x < 8191.5);
             if (!isStructuralCutout && ((uv.x >= 2099.5 && uv.x < 4095.5) || uv.x <= -2.5) && candT > 44.0) {
                 // Far porous canopy leaves: partial soft shadow transmission (solid shadow after 3 layers)
                 foliageTrans *= float3(0.20, 0.25, 0.16);
@@ -652,7 +698,7 @@ float3 TraceEmitterBlockVis(EmissiveLight l, float3 originRel, float3 L, float d
     if (allowTinted && (g_CacheFlags & TEXEL_CACHE_FLAG_TINTED_SHADOWS) != 0u) {
         return TraceTintedShadowVisibility(originRel, L, 0.01, tMax, instanceMask, hasRealAtlas);
     }
-    return TraceLocalShadowVisibility(originRel, L, 0.01, tMax, instanceMask, hasRealAtlas).xxx;
+    return TraceLocalTintedShadowVisibility(originRel, L, 0.01, tMax, instanceMask, hasRealAtlas);
 }
 
 float TraceEmitterBlockOpaqueVis(EmissiveLight l, float3 originRel, float3 L, float dist, uint instanceMask) {

@@ -33,8 +33,21 @@ static const uint TQUAD_EXTRA_LANTERN_CAP  = 1u << 3; // Exact Minecraft lantern
 static const uint TQUAD_EXTRA_TORCH_FLAME  = 1u << 4; // Exact Minecraft torch_on.png flame emissive gate (v <= 8/16)
 static const uint TQUAD_EXTRA_GLASS_CLEAR  = 1u << 5; // Clear colorless glass (no tint, crisp specular reflection)
 static const uint TQUAD_EXTRA_CHAIN_UV     = 1u << 6; // Exact Minecraft chain1/chain2.png 3x16 strip UV (u=[0..3/16], v=[0..1])
+static const uint TQUAD_EXTRA_MODEL_UV     = 1u << 7; // Extended 5-bit packed model UV profile in bits [2..6]
 
-// 40-byte exact sub-block/diagonal quad (matches GpuDrivenTerrain.h 1:1)
+static const uint MODEL_UV_LIGHTNING_ROD   = 1u;
+static const uint MODEL_UV_END_ROD         = 2u;
+static const uint MODEL_UV_END_ROD_BASE    = 3u;
+static const uint MODEL_UV_CAMPFIRE_LOG    = 4u;
+static const uint MODEL_UV_FLOWER_POT      = 5u;
+static const uint MODEL_UV_TORCH_LIT       = 6u;
+static const uint MODEL_UV_TORCH_UNLIT     = 7u;
+static const uint MODEL_UV_TOPLEFT_HALF    = 8u;
+static const uint MODEL_UV_CANDLE_LIT      = 9u;
+static const uint MODEL_UV_CANDLE_UNLIT    = 10u;
+static const uint MODEL_UV_LIVE_ATLAS      = 31u;
+
+// 56-byte exact sub-block/Mojang-harvested quad (matches GpuDrivenTerrain.h 1:1)
 struct TerrainQuad {
     uint p0xy;            // lo16=v0.x, hi16=v0.y (UNORM16 mapped to [-0.125..16.125])
     uint p0z_p1x;         // lo16=v0.z, hi16=v1.x
@@ -46,6 +59,10 @@ struct TerrainQuad {
     uint packedTilePbr;   // [0..15]=tileId16, [16..23]=roughness8, [24..27]=emissive4, [28..31]=metal4
     uint packedTintSss;   // [0..7]=tintB, [8..15]=tintG, [16..23]=tintR (0x00RRGGBB), [24..27]=sss4, [28..31]=skyLight4
     uint packedSemantic;  // [0..15]=blockId16, [16..23]=ipbrClass8, [24..31]=extraFlags8
+    uint uv0;             // lo16=u0, hi16=v0 (UNORM16 live atlas.terrain UV)
+    uint uv1;
+    uint uv2;
+    uint uv3;
 };
 
 struct SubchunkGpuDesc {
@@ -58,12 +75,15 @@ struct SubchunkGpuDesc {
 };
 
 struct ActorGbufVertex {
-    float3 currPosRel;    // Current frame camera-relative world position
-    uint   packedAlbedo;  // R8G8B8A8_UNORM (unpolluted sRGB albedo + alpha)
-    float3 prevPosRel;    // Previous frame camera-relative world position (per-bone!)
-    uint   packedPbr;     // [0..7]=rough8, [8..15]=metal8, [16..23]=emissive8, [24..31]=sss8
-    float3 worldNormal;   // Unit world-space normal
-    uint   blockOrEntId;  // [0..15]=entity/material ID, [16..31]=flags (bit0=firstPersonHand)
+    float3 currPosRel;    // Current frame camera-relative world position (12 B)
+    uint   packedAlbedo;  // R8G8B8A8_UNORM vertex color (4 B)
+    float3 prevPosRel;    // Previous frame camera-relative world position (12 B)
+    uint   packedPbr;     // [0..7]=rough8, [8..15]=metal8, [16..23]=emissive8, [24..31]=sss8 (4 B)
+    float3 worldNormal;   // Unit world-space normal (12 B)
+    uint   blockOrEntId;  // [0..15]=entity/material ID, [16..31]=flags (bit0=firstPersonHand, bit1=isEntityMat) (4 B)
+    float2 uv0;           // Transformed actor texture UV (8 B)
+    uint   drawMeta;      // bit0=valid (4 B)
+    uint   pad0;          // 4 B -> 64 bytes total
 };
 
 // ============================================================================
@@ -78,7 +98,7 @@ cbuffer TerrainFrameCB : register(b0, space0) {
     uint2              g_RenderSize;       // Internal G-buffer width, height
     uint               g_HasAlbedoAtlas;   // 1 if active-pack BlockAlbedoArray is bound at t2
     uint               g_HasMersAtlas;     // 1 if active-pack BlockMersArray is bound at t3
-    uint               g_HasNormalAtlas;   // Reserved (0 when using BlockVisualRegistry tile arrays)
+    uint               g_HasNormalAtlas;   // Track 1: 1 when Mojang live atlas.terrain SRV is bound at t4
     uint               g_FrameIndex;
     float              g_NormalMapStrength;
     float              g_CutoutAlphaRef;
@@ -93,10 +113,17 @@ StructuredBuffer<TerrainQuad>     g_QuadArena        : register(t0, space0);
 StructuredBuffer<SubchunkGpuDesc> g_Subchunks        : register(t1, space0);
 Texture2D<float4>                 g_BlockAlbedoAtlas : register(t2, space0); // 64 cols x g_HasAlbedoAtlas rows (16x16 tiles)
 Texture2D<float4>                 g_BlockMersAtlas   : register(t3, space0); // 64 cols x g_HasMersAtlas rows (16x16 tiles)
-Texture2D<float4>                 g_NormalAtlas      : register(t4, space0);
+Texture2D<float4>                 g_LiveTerrainAtlas : register(t4, space0);
 
-// Actor G-buffer vertex pool (space1)
-StructuredBuffer<ActorGbufVertex> g_ActorVerts   : register(t0, space1);
+// Actor G-buffer vertex pool (space1) + per-batch actor albedo texture (space2)
+StructuredBuffer<ActorGbufVertex> g_ActorVerts     : register(t0, space1);
+Texture2D<float4>                 g_ActorAlbedoTex : register(t0, space2);
+cbuffer ActorBatchCB : register(b1, space1) {
+    uint g_ActorHasTex;
+    uint g_ActorTexW;
+    uint g_ActorTexH;
+    uint g_ActorBatchFlags; // bit0=isEntityMat
+};
 
 SamplerState g_PointClamp  : register(s0, space0);
 SamplerState g_LinearClamp : register(s1, space0);
@@ -113,6 +140,10 @@ float3 SrgbToLinear(float3 c) {
 
 float DecPos16(uint u) {
     return -0.125f + float(u & 0xFFFFu) * (16.25f / 65535.0f);
+}
+
+float2 DecUv16(uint packed) {
+    return float2(float(packed & 0xFFFFu), float((packed >> 16u) & 0xFFFFu)) * (1.0f / 65535.0f);
 }
 
 float DecSnorm8(uint byteVal) {
@@ -178,9 +209,15 @@ struct VSTerrainOut {
     nointerpolation float3  tintLinear   : TEXCOORD4;
     nointerpolation uint    packedTilePbr: TEXCOORD5; // tileId16 | rough8 | emissive4 | metal4
     nointerpolation uint    packedFlags  : TEXCOORD6; // [0..7]=tquadFlags8, [8..11]=sss4, [12..15]=sky4, [16..23]=blockId8, [24..31]=extraFlags8
+    nointerpolation float4  ipbrWorldPos : TEXCOORD7; // xyz=block world origin, w=asfloat(ipbr8)
 };
 
-VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
+bool IsTranslucentQuad(uint tquadFlags8, uint ipbr8) {
+    return ((tquadFlags8 & (TQUAD_FLAG_WATER | TQUAD_FLAG_GLASS)) != 0u) || (ipbr8 == 4u);
+}
+
+// passMode: 0 = all quads (non-split fallback), 1 = opaque/cutout only, 2 = translucent only (water/glass/ice/gel/portal)
+VSTerrainOut BuildTerrainVertex(uint vertexId, uint passMode) {
     SubchunkGpuDesc sc = g_Subchunks[g_DrawSubchunkSlot];
     uint localQuad = vertexId / 6u;
     uint cornerIdx = vertexId - localQuad * 6u;
@@ -190,6 +227,13 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     uint vIdx = kTriVert[cornerIdx];
 
     TerrainQuad q = g_QuadArena[sc.quadOffset + localQuad];
+    uint qTflags = (q.packedNormFlags >> 24u) & 0xFFu;
+    uint qIpbr8  = (q.packedSemantic >> 16u) & 0xFFu;
+    bool isTrans = IsTranslucentQuad(qTflags, qIpbr8);
+    if ((passMode == 1u && isTrans) || (passMode == 2u && !isTrans)) {
+        VSTerrainOut culled = (VSTerrainOut)0;
+        return culled;
+    }
 
     float3 p0 = float3(DecPos16(q.p0xy),        DecPos16(q.p0xy >> 16u),    DecPos16(q.p0z_p1x));
     float3 p1 = float3(DecPos16(q.p0z_p1x >> 16u), DecPos16(q.p1yz),        DecPos16(q.p1yz >> 16u));
@@ -212,7 +256,90 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
     float3 qCenter  = 0.25f * (p0 + p1 + p2 + p3);
     float3 blkOrig  = floor(qCenter);
     float2 uv;
-    if ((extraFlags8 & TQUAD_EXTRA_CHAIN_UV) != 0u) {
+    if ((extraFlags8 & TQUAD_EXTRA_MODEL_UV) != 0u && (((extraFlags8 >> 2u) & 0x1Fu) == MODEL_UV_LIVE_ATLAS)) {
+        uint uvPacked = (vIdx == 0u) ? q.uv0 : ((vIdx == 1u) ? q.uv1 : ((vIdx == 2u) ? q.uv2 : q.uv3));
+        uv = DecUv16(uvPacked);
+    } else if ((extraFlags8 & TQUAD_EXTRA_MODEL_UV) != 0u) {
+        uint   modelProf = (extraFlags8 >> 2u) & 0x1Fu;
+        float3 qMin      = min(min(p0, p1), min(p2, p3));
+        float3 qMax      = max(max(p0, p1), max(p2, p3));
+        float3 qExt      = max(qMax - qMin, float3(1e-4f, 1e-4f, 1e-4f));
+        float  ax        = abs(faceN.x);
+        float  ay        = abs(faceN.y);
+        float  az        = abs(faceN.z);
+        float2 normUv;
+        if (ay >= ax && ay >= az) {
+            normUv = saturate(float2((localPos.x - qMin.x) / qExt.x, (localPos.z - qMin.z) / qExt.z));
+        } else if (ax >= az) {
+            normUv = saturate(float2((localPos.z - qMin.z) / qExt.z, 1.0f - (localPos.y - qMin.y) / qExt.y));
+        } else {
+            normUv = saturate(float2((localPos.x - qMin.x) / qExt.x, 1.0f - (localPos.y - qMin.y) / qExt.y));
+        }
+        // Long-axis x narrow-axis coordinates for rods & crossed campfire logs (orientation-independent)
+        float longC, narrowC, longSpan, narrowSpan;
+        if (qExt.y >= qExt.x && qExt.y >= qExt.z) {
+            longSpan = qExt.y; longC = 1.0f - saturate((localPos.y - qMin.y) / qExt.y);
+            if (qExt.x >= qExt.z) { narrowSpan = qExt.x; narrowC = saturate((localPos.x - qMin.x) / qExt.x); }
+            else                  { narrowSpan = qExt.z; narrowC = saturate((localPos.z - qMin.z) / qExt.z); }
+        } else if (qExt.x >= qExt.z) {
+            longSpan = qExt.x; longC = saturate((localPos.x - qMin.x) / qExt.x);
+            if (qExt.y >= qExt.z) { narrowSpan = qExt.y; narrowC = 1.0f - saturate((localPos.y - qMin.y) / qExt.y); }
+            else                  { narrowSpan = qExt.z; narrowC = saturate((localPos.z - qMin.z) / qExt.z); }
+        } else {
+            longSpan = qExt.z; longC = saturate((localPos.z - qMin.z) / qExt.z);
+            if (qExt.y >= qExt.x) { narrowSpan = qExt.y; narrowC = 1.0f - saturate((localPos.y - qMin.y) / qExt.y); }
+            else                  { narrowSpan = qExt.x; narrowC = saturate((localPos.x - qMin.x) / qExt.x); }
+        }
+        if (modelProf == MODEL_UV_LIGHTNING_ROD) {
+            // lightning_rod.png: 4x4 bulb at (0..3,0..3), 2x12 shaft at (0..1,4..15)
+            if (longSpan > 0.35f) {
+                uv = float2(narrowC * (2.0f / 16.0f), (4.0f / 16.0f) + longC * (12.0f / 16.0f));
+            } else {
+                uv = normUv * (4.0f / 16.0f);
+            }
+        } else if (modelProf == MODEL_UV_END_ROD) {
+            // end_rod.png: 2x15 glowing white rod at (0..1,0..14)
+            uv = float2(narrowC * (2.0f / 16.0f), longC * (15.0f / 16.0f));
+        } else if (modelProf == MODEL_UV_END_ROD_BASE) {
+            // end_rod.png: 4x4 purpur base at (2..5,2..5)
+            uv = float2(2.0f / 16.0f, 2.0f / 16.0f) + normUv * (4.0f / 16.0f);
+        } else if (modelProf == MODEL_UV_CAMPFIRE_LOG) {
+            // campfire_log.png: 16x4 bark (0..15,0..3), 4x4 log end (0..3,4..7), 16x8 ash/embers (0..15,8..15)
+            if (longSpan > 0.60f) {
+                uv = float2(longC, narrowC * (4.0f / 16.0f));
+            } else if (qExt.y <= 0.10f && max(qExt.x, qExt.z) > 0.30f) {
+                uv = float2(normUv.x, (8.0f / 16.0f) + normUv.y * (8.0f / 16.0f));
+            } else {
+                uv = float2(normUv.x * (4.0f / 16.0f), (4.0f / 16.0f) + normUv.y * (4.0f / 16.0f));
+            }
+        } else if (modelProf == MODEL_UV_FLOWER_POT) {
+            // flower_pot.png: rim (5..10,5..10) on top, solid terracotta wall (5..10,10..15) on sides/bottom
+            if (ay >= ax && ay >= az && faceN.y > 0.0f) {
+                uv = float2(5.0f / 16.0f, 5.0f / 16.0f) + normUv * (6.0f / 16.0f);
+            } else {
+                uv = float2(5.0f / 16.0f, 10.0f / 16.0f) + normUv * (6.0f / 16.0f);
+            }
+        } else if (modelProf == MODEL_UV_TORCH_LIT || modelProf == MODEL_UV_TORCH_UNLIT) {
+            // torch_on/soul/copper/redstone/lever: 2x10 stick at (7..8,6..15); top cap (+Y) at (7..8,6..7), bottom (-Y) wooden base at (7..8,14..15)
+            if (ay >= ax && ay >= az) {
+                uv = (faceN.y > 0.0f)
+                    ? (float2(7.0f / 16.0f, 6.0f / 16.0f) + normUv * (2.0f / 16.0f))
+                    : (float2(7.0f / 16.0f, 14.0f / 16.0f) + normUv * (2.0f / 16.0f));
+            } else {
+                uv = float2((7.0f / 16.0f) + normUv.x * (2.0f / 16.0f), (6.0f / 16.0f) + normUv.y * (10.0f / 16.0f));
+            }
+        } else if (modelProf == MODEL_UV_TOPLEFT_HALF) {
+            // bell_side/top/bottom: top-left 8x8 quadrant (0..7,0..7)
+            uv = normUv * 0.5f;
+        } else {
+            // MODEL_UV_CANDLE_LIT / UNLIT: 2x6 candle body
+            if (ay >= ax && ay >= az) {
+                uv = float2(normUv.x * (2.0f / 16.0f), (6.0f / 16.0f) + normUv.y * (2.0f / 16.0f));
+            } else {
+                uv = float2(normUv.x * (2.0f / 16.0f), (8.0f / 16.0f) + normUv.y * (6.0f / 16.0f));
+            }
+        }
+    } else if ((extraFlags8 & TQUAD_EXTRA_CHAIN_UV) != 0u) {
         // Exact Minecraft chain1.png / chain2.png 3x16 strip UV (pixels x=0..2, y=0..15) along quad narrow x long axis!
         float3 qMin = min(min(p0, p1), min(p2, p3));
         float3 qMax = max(max(p0, p1), max(p2, p3));
@@ -291,18 +418,31 @@ VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
 
     uint sss4        = (q.packedTintSss >> 24u) & 0xFu;
     uint sky4        = (q.packedTintSss >> 28u) & 0xFu;
-    uint blockId8    = q.packedSemantic & 0xFFu;
+    uint idOrIpbr8   = (passMode == 2u) ? qIpbr8 : (q.packedSemantic & 0xFFu);
 
     VSTerrainOut o;
-    o.svPos         = mul(float4(currRel, 1.0f), g_JitteredViewProj);
+    o.svPos         = mul(float4(currRel, 1.0f), (passMode == 2u) ? g_UnjitteredViewProj : g_JitteredViewProj);
     o.currUnjClip   = mul(float4(currRel, 1.0f), g_UnjitteredViewProj);
     o.prevClip      = mul(float4(prevRel, 1.0f), g_PrevViewProj);
     o.tileUv        = uv;
     o.worldNormal   = faceN;
     o.tintLinear    = SrgbToLinear(tintSrgb);
     o.packedTilePbr = q.packedTilePbr;
-    o.packedFlags   = tquadFlags8 | (sss4 << 8u) | (sky4 << 12u) | (blockId8 << 16u) | (extraFlags8 << 24u);
+    o.packedFlags   = tquadFlags8 | (sss4 << 8u) | (sky4 << 12u) | (idOrIpbr8 << 16u) | (extraFlags8 << 24u);
+    o.ipbrWorldPos  = float4(sc.origin + blkOrig, asfloat(qIpbr8));
     return o;
+}
+
+VSTerrainOut VSTerrain(uint vertexId : SV_VertexID) {
+    return BuildTerrainVertex(vertexId, 0u);
+}
+
+VSTerrainOut VSTerrainOpaque(uint vertexId : SV_VertexID) {
+    return BuildTerrainVertex(vertexId, 1u);
+}
+
+VSTerrainOut VSTerrainTrans(uint vertexId : SV_VertexID) {
+    return BuildTerrainVertex(vertexId, 2u);
 }
 
 GBufferOut PSTerrain(VSTerrainOut inp) {
@@ -316,28 +456,46 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
     float skyLight    = float((inp.packedFlags >> 12u) & 0xFu) * (1.0f / 15.0f);
     uint  blockId16   = (inp.packedFlags >> 16u) & 0xFFu;
     uint  extraFlags  = (inp.packedFlags >> 24u) & 0xFFu;
+    uint  ipbr8       = asuint(inp.ipbrWorldPos.w) & 0xFFu;
 
-    float2 safeUv     = clamp(inp.tileUv, float2(0.001f, 0.001f), float2(0.999f, 0.999f));
-    bool   hasTile    = (g_HasAlbedoAtlas > 0u) && ((tquadFlags & TQUAD_FLAG_HAS_TILE) != 0u) && (tileId16 > 0u);
-    float2 atlasUv    = float2(0.0f, 0.0f);
+    bool   isLiveAtlas = ((extraFlags & TQUAD_EXTRA_MODEL_UV) != 0u) && (((extraFlags >> 2u) & 0x1Fu) == MODEL_UV_LIVE_ATLAS);
+    float2 safeUv      = clamp(inp.tileUv, float2(0.0002f, 0.0002f), float2(0.9998f, 0.9998f));
+    bool   hasTile     = !isLiveAtlas && (g_HasAlbedoAtlas > 0u) && ((tquadFlags & TQUAD_FLAG_HAS_TILE) != 0u) && (tileId16 > 0u);
+    float2 atlasUv     = float2(0.0f, 0.0f);
     if (hasTile) {
         uint tileX = tileId16 & 63u;
         uint tileY = tileId16 >> 6u;
-        atlasUv = (float2(float(tileX), float(tileY)) + safeUv) * float2(1.0f / 64.0f, rcp(float(g_HasAlbedoAtlas)));
+        atlasUv = (float2(float(tileX), float(tileY)) + clamp(inp.tileUv, 0.001f, 0.999f)) * float2(1.0f / 64.0f, rcp(float(g_HasAlbedoAtlas)));
     }
 
-    // 1. Unpolluted linear albedo from uncapped 64-col active-pack 16x16 2D atlas (zero baked vertex AO!)
+    // 1. Unpolluted linear albedo from Mojang live atlas.terrain (Track 1) or legacy 64-col pack atlas
     float3 linearAlbedo = inp.tintLinear;
+    float3 rawTexRgb    = float3(0.0f, 0.0f, 0.0f);
     float  texAlpha     = 1.0f;
-    if (hasTile) {
-        float4 texSample = g_BlockAlbedoAtlas.Sample(g_PointClamp, atlasUv);
-        texAlpha = texSample.a;
+    if (isLiveAtlas && g_HasNormalAtlas > 0u) {
+        float4 texSample = g_LiveTerrainAtlas.SampleLevel(g_PointClamp, safeUv, 0.0f);
+        rawTexRgb = texSample.rgb;
+        texAlpha  = texSample.a;
         if ((tquadFlags & TQUAD_FLAG_CUTOUT) != 0u) {
             clip(texSample.a - max(g_CutoutAlphaRef, 0.45f));
         }
         float3 texLinear = SrgbToLinear(texSample.rgb);
-        if ((extraFlags & TQUAD_EXTRA_ALPHA_TINT) != 0u) {
-            // Exact retail grass_side.tga: alpha=1 on grayscale grass overhang -> biome tint; alpha=0 on dirt -> untinted!
+        if ((tquadFlags & TQUAD_FLAG_GLASS) == 0u && (extraFlags & TQUAD_EXTRA_ALPHA_TINT) != 0u) {
+            linearAlbedo = texLinear * lerp(float3(1.0f, 1.0f, 1.0f), inp.tintLinear, texSample.a);
+        } else if ((tquadFlags & TQUAD_FLAG_BIOME_TINT) != 0u) {
+            linearAlbedo = texLinear * inp.tintLinear;
+        } else {
+            linearAlbedo = texLinear;
+        }
+    } else if (hasTile) {
+        float4 texSample = g_BlockAlbedoAtlas.Sample(g_PointClamp, atlasUv);
+        rawTexRgb = texSample.rgb;
+        texAlpha  = texSample.a;
+        if ((tquadFlags & TQUAD_FLAG_CUTOUT) != 0u) {
+            clip(texSample.a - max(g_CutoutAlphaRef, 0.45f));
+        }
+        float3 texLinear = SrgbToLinear(texSample.rgb);
+        if ((tquadFlags & TQUAD_FLAG_GLASS) == 0u && (extraFlags & TQUAD_EXTRA_ALPHA_TINT) != 0u) {
             linearAlbedo = texLinear * lerp(float3(1.0f, 1.0f, 1.0f), inp.tintLinear, texSample.a);
         } else if ((tquadFlags & TQUAD_FLAG_BIOME_TINT) != 0u) {
             linearAlbedo = texLinear * inp.tintLinear;
@@ -352,32 +510,87 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
     float roughness  = baseRough;
     float subsurface = baseSss;
 
-    if (hasTile && g_HasMersAtlas > 0u && ((tquadFlags & TQUAD_FLAG_HAS_MERS) != 0u)) {
-        float4 mers = g_BlockMersAtlas.Sample(g_PointClamp, atlasUv);
+    bool sampleMers = (g_HasMersAtlas > 0u) && ((tquadFlags & TQUAD_FLAG_HAS_MERS) != 0u) && (tileId16 > 0u) && (hasTile || isLiveAtlas);
+    if (sampleMers) {
+        float2 mersUv = atlasUv;
+        if (isLiveAtlas) {
+            uint liveW = 1024u, liveH = 1024u;
+            g_LiveTerrainAtlas.GetDimensions(liveW, liveH);
+            float2 tileLocalUv = frac(safeUv * float2(float(max(liveW, 16u)) * (1.0f / 16.0f), float(max(liveH, 16u)) * (1.0f / 16.0f)));
+            uint mTileX = tileId16 & 63u;
+            uint mTileY = tileId16 >> 6u;
+            mersUv = (float2(float(mTileX), float(mTileY)) + clamp(tileLocalUv, 0.001f, 0.999f)) * float2(1.0f / 64.0f, rcp(float(g_HasMersAtlas)));
+        }
+        float4 mers = g_BlockMersAtlas.Sample(g_PointClamp, mersUv);
         metalness  = mers.r;
         emissive   = max(mers.g, baseEmis);
         roughness  = clamp(mers.b, 0.04f, 1.0f);
         subsurface = max(mers.a, baseSss);
     }
 
-    // Exact model-UV emissive gating for lanterns & torches (verified 1:1 on retail 16x16 texel layouts!)
-    if ((extraFlags & TQUAD_EXTRA_LANTERN_BODY) != 0u) {
-        // Side glass window lives at u=[1..5]/16, v=[3..8]/16; surrounding pixels are dark iron frame
-        bool inGlassCore = (abs(inp.worldNormal.y) < 0.5f) &&
-                           (safeUv.x >= (1.0f / 16.0f)) && (safeUv.x <= (5.0f / 16.0f)) &&
-                           (safeUv.y >= (3.0f / 16.0f)) && (safeUv.y <= (8.0f / 16.0f));
-        if (inGlassCore) {
-            emissive  = max(emissive, 0.95f);
-            roughness = max(roughness, 0.35f);
+    // 2b. Per-block partial emissive parity with gbuffer_rd_unpack.hlsl:
+    //   - Brewing stand (ipbr 26): warm glow strictly on yellow/orange blaze-rod texels (stone/arms stay matte).
+    //   - Firefly bush (ipbr 13 + foliage): live flipbook bright-yellow firefly dots with slow per-block sine pulse.
+    if (ipbr8 == 26u) {
+        float sPeak  = max(rawTexRgb.r, max(rawTexRgb.g, rawTexRgb.b));
+        float sMin   = min(rawTexRgb.r, min(rawTexRgb.g, rawTexRgb.b));
+        float sChrom = sPeak - sMin;
+        if (sChrom > 0.08f && max(rawTexRgb.r, rawTexRgb.g) > rawTexRgb.b + 0.08f && max(rawTexRgb.r, rawTexRgb.g) > 0.22f) {
+            emissive = max(emissive, 11.0f / 15.0f);
         } else {
-            emissive  = 0.0f;
-            metalness = max(metalness, 0.78f);
-            roughness = clamp(roughness, 0.25f, 0.50f);
+            emissive = 0.0f;
         }
-    } else if ((extraFlags & TQUAD_EXTRA_TORCH_FLAME) != 0u) {
-        // Torch flame head is top 2 rows (v <= 8/16 on sides, or top +Y face); wooden stick below stays non-emissive
-        bool inFlame = (inp.worldNormal.y > 0.5f) || (safeUv.y <= (8.2f / 16.0f));
-        emissive = inFlame ? max(emissive, 0.95f) : 0.0f;
+    } else if (ipbr8 == 13u && ((tquadFlags & TQUAD_FLAG_FOLIAGE) != 0u)) {
+        // Track Mojang's animated firefly_bush flipbook dots directly from raw pre-tint atlas RGB (16x160 strip)
+        bool isFireflyDot = (rawTexRgb.r > 0.68f && rawTexRgb.g > 0.58f && rawTexRgb.b < 0.55f &&
+                             (rawTexRgb.r + rawTexRgb.g) > rawTexRgb.b * 2.6f);
+        if (isFireflyDot) {
+            float pulse = 0.45f + 0.55f * (0.5f + 0.5f * sin(float(g_FrameIndex) * 0.035f + dot(floor(inp.ipbrWorldPos.xyz), float3(1.7f, 2.3f, 3.1f))));
+            emissive = 0.90f * pulse;
+        } else {
+            emissive = 0.0f;
+        }
+    }
+
+    // Exact model-UV emissive gating — MUST NOT run on isLiveAtlas (MODEL_UV_LIVE_ATLAS=31 shares bits 2..6 with legacy flags!)
+    if (!isLiveAtlas) {
+        if ((extraFlags & TQUAD_EXTRA_MODEL_UV) != 0u) {
+            uint modelProf = (extraFlags >> 2u) & 0x1Fu;
+            if (modelProf == MODEL_UV_LIGHTNING_ROD) {
+                emissive = (baseEmis > 0.01f) ? max(emissive, baseEmis) : 0.0f;
+            } else if (modelProf == MODEL_UV_END_ROD_BASE || modelProf == MODEL_UV_TORCH_UNLIT ||
+                       modelProf == MODEL_UV_CANDLE_UNLIT || modelProf == MODEL_UV_FLOWER_POT ||
+                       modelProf == MODEL_UV_TOPLEFT_HALF) {
+                emissive = 0.0f;
+            } else if (modelProf == MODEL_UV_TORCH_LIT) {
+                bool inFlame = (inp.worldNormal.y > 0.5f) || (safeUv.y <= (8.2f / 16.0f));
+                emissive = (inFlame && baseEmis > 0.01f) ? max(emissive, 0.95f) : 0.0f;
+            } else if (modelProf == MODEL_UV_CANDLE_LIT) {
+                bool inWick = (inp.worldNormal.y > 0.5f) || (safeUv.y <= (8.5f / 16.0f));
+                emissive = (inWick && baseEmis > 0.01f) ? max(emissive, 0.90f) : 0.0f;
+            } else if (modelProf == MODEL_UV_CAMPFIRE_LOG) {
+                if (baseEmis <= 0.01f) {
+                    emissive = 0.0f;
+                }
+            }
+        } else if ((extraFlags & TQUAD_EXTRA_LANTERN_BODY) != 0u) {
+            bool inGlassCore = (abs(inp.worldNormal.y) < 0.5f) &&
+                               (safeUv.x >= (1.0f / 16.0f)) && (safeUv.x <= (5.0f / 16.0f)) &&
+                               (safeUv.y >= (3.0f / 16.0f)) && (safeUv.y <= (8.0f / 16.0f));
+            if (inGlassCore && baseEmis > 0.01f) {
+                emissive  = max(emissive, 0.95f);
+                roughness = max(roughness, 0.35f);
+            } else {
+                emissive  = 0.0f;
+                metalness = max(metalness, 0.78f);
+                roughness = clamp(roughness, 0.25f, 0.50f);
+            }
+        } else if ((extraFlags & TQUAD_EXTRA_LANTERN_CAP) != 0u) {
+            emissive = 0.0f;
+        } else if ((extraFlags & TQUAD_EXTRA_TORCH_FLAME) != 0u) {
+            bool inFlame = (inp.worldNormal.y > 0.5f) || (safeUv.y <= (8.2f / 16.0f));
+            emissive = (inFlame && baseEmis > 0.01f) ? max(emissive, 0.95f) : 0.0f;
+        }
     }
 
     // 3. Exact geometric world normal
@@ -391,7 +604,7 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
     bool isGlass = (tquadFlags & TQUAD_FLAG_GLASS) != 0u;
 
     uint matFlags = 0u;
-    if (emissive > 0.02f && !isWater && !isGlass) {
+    if (emissive > 0.017f && !isWater && !isGlass) {
         uint tier = (uint)clamp(round(emissive * 15.0f), 1.0f, 15.0f);
         matFlags |= (tier & MAT_EMISSIVE_TIER_MASK);
     }
@@ -408,7 +621,10 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
     if (isWater) {
         c3Alpha = 0.0f;
     } else if (isGlass) {
-        if ((extraFlags & TQUAD_EXTRA_GLASS_CLEAR) != 0u) {
+        bool isClearGlass = isLiveAtlas
+            ? ((extraFlags & TQUAD_EXTRA_ALPHA_TINT) != 0u)
+            : ((extraFlags & TQUAD_EXTRA_MODEL_UV) == 0u && (extraFlags & TQUAD_EXTRA_GLASS_CLEAR) != 0u);
+        if (isClearGlass) {
             // Clear glass: transparent center (0.06, pure refraction+reflection) vs crisp white streak/border frame (0.36)
             c3Alpha = (texAlpha > 0.35f) ? 0.36f : 0.06f;
             if (texAlpha <= 0.35f) linearAlbedo = float3(0.95f, 0.97f, 1.0f);
@@ -417,11 +633,18 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
             c3Alpha = (texAlpha >= 0.72f) ? 0.36f : lerp(0.12f, 0.22f, saturate(texAlpha / 0.72f));
         }
     } else {
-        if (skyLight >= 0.94f) {
-            c3Alpha += 0.08f;
-        }
-        if ((extraFlags & TQUAD_EXTRA_SPARKLE) != 0u) {
-            c3Alpha += 0.02f;
+        bool isThinSheetSss = ((tquadFlags & (TQUAD_FLAG_FOLIAGE | TQUAD_FLAG_CUTOUT)) == 0u) && (baseSss >= 0.75f);
+        if (isThinSheetSss) {
+            // Thin transmissive block band (carpets, moss carpets, 1-layer snow):
+            // 0.20 (indoor) / 0.32 (outdoor skyLight>=0.94) — disjoint from sparkle (0.02/0.10) & preserves hasFullSkyLight!
+            c3Alpha = (skyLight >= 0.94f) ? 0.32f : 0.20f;
+        } else {
+            if (skyLight >= 0.94f) {
+                c3Alpha += 0.08f;
+            }
+            if ((extraFlags & TQUAD_EXTRA_SPARKLE) != 0u) {
+                c3Alpha += 0.02f;
+            }
         }
     }
 
@@ -445,6 +668,85 @@ GBufferOut PSTerrain(VSTerrainOut inp) {
 }
 
 // ============================================================================
+// Simple-Mode Dedicated Translucent G-Buffer Pass (PSTerrainTranslucent)
+// Writes exact CSTranslucent c6 (linear albedo + opacity) & c7 (normal + classId)
+// over Reverse-Z mTransDepthD32f (pre-seeded from opaque mDepthD32f).
+// ============================================================================
+struct TransGBufferOut {
+    float4 colortex6 : SV_Target0;
+    float4 colortex7 : SV_Target1;
+};
+
+TransGBufferOut PSTerrainTranslucent(VSTerrainOut inp) {
+    uint tileId16   = inp.packedTilePbr & 0xFFFFu;
+    uint tquadFlags = inp.packedFlags & 0xFFu;
+    uint ipbr8      = (inp.packedFlags >> 16u) & 0xFFu;
+    uint extraFlags = (inp.packedFlags >> 24u) & 0xFFu;
+
+    bool   isLiveAtlas = ((extraFlags & TQUAD_EXTRA_MODEL_UV) != 0u) && (((extraFlags >> 2u) & 0x1Fu) == MODEL_UV_LIVE_ATLAS);
+    float2 safeUv      = clamp(inp.tileUv, float2(0.0002f, 0.0002f), float2(0.9998f, 0.9998f));
+    bool   hasTile     = !isLiveAtlas && (g_HasAlbedoAtlas > 0u) && ((tquadFlags & TQUAD_FLAG_HAS_TILE) != 0u) && (tileId16 > 0u);
+
+    float3 linearAlbedo = inp.tintLinear;
+    float  texAlpha     = 1.0f;
+    if (isLiveAtlas && g_HasNormalAtlas > 0u) {
+        float4 texSample = g_LiveTerrainAtlas.SampleLevel(g_PointClamp, safeUv, 0.0f);
+        texAlpha = texSample.a;
+        float3 texLinear = SrgbToLinear(texSample.rgb);
+        linearAlbedo = ((tquadFlags & TQUAD_FLAG_BIOME_TINT) != 0u) ? (texLinear * inp.tintLinear) : texLinear;
+    } else if (hasTile) {
+        uint tileX = tileId16 & 63u;
+        uint tileY = tileId16 >> 6u;
+        float2 atlasUv = (float2(float(tileX), float(tileY)) + clamp(inp.tileUv, 0.001f, 0.999f)) * float2(1.0f / 64.0f, rcp(float(g_HasAlbedoAtlas)));
+        float4 texSample = g_BlockAlbedoAtlas.Sample(g_PointClamp, atlasUv);
+        texAlpha = texSample.a;
+        float3 texLinear = SrgbToLinear(texSample.rgb);
+        linearAlbedo = ((tquadFlags & TQUAD_FLAG_BIOME_TINT) != 0u) ? (texLinear * inp.tintLinear) : texLinear;
+    }
+
+    float3 worldN = (dot(inp.worldNormal, inp.worldNormal) > 1e-6f) ? normalize(inp.worldNormal) : float3(0.0f, 1.0f, 0.0f);
+    bool isWater  = (tquadFlags & TQUAD_FLAG_WATER) != 0u;
+    bool isPortal = (ipbr8 == 4u);
+    bool isGel    = (ipbr8 == 53u);
+    bool isTinted = (ipbr8 == 52u);
+    bool isClear  = !isWater && !isPortal && !isGel && !isTinted &&
+                    (isLiveAtlas ? ((extraFlags & TQUAD_EXTRA_ALPHA_TINT) != 0u)
+                                 : ((extraFlags & TQUAD_EXTRA_MODEL_UV) == 0u && (extraFlags & TQUAD_EXTRA_GLASS_CLEAR) != 0u));
+
+    float classId = 0.75f;
+    float alpha   = 0.45f;
+    if (isWater) {
+        classId = 0.25f;
+        alpha   = 0.25f;
+    } else if (isPortal) {
+        classId = 1.00f;
+        alpha   = 0.68f;
+    } else if (isGel) {
+        classId = 0.52f;
+        alpha   = 0.76f;
+    } else if (isTinted) {
+        classId = 0.68f;
+        alpha   = 0.72f;
+    } else if (isClear) {
+        classId = 0.75f;
+        if (texAlpha <= 0.35f) {
+            alpha = 0.06f;
+            linearAlbedo = float3(0.95f, 0.97f, 1.0f);
+        } else {
+            alpha = 0.86f;
+        }
+    } else {
+        classId = 0.75f;
+        alpha   = (texAlpha >= 0.72f) ? 0.88f : lerp(0.32f, 0.58f, saturate(texAlpha / 0.72f));
+    }
+
+    TransGBufferOut outT;
+    outT.colortex6 = float4(saturate(linearAlbedo), saturate(alpha));
+    outT.colortex7 = float4(worldN * 0.5f + 0.5f, classId);
+    return outT;
+}
+
+// ============================================================================
 // GPU-Skinned Actor G-Buffer Rasterization (VSActorGBuffer / PSActorGBuffer)
 // Renders ActorGeometryCapture triangles into the same 5 MRTs + Reverse-Z depth
 // with exact per-bone motion vectors for DLSS-RR on Simple mode.
@@ -455,12 +757,18 @@ struct VSActorOut {
     float4               prevClip     : TEXCOORD1;
     float3               worldNormal  : TEXCOORD2;
     float4               albedoLinear : TEXCOORD3;
-    nointerpolation uint packedPbr    : TEXCOORD4;
-    nointerpolation uint blockOrEntId : TEXCOORD5;
+    float2               uv0          : TEXCOORD4;
+    nointerpolation uint packedPbr    : TEXCOORD5;
+    nointerpolation uint blockOrEntId : TEXCOORD6;
 };
 
 VSActorOut VSActorGBuffer(uint vertexId : SV_VertexID) {
     ActorGbufVertex v = g_ActorVerts[vertexId];
+
+    if ((v.drawMeta & 1u) == 0u) {
+        VSActorOut culled = (VSActorOut)0;
+        return culled;
+    }
 
     float4 srgb = float4(
         float(v.packedAlbedo & 0xFFu),
@@ -475,12 +783,18 @@ VSActorOut VSActorGBuffer(uint vertexId : SV_VertexID) {
     o.prevClip     = mul(float4(v.prevPosRel, 1.0f), g_PrevViewProj);
     o.worldNormal  = v.worldNormal;
     o.albedoLinear = float4(SrgbToLinear(srgb.rgb), srgb.a);
+    o.uv0          = v.uv0;
     o.packedPbr    = v.packedPbr;
     o.blockOrEntId = v.blockOrEntId;
     return o;
 }
 
 GBufferOut PSActorGBuffer(VSActorOut inp) {
+    float4 texSample = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (g_ActorHasTex != 0u) {
+        texSample = g_ActorAlbedoTex.Sample(g_PointClamp, inp.uv0);
+        clip(texSample.a - 0.5f);
+    }
     if (inp.albedoLinear.a < 0.1f) {
         discard;
     }
@@ -496,6 +810,21 @@ GBufferOut PSActorGBuffer(VSActorOut inp) {
 
     uint entityId16 = inp.blockOrEntId & 0xFFFFu;
     uint actorFlags = (inp.blockOrEntId >> 16u) & 0xFFFFu;
+    bool isEntity   = ((actorFlags & 2u) != 0u) || ((g_ActorBatchFlags & 1u) != 0u);
+
+    // Ender chest glowing teal eye & metallic copper chest/trim PBR classification
+    if (g_ActorHasTex != 0u && isEntity) {
+        float3 s = texSample.rgb;
+        if (s.g > 0.35f && s.b > 0.30f && s.r < 0.25f && (s.g + s.b) > s.r * 3.0f) {
+            emissive  = max(emissive, 0.85f);
+            roughness = min(roughness, 0.35f);
+        } else if ((s.r > 0.62f && s.g > 0.34f && s.g < 0.56f && s.b > 0.22f && s.b < 0.44f && (s.r - s.b) > 0.22f) ||
+                   (s.g > 0.45f && s.b > 0.38f && s.r > 0.22f && s.r < 0.48f && s.g > s.r * 1.18f)) {
+            // Copper / weathered-copper chest metallic specular
+            metalness = max(metalness, 0.72f);
+            roughness = min(roughness, 0.34f);
+        }
+    }
 
     uint matFlags = 0u;
     if (emissive > 0.02f) {
@@ -506,7 +835,7 @@ GBufferOut PSActorGBuffer(VSActorOut inp) {
         matFlags |= MAT_FLAG_FIRST_PERSON_HAND;
     }
 
-    float3 linearAlbedo = saturate(inp.albedoLinear.rgb);
+    float3 linearAlbedo = saturate(SrgbToLinear(texSample.rgb) * inp.albedoLinear.rgb);
     float3 f0           = lerp(float3(0.04f, 0.04f, 0.04f), linearAlbedo, metalness);
     float2 mv           = ComputeUvMotionVector(inp.currUnjClip, inp.prevClip);
 

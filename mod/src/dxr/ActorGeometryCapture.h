@@ -24,29 +24,61 @@ struct ActorPsoLayout {
     uint32_t instOff0   = 0u;  // TEXCOORD7
     uint32_t instOff1   = 16u; // TEXCOORD6
     uint32_t instOff2   = 32u; // TEXCOORD5
-    uint32_t bonesRegBase = 28u; // 28 (PrevWorld at 384, Bones at 448) or 24 (Bones at 384)
-    bool     valid      = false;
+    uint32_t modelRegBase  = 8u;  // 8 (VV/ActorBase), 10 (Simple Actor*), 2 (Simple Entity)
+    uint32_t bonesRegBase  = 28u; // 28 (VV PrevWorld), 24 (VV/ActorBase), 27 (Simple Actor*), 22 (Simple Entity)
+    uint32_t normSlot      = 0u;
+    uint32_t normOffset    = 0u;
+    uint32_t normFmt       = 0u; // 0=R8G8B8A8_SNORM, 1=R32G32B32_FLOAT, 2=R16G16B16A16_SNORM, 3=R16G16B16A16_FLOAT, 4=R8G8B8A8_UNORM
+    bool     hasNorm       = false;
+    uint32_t uvSlot        = 0u;
+    uint32_t uvOffset      = 0u;
+    uint32_t uvFmt         = 0u; // 0=R32G32_FLOAT, 1=R16G16_UNORM, 2=R16G16_FLOAT
+    bool     hasUv         = false;
+    uint32_t colorSlot     = 0u;
+    uint32_t colorOffset   = 0u;
+    uint32_t colorFmt      = 0u; // 0=R8G8B8A8_UNORM, 1=R32G32B32A32_FLOAT, 2=R16G16B16A16_UNORM
+    bool     hasColor      = false;
+    uint32_t uvAnimRegOff     = 0xFFFFFFFFu; // 61 (Simple Actor*), 55 (Simple Entity)
+    bool     isEntityMat      = false;       // true for Entity.material.bin (chests, signs, paintings, shulkers)
+    bool     allowUnifiedGbuf = false;       // true ONLY for single-texture Actor/ActorBase/Entity (excludes Banner/Tint/Pattern/Glint/MultiTex)
+    bool     valid            = false;
 };
 
 struct CapturedActorDraw {
-    D3D12_GPU_VIRTUAL_ADDRESS cb0GpuVa          = 0ull;
-    D3D12_GPU_VIRTUAL_ADDRESS vbGpuVa           = 0ull;
-    uint32_t                  vbStride          = 0u;
-    uint32_t                  vbSizeBytes       = 0u;
-    D3D12_GPU_VIRTUAL_ADDRESS ibGpuVa           = 0ull;
-    uint32_t                  ibSizeBytes       = 0u;
-    bool                      is16BitIndex      = true;
-    D3D12_GPU_VIRTUAL_ADDRESS instVbGpuVa       = 0ull;
-    uint32_t                  instVbStride      = 0u;
-    uint32_t                  instVbSizeBytes   = 0u;
-    uint32_t                  indexCountPerInst = 0u;
-    uint32_t                  instanceCount     = 1u;
-    uint32_t                  startIndex        = 0u;
-    int32_t                   baseVertex        = 0;
-    uint32_t                  startInstance     = 0u;
-    bool                      isIndexed         = true;
-    bool                      cbvFromTable      = false;
-    ActorPsoLayout            layout{};
+    D3D12_GPU_VIRTUAL_ADDRESS              cb0GpuVa          = 0ull;
+    D3D12_GPU_VIRTUAL_ADDRESS              vbGpuVa           = 0ull;
+    uint32_t                               vbStride          = 0u;
+    uint32_t                               vbSizeBytes       = 0u;
+    D3D12_GPU_VIRTUAL_ADDRESS              ibGpuVa           = 0ull;
+    uint32_t                               ibSizeBytes       = 0u;
+    bool                                   is16BitIndex      = true;
+    D3D12_GPU_VIRTUAL_ADDRESS              instVbGpuVa       = 0ull;
+    uint32_t                               instVbStride      = 0u;
+    uint32_t                               instVbSizeBytes   = 0u;
+    uint32_t                               indexCountPerInst = 0u;
+    uint32_t                               instanceCount     = 1u;
+    uint32_t                               startIndex        = 0u;
+    int32_t                                baseVertex        = 0;
+    uint32_t                               startInstance     = 0u;
+    bool                                   isIndexed         = true;
+    bool                                   cbvFromTable      = false;
+    bool                                   isSimpleMode      = false;
+    Microsoft::WRL::ComPtr<ID3D12Resource> albedoTex;
+    DXGI_FORMAT                            albedoFmt         = DXGI_FORMAT_UNKNOWN;
+    uint32_t                               albedoWidth       = 0u;
+    uint32_t                               albedoHeight      = 0u;
+    ActorPsoLayout                         layout{};
+};
+
+/// Per-draw GPU-skinned G-buffer batch for SimpleGBufferFrontend unified actor rasterization (Track 2 Phase B).
+struct SkinnedActorGbufBatch {
+    uint32_t                               firstVertex  = 0u;
+    uint32_t                               vertexCount  = 0u;
+    Microsoft::WRL::ComPtr<ID3D12Resource> albedoTex;
+    DXGI_FORMAT                            albedoFmt    = DXGI_FORMAT_UNKNOWN;
+    uint32_t                               albedoWidth  = 0u;
+    uint32_t                               albedoHeight = 0u;
+    bool                                   isEntityMat  = false;
 };
 
 struct ActorBlasResult {
@@ -63,13 +95,21 @@ public:
     static constexpr uint32_t kMaxActorDraws        = 1024u;
     static constexpr uint32_t kMaxActorDrawsPerList = 512u;
     static constexpr uint32_t kMaxActorTris         = 196608u;
+    static constexpr uint32_t kMaxGbufActorTris     = 98304u;
 
     static ActorGeometryCapture& Instance() noexcept;
 
     bool Initialize(ID3D12Device* device) noexcept;
     void Shutdown() noexcept;
 
-    void RegisterActorPso(ID3D12PipelineState* pso, const D3D12_INPUT_LAYOUT_DESC& inputLayout, const D3D12_SHADER_BYTECODE& vsBytecode) noexcept;
+    void RegisterActorPso(
+        ID3D12PipelineState*           pso,
+        const D3D12_INPUT_LAYOUT_DESC& inputLayout,
+        const D3D12_SHADER_BYTECODE&   vsBytecode,
+        uint32_t                       defaultModelRegBase = 8u,
+        uint32_t                       defaultBonesRegBase = 24u,
+        bool                           allowUnifiedGbuf    = false
+    ) noexcept;
     bool LookupActorPsoLayout(ID3D12PipelineState* pso, ActorPsoLayout& outLayout) const noexcept;
 
     /// Lightweight CPU descriptor -> CBV GPU VA map for descriptor-table cb0 fallback.
@@ -79,7 +119,7 @@ public:
     void ClearCbvDescriptorMap() noexcept;
 
     void OnCmdListReset(ID3D12GraphicsCommandList* cmdList) noexcept;
-    void CaptureDraw(ID3D12GraphicsCommandList* cmdList, const CapturedActorDraw& draw) noexcept;
+    bool CaptureDraw(ID3D12GraphicsCommandList* cmdList, const CapturedActorDraw& draw) noexcept;
     void ResetFrameCaptures() noexcept;
     void ResetAllCaptures() noexcept { ResetFrameCaptures(); }
 
@@ -89,8 +129,14 @@ public:
         uint32_t                   actorStartIdx,
         uint32_t                   opaqueDoneIdx,
         const float                cameraPos[3],
-        uint32_t                   frameSlot
+        uint32_t                   frameSlot,
+        bool                       writeGbuf     = false,
+        const float*               prevCameraPos = nullptr
     ) noexcept;
+
+    [[nodiscard]] ID3D12Resource* SkinnedGbufVertBuffer() const noexcept { return mSkinnedGbufVertBuffer.Get(); }
+    [[nodiscard]] const std::vector<SkinnedActorGbufBatch>& LastGbufBatches() const noexcept { return mLastGbufBatches; }
+    void ClearLastGbufBatches() noexcept { mLastGbufBatches.clear(); }
 
 private:
     ActorGeometryCapture() = default;
@@ -101,11 +147,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D12RootSignature> mRootSig;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> mPso;
     Microsoft::WRL::ComPtr<ID3D12Resource>      mSkinnedVertBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource>      mSkinnedGbufVertBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource>      mDummySrvBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource>      mActorBlasBuffer[kBlasSlots];
     Microsoft::WRL::ComPtr<ID3D12Resource>      mActorBlasScratch;
     uint64_t                                    mBlasScratchBytes = 0ull;
     bool                                        mInitialized      = false;
+    std::vector<SkinnedActorGbufBatch>          mLastGbufBatches;
 
     mutable std::shared_mutex                                   mPsoMutex;
     std::unordered_map<ID3D12PipelineState*, ActorPsoLayout>    mPsoLayouts;
