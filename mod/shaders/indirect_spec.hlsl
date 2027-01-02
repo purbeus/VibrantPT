@@ -126,9 +126,7 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
         float3 bDir = SampleCosineHemisphere(NextFloat2(rng), N);
         if (dot(bDir, geoN) < 0.04) bDir = SampleCosineHemisphere(NextFloat2(rng), geoN);
         HitInfo giHit;
-        float giTMax = isFoliage ? 9.0 :
-                       ((distToCam <= 24.0) ? 26.0 :
-                       ((distToCam <= 56.0) ? 14.0 : 9.0));
+        float giTMax = isFoliage ? 12.0 : 96.0;
         if (TraceClosestHitOpaque(directOrigin, bDir, 0.002, giTMax, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | entMask, hasAtlas, giHit)) {
             float3 hWorld = g_CameraPos.xyz + giHit.worldPos;
             float3 jWorld = hWorld + TangentJitter(giHit.worldNormal, rng, 0.035);
@@ -184,26 +182,31 @@ void CSIndirectAndSpec(uint3 dtid : SV_DispatchThreadID) {
 
     if (!active) return;
 
+    float farSkyVis = 0.0;
     if (!rtMode && farGiW > 0.01) {
-        float  hemiUp = saturate(N.y * 0.5 + 0.5);
-        float3 skyUp  = EvaluateSkyNoCloudsEx(normalize(float3(N.x * 0.35, max(N.y, 0.25), N.z * 0.35)), 0.0, g_SkyCloudParams.y);
-        float3 skyHor = EvaluateSkyNoCloudsEx(normalize(float3(N.x, 0.05, N.z)), 0.0, g_SkyCloudParams.y);
-        float3 farAmb = lerp(skyHor * 0.32, skyUp * 0.72 + skyHor * 0.28, hemiUp);
-        stochIrr += farAmb * farGiW;
-        if (N.y > -0.15) skyExposed = true;
+        float3 skyProbeDir = normalize(lerp(geoN, float3(0.0, 1.0, 0.0), 0.65));
+        farSkyVis = TraceOpaqueShadowVisibility(directOrigin, skyProbeDir, 0.02, 160.0, RAY_MASK_OPAQUE);
+        if (farSkyVis > 0.5) {
+            float  hemiUp = saturate(N.y * 0.5 + 0.5);
+            float3 skyUp  = EvaluateSkyNoCloudsEx(normalize(float3(N.x * 0.35, max(N.y, 0.25), N.z * 0.35)), 0.0, g_SkyCloudParams.y);
+            float3 skyHor = EvaluateSkyNoCloudsEx(normalize(float3(N.x, 0.05, N.z)), 0.0, g_SkyCloudParams.y);
+            float3 farAmb = lerp(skyHor * 0.32, skyUp * 0.72 + skyHor * 0.28, hemiUp);
+            stochIrr += farAmb * (farGiW * farSkyVis);
+            if (N.y > -0.15) skyExposed = true;
+        }
     }
 
     uint  packedSlot = g_InTexelSlot.Load(int3(px, 0));
     uint  slot       = UnpackSlotIndex(packedSlot);
     uint  slotAge    = (slot != TEXEL_SLOT_INVALID) ? UnpackAge(g_TexelCache[slot].age16_lastFrame16) : 0u;
     float skyVis     = (slotAge > 0u) ? UnpackSkyVis(g_TexelCache[slot].age16_lastFrame16) : (skyExposed ? 1.0 : 0.0);
-    if (farGiW > 0.01) skyVis = max(skyVis, farGiW * saturate(N.y * 0.5 + 0.65));
+    if (farGiW > 0.01) skyVis = max(skyVis, farGiW * farSkyVis * saturate(N.y * 0.5 + 0.65));
     if (rtMode && (isFoliage || (c3.a > 0.60 && c3.a < 0.88))) {
         uint eS = TexelCacheLookup(g_TexelCache, BuildTexelKeyFromWorld(worldPos, N, 2u), g_TableMask, 8u);
         if (eS != TEXEL_SLOT_INVALID && UnpackAge(g_TexelCache[eS].age16_lastFrame16) > 0u) {
             stochIrr += ClampHueSafeGI(UnpackRGB9E5(g_TexelCache[eS].historyRGB9E5) * (0.48 * clamp(g_MaterialParams.w, 0.0, 2.5)), 6.0);
         } else {
-            stochIrr += lerp(g_SkyHorizon.rgb * 0.14, g_SkyZenith.rgb * 0.24, saturate(N.y * 0.5 + 0.5)) * max(skyVis, 0.25);
+            stochIrr += lerp(g_SkyHorizon.rgb * 0.14, g_SkyZenith.rgb * 0.24, saturate(N.y * 0.5 + 0.5)) * skyVis;
         }
     }
 

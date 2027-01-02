@@ -74,14 +74,24 @@ uint LoadIndexSafe(uint idxPos) {
     }
 }
 
+uint LoadU32Unaligned(uint off) {
+    uint al  = off & ~3u;
+    uint rem = off & 3u;
+    uint lo  = (al + 4u <= g_VbSizeBytes) ? g_VertexBuf.Load(al) : 0u;
+    if (rem == 0u) return lo;
+    uint hi  = (al + 4u < g_VbSizeBytes) ? g_VertexBuf.Load(al + 4u) : 0u;
+    uint sh  = rem * 8u;
+    return (lo >> sh) | (hi << (32u - sh));
+}
+
 float3 LoadPosSafe(uint vBase) {
     uint off = vBase + g_PosOffset;
     if (g_PosFmt == 0u) {
         if (off + 12u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        return asfloat(g_VertexBuf.Load3(off));
+        return asfloat(uint3(LoadU32Unaligned(off), LoadU32Unaligned(off + 4u), LoadU32Unaligned(off + 8u)));
     } else if (g_PosFmt == 1u) {
         if (off + 8u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        uint2 raw = g_VertexBuf.Load2(off);
+        uint2 raw = uint2(LoadU32Unaligned(off), LoadU32Unaligned(off + 4u));
         return float3(
             f16tof32(raw.x & 0xFFFFu),
             f16tof32(raw.x >> 16u),
@@ -89,7 +99,7 @@ float3 LoadPosSafe(uint vBase) {
         );
     } else {
         if (off + 8u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
-        uint2 raw = g_VertexBuf.Load2(off);
+        uint2 raw = uint2(LoadU32Unaligned(off), LoadU32Unaligned(off + 4u));
         int x = (int(raw.x << 16u)) >> 16;
         int y = (int(raw.x)) >> 16;
         int z = (int(raw.y << 16u)) >> 16;
@@ -102,18 +112,16 @@ float2 LoadUvSafe(uint vBase) {
     if (g_UvFmt == 0u) {
         // R32G32_FLOAT
         if (off + 8u > g_VbSizeBytes) return float2(0.0, 0.0);
-        return asfloat(g_VertexBuf.Load2(off));
+        return asfloat(uint2(LoadU32Unaligned(off), LoadU32Unaligned(off + 4u)));
     } else if (g_UvFmt == 1u) {
         // R16G16_UNORM
-        uint aligned = off & ~3u;
-        if (aligned + 4u > g_VbSizeBytes) return float2(0.0, 0.0);
-        uint w = g_VertexBuf.Load(aligned);
+        if (off + 4u > g_VbSizeBytes) return float2(0.0, 0.0);
+        uint w = LoadU32Unaligned(off);
         return float2(float(w & 0xFFFFu), float(w >> 16u)) * (1.0 / 65535.0);
     } else {
         // R16G16_FLOAT
-        uint aligned = off & ~3u;
-        if (aligned + 4u > g_VbSizeBytes) return float2(0.0, 0.0);
-        uint w = g_VertexBuf.Load(aligned);
+        if (off + 4u > g_VbSizeBytes) return float2(0.0, 0.0);
+        uint w = LoadU32Unaligned(off);
         return float2(f16tof32(w & 0xFFFFu), f16tof32(w >> 16u));
     }
 }
@@ -122,13 +130,15 @@ uint LoadColorSafe(uint vBase) {
     uint off = vBase + g_ColorOffset;
     if (g_ColorFmt == 0u) {
         // R8G8B8A8_UNORM
-        uint aligned = off & ~3u;
-        if (aligned + 4u > g_VbSizeBytes) return 0xFFFFFFFFu;
-        return g_VertexBuf.Load(aligned);
+        if (off + 4u > g_VbSizeBytes) return 0xFFFFFFFFu;
+        return LoadU32Unaligned(off);
     } else if (g_ColorFmt == 1u) {
         // R32G32B32A32_FLOAT
         if (off + 16u > g_VbSizeBytes) return 0xFFFFFFFFu;
-        float4 c = saturate(asfloat(g_VertexBuf.Load4(off)));
+        float4 c = saturate(asfloat(uint4(
+            LoadU32Unaligned(off), LoadU32Unaligned(off + 4u),
+            LoadU32Unaligned(off + 8u), LoadU32Unaligned(off + 12u)
+        )));
         uint r = uint(round(c.r * 255.0)) & 0xFFu;
         uint g = uint(round(c.g * 255.0)) & 0xFFu;
         uint b = uint(round(c.b * 255.0)) & 0xFFu;
@@ -137,7 +147,7 @@ uint LoadColorSafe(uint vBase) {
     } else {
         // R16G16B16A16_UNORM
         if (off + 8u > g_VbSizeBytes) return 0xFFFFFFFFu;
-        uint2 raw = g_VertexBuf.Load2(off);
+        uint2 raw = uint2(LoadU32Unaligned(off), LoadU32Unaligned(off + 4u));
         uint r = (raw.x & 0xFFFFu) >> 8u;
         uint g = (raw.x >> 16u) >> 8u;
         uint b = (raw.y & 0xFFFFu) >> 8u;
@@ -149,19 +159,21 @@ uint LoadColorSafe(uint vBase) {
 uint LoadBoneSafe(uint vBase) {
     if (g_HasBone == 0u) return 0u;
     uint off = vBase + g_BoneOffset;
-    uint aligned = off & ~3u;
-    if (aligned + 4u > g_VbSizeBytes) return 0u;
-    uint w = g_VertexBuf.Load(aligned);
     uint rawBone = 0u;
     if (g_BoneFmt == 0u) {
-        rawBone = w;
+        if (off + 4u > g_VbSizeBytes) return 0u;
+        rawBone = LoadU32Unaligned(off);
     } else if (g_BoneFmt == 1u) {
-        rawBone = ((off & 2u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
+        if (off + 2u > g_VbSizeBytes) return 0u;
+        rawBone = LoadU32Unaligned(off) & 0xFFFFu;
     } else if (g_BoneFmt == 2u) {
-        uint shift = (off & 3u) * 8u;
-        rawBone = (w >> shift) & 0xFFu;
+        if (off + 1u > g_VbSizeBytes) return 0u;
+        uint al = off & ~3u;
+        uint w  = g_VertexBuf.Load(al);
+        rawBone = (w >> ((off & 3u) * 8u)) & 0xFFu;
     } else {
-        rawBone = uint(max(asfloat(w), 0.0));
+        if (off + 4u > g_VbSizeBytes) return 0u;
+        rawBone = uint(max(asfloat(LoadU32Unaligned(off)), 0.0));
     }
     return min(rawBone, 7u);
 }
@@ -221,8 +233,10 @@ void CSActorSkin(uint3 dtid : SV_DispatchThreadID) {
             valid = false;
         }
 
+        // Exact retail DXIL (VS_inst_bones b8291b80): instanced Actor draws transform localPos
+        // directly by instRow0/1/2 (TEXCOORD7/6/5) without multiplying POSITION by Bones[].
         float4 skinned = float4(localPos, 1.0);
-        if (g_HasBone != 0u) {
+        if (g_HasBone != 0u && g_IsInstanced == 0u) {
             uint boneIdx = LoadBoneSafe(vOff);
             uint bReg    = g_BonesRegOff + boneIdx * 4u;
             float4 bc0   = g_Regs[bReg + 0u];

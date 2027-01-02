@@ -595,7 +595,7 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
     } else if (desc->NumRenderTargets == 3u && desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_UINT && IsActorPrepassShader(desc->VS, desc->PS)) {
         cls = PsoClass::ActorPrepass;
         mClassifiedActorPsos.fetch_add(1u, std::memory_order_relaxed);
-        dxr::ActorGeometryCapture::Instance().RegisterActorPso(pso, desc->InputLayout, desc->VS);
+        dxr::ActorGeometryCapture::Instance().RegisterActorPso(pso, desc->InputLayout, desc->VS, desc->PS, false);
     } else if (IsWaterPrepassShader(desc->VS, desc->PS)) {
         cls = PsoClass::WaterPrepass;
     } else if (desc->NumRenderTargets == 1u && desc->DSVFormat != DXGI_FORMAT_UNKNOWN &&
@@ -657,8 +657,10 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
                ClassifySimpleActorVsShader(desc->VS, desc->PS, simpleActModelReg, simpleActBonesReg, simpleActAllowUnified, simpleActMatKind)) {
         cls = PsoClass::SimpleActor;
         mClassifiedActorPsos.fetch_add(1u, std::memory_order_relaxed);
+        const bool blendEnable = (desc->BlendState.RenderTarget[0].BlendEnable != FALSE);
         dxr::ActorGeometryCapture::Instance().RegisterActorPso(
-            pso, desc->InputLayout, desc->VS, simpleActModelReg, simpleActBonesReg, simpleActAllowUnified, simpleActMatKind
+            pso, desc->InputLayout, desc->VS, desc->PS, blendEnable,
+            simpleActModelReg, simpleActBonesReg, simpleActAllowUnified, simpleActMatKind
         );
     } else if (desc->NumRenderTargets == 3u &&
                desc->RTVFormats[0] == DXGI_FORMAT_R16G16B16A16_UINT &&
@@ -957,6 +959,7 @@ void RenderDragonFrontend::OnCreatePipelineStateStream(ID3D12Device* device, con
     D3D12_INPUT_LAYOUT_DESC il{}; ID3D12RootSignature* rootSig = nullptr; UINT nodeMask = 0u;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topo = D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
     D3D12_DEPTH_STENCIL_DESC dsState{};
+    D3D12_BLEND_DESC blendState{};
     const auto* cur = static_cast<const uint8_t*>(desc->pPipelineStateSubobjectStream); const auto* end = cur + desc->SizeInBytes;
     while (cur + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= end) {
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE st{}; std::memcpy(&st, cur, sizeof(st));
@@ -973,6 +976,7 @@ void RenderDragonFrontend::OnCreatePipelineStateStream(ID3D12Device* device, con
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) std::memcpy(&topo, pay, lay.innerSize);
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) std::memcpy(&rta, pay, lay.innerSize);
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) std::memcpy(&dsv, pay, lay.innerSize);
+        else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) std::memcpy(&blendState, pay, sizeof(blendState));
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL) std::memcpy(&dsState, pay, sizeof(dsState));
         else if (st == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1) {
             D3D12_DEPTH_STENCIL_DESC1 d1{}; std::memcpy(&d1, pay, sizeof(d1));
@@ -997,6 +1001,7 @@ void RenderDragonFrontend::OnCreatePipelineStateStream(ID3D12Device* device, con
     D3D12_GRAPHICS_PIPELINE_STATE_DESC synth{}; synth.pRootSignature = rootSig; synth.VS = vs; synth.PS = ps; synth.InputLayout = il;
     synth.PrimitiveTopologyType = topo;
     synth.DepthStencilState     = dsState;
+    synth.BlendState            = blendState;
     synth.NumRenderTargets = (rta.NumRenderTargets <= 8u) ? rta.NumRenderTargets : 8u;
     for (UINT i = 0u; i < synth.NumRenderTargets; ++i) synth.RTVFormats[i] = rta.RTFormats[i];
     synth.DSVFormat = dsv; OnCreateGraphicsPipelineState(device, &synth, pso, desc);
@@ -1570,6 +1575,11 @@ void RenderDragonFrontend::OnClearDepthStencilView(ID3D12GraphicsCommandList* cm
     if (!mTargets.gbufSeenThisFrame && mTargets.simpleSeenThisFrame &&
         dsv == mTargets.simpleDepth && !mSimpleSceneCmdLists.empty()) {
         mSimpleHandClearCmdLists.insert(cmdList);
+        // Once world-scene draws have already been recorded, the next ClearDepthStencilView on simpleDepth
+        // begins the post-world first-person hand / held-item pass (must NEVER be suppressed or sent to world BLAS!).
+        if (mSimpleWorldDrawsSeen.load(std::memory_order_acquire)) {
+            mSimplePostWorldPass.store(true, std::memory_order_release);
+        }
     }
 }
 
@@ -1698,6 +1708,7 @@ bool RenderDragonFrontend::ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) co
                 }
             } else {
                 tl_SimpleDraws->fetch_add(1u, std::memory_order_relaxed);
+                mSimpleWorldDrawsSeen.store(true, std::memory_order_relaxed);
             }
         }
     } else if (const auto* e = FindCmdEntry(cmdList); e != nullptr && e->isSimpleScene.load(std::memory_order_relaxed) != 0u) {
@@ -1706,6 +1717,7 @@ bool RenderDragonFrontend::ShouldSkipDraw(ID3D12GraphicsCommandList* cmdList) co
             const_cast<CmdSkipEntry*>(e)->hasSimpleUi.store(1u, std::memory_order_relaxed);
         } else {
             const_cast<CmdSkipEntry*>(e)->simpleDraws.fetch_add(1u, std::memory_order_relaxed);
+            mSimpleWorldDrawsSeen.store(true, std::memory_order_relaxed);
         }
     }
     if (inSimpleScene) {
@@ -2075,6 +2087,8 @@ void RenderDragonFrontend::OnPresent(uint32_t frameIndex) noexcept {
         mSimpleHandClearCmdLists.clear();
         mSimpleColorStateAfter.clear();
         mSimpleDepthStateAfter.clear();
+        mSimpleWorldDrawsSeen.store(false, std::memory_order_relaxed);
+        mSimplePostWorldPass.store(false, std::memory_order_release);
     }
     ClearCmdSkipTable();
     tl_LastCmd       = nullptr;
@@ -2158,6 +2172,8 @@ void RenderDragonFrontend::OnBeforeResize() noexcept {
     mSimpleHandClearCmdLists.clear();
     mSimpleColorStateAfter.clear();
     mSimpleDepthStateAfter.clear();
+    mSimpleWorldDrawsSeen.store(false, std::memory_order_relaxed);
+    mSimplePostWorldPass.store(false, std::memory_order_release);
     mLastFrameSpliced.store(false, std::memory_order_relaxed);
     mSkipShadowsActive.store(false, std::memory_order_relaxed);
     mSkipVvActive.store(false, std::memory_order_relaxed);

@@ -127,6 +127,7 @@ public:
     [[nodiscard]] bool IsCommandListActorPrepassOnOpaque(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListSimpleTerrainChunk(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListSimpleActorOnScene(ID3D12GraphicsCommandList* cmdList) const noexcept;
+    [[nodiscard]] bool IsInSimplePostWorldPass() const noexcept { return mSimplePostWorldPass.load(std::memory_order_acquire); }
     [[nodiscard]] bool IsCommandListSimpleWeatherOnScene(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListMeshFallbackPrepass(ID3D12GraphicsCommandList* cmdList) const noexcept;
     [[nodiscard]] bool IsCommandListSelectionOutline(ID3D12GraphicsCommandList* cmdList) const noexcept;
@@ -252,6 +253,8 @@ private:
     std::atomic<bool>                              mForwardSpliceActive{ false };
     std::atomic<bool>                              mCurrentFrameHasForwardSplice{ false };
     std::atomic<bool>                              mSkipSimpleTerrainChunks{ false };
+    mutable std::atomic<bool>                      mSimpleWorldDrawsSeen{ false };
+    std::atomic<bool>                              mSimplePostWorldPass{ false };
     mutable std::atomic<uint32_t>                  mSkippedSimpleTerrainDraws{ 0u };
     mutable std::atomic<uint32_t>                  mSkippedShadowDraws{ 0u };
     mutable std::atomic<uint32_t>                  mSkippedVvDraws{ 0u };

@@ -1135,15 +1135,27 @@ bool SimpleGBufferFrontend::ExecuteFrame(
             sd1.Texture2D.MipLevels       = (usingRealTex1 && b.secondaryMipLevels > 0u) ? b.secondaryMipLevels : 1u;
             mDevice->CreateShaderResourceView(tex1 ? tex1 : tex0, &sd1, hCpu1);
 
-            const bool hasCb1 = (b.cb1GpuVa != 0ull);
-            const uint32_t batchFlags = (static_cast<uint32_t>(b.actorMatKind) & 7u) |
+            const bool hasCb1   = (b.cb1GpuVa != 0ull);
+            const bool useTex1  = usingRealTex1 && b.psUsesSecondaryTex;
+            // Exact per-PSO DXIL reflection packed into 4 root constants (0 extra DWORDs):
+            //   [0]: bit0=hasTex0, bit1=hasTex1, bit2=hasDiscard, bit3=hasCb1,
+            //        bits[4..6]=matKind(0=Actor/Base,1=Entity,2=ActorTint,3=ActorGlint),
+            //        bit7=isEntityMat, bit8=useDiscardVal
+            //   [1]: (albedoWidth & 0xFFFF) | ((albedoHeight & 0xFFFF) << 16)
+            //   [2]: psRegsA (ov | colorBased<<8 | matCol<<16 | changeCol<<24)
+            //   [3]: psRegsB (tint | glint<<8 | fpEpsOrDisc<<16 | tintedAlpha<<24)
+            const uint32_t batchFlags = (usingRealTex0 ? 1u : 0u) |
+                                        (useTex1 ? 2u : 0u) |
+                                        (b.psHasDiscard ? 4u : 0u) |
                                         (hasCb1 ? 8u : 0u) |
-                                        (usingRealTex1 ? 16u : 0u);
+                                        ((static_cast<uint32_t>(b.actorMatKind) & 7u) << 4u) |
+                                        (b.isEntityMat ? 128u : 0u) |
+                                        (b.psUseDiscardVal ? 256u : 0u);
             uint32_t batchConst[4] = {
-                usingRealTex0 ? 1u : 0u,
-                b.albedoWidth,
-                b.albedoHeight,
-                batchFlags
+                batchFlags,
+                (b.albedoWidth & 0xFFFFu) | ((b.albedoHeight & 0xFFFFu) << 16u),
+                b.psRegsA,
+                b.psRegsB
             };
             cmdList->SetGraphicsRootDescriptorTable(2u, hGpu);
             cmdList->SetGraphicsRoot32BitConstants(3u, 4u, batchConst, 0u);

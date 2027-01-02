@@ -38,6 +38,7 @@ constexpr size_t kIdxDeviceCreateGraphicsPso           = 10;
 constexpr size_t kIdxDeviceCreateComputePso            = 11;
 constexpr size_t kIdxDevice2CreatePipelineState        = 47;
 constexpr size_t kIdxDeviceCreateCommandList           = 12;
+constexpr size_t kIdxDeviceCreateRootSignature         = 16;
 constexpr size_t kIdxDeviceCreateCBV                   = 17;
 constexpr size_t kIdxDeviceCreateSRV                   = 18;
 constexpr size_t kIdxDeviceCreateRTV                   = 20;
@@ -350,6 +351,7 @@ void D3D12Runtime::LazyHookDevice(ID3D12Device* device) {
     InstallSingleHook(vtbl[kIdxDeviceCreateGraphicsPso], reinterpret_cast<void*>(&HookCreateGraphicsPipelineState), reinterpret_cast<void**>(&mOrigCreateGraphicsPso));
     InstallSingleHook(vtbl[kIdxDeviceCreateComputePso], reinterpret_cast<void*>(&HookCreateComputePipelineState), reinterpret_cast<void**>(&mOrigCreateComputePso));
     InstallSingleHook(vtbl[kIdxDeviceCreateCommandList], reinterpret_cast<void*>(&HookCreateCommandList), reinterpret_cast<void**>(&mOrigCreateCommandList));
+    InstallSingleHook(vtbl[kIdxDeviceCreateRootSignature], reinterpret_cast<void*>(&HookCreateRootSignature), reinterpret_cast<void**>(&mOrigCreateRootSignature));
     InstallSingleHook(vtbl[kIdxDeviceCreateCBV], reinterpret_cast<void*>(&HookCreateConstantBufferView), reinterpret_cast<void**>(&mOrigCreateCbv));
     InstallSingleHook(vtbl[kIdxDeviceCreateSRV], reinterpret_cast<void*>(&HookCreateShaderResourceView), reinterpret_cast<void**>(&mOrigCreateShaderResourceView));
     InstallSingleHook(vtbl[kIdxDeviceCreateRTV], reinterpret_cast<void*>(&HookCreateRenderTargetView), reinterpret_cast<void**>(&mOrigCreateRenderTargetView));
@@ -2643,6 +2645,25 @@ HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreatePipelineState(
     return hr;
 }
 
+HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCreateRootSignature(
+    ID3D12Device* self,
+    UINT          nodeMask,
+    const void*   pBlobWithRootSignature,
+    SIZE_T        blobLengthInBytes,
+    REFIID        riid,
+    void**        ppvRootSignature
+) {
+    auto& hook = Instance();
+    const HRESULT hr = hook.mOrigCreateRootSignature(self, nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
+    if (SUCCEEDED(hr) && g_InternalCallDepth == 0 && pBlobWithRootSignature != nullptr && blobLengthInBytes >= 16u &&
+        ppvRootSignature != nullptr && *ppvRootSignature != nullptr) {
+        dxr::ActorGeometryCapture::Instance().RegisterRootSignature(
+            static_cast<ID3D12RootSignature*>(*ppvRootSignature), pBlobWithRootSignature, blobLengthInBytes
+        );
+    }
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE D3D12Runtime::HookCmdListReset(
     ID3D12GraphicsCommandList* self,
     ID3D12CommandAllocator*    pAllocator,
@@ -2879,7 +2900,8 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
                 }
             }
         }
-        const bool isSimpleActor = RenderDragonFrontend::Instance().IsCommandListSimpleActorOnScene(self);
+        const bool isSimpleActor = RenderDragonFrontend::Instance().IsCommandListSimpleActorOnScene(self) &&
+                                   !RenderDragonFrontend::Instance().IsInSimplePostWorldPass();
         if (!core::IsBypassToVibrantVisuals() && VertexCountPerInstance <= 30000u && InstanceCount > 0u && InstanceCount <= 512u &&
             (RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self) || isSimpleActor)) {
             if (const auto* stPtr = hook.FindCmdListStateFast(self)) {
@@ -2905,87 +2927,71 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawInstanced(
                             draw.instVbStride    = st.vbViews[layout.instSlot].StrideInBytes;
                             draw.instVbSizeBytes = st.vbViews[layout.instSlot].SizeInBytes;
                         }
-                        for (UINT rp = 0u; rp < 16u; ++rp) {
-                            if (st.rootCbvs[rp] != 0ull) {
-                                if (draw.cb0GpuVa == 0ull) {
-                                    draw.cb0GpuVa = st.rootCbvs[rp];
-                                } else if (draw.cb1GpuVa == 0ull && st.rootCbvs[rp] != draw.cb0GpuVa) {
-                                    draw.cb1GpuVa = st.rootCbvs[rp];
-                                    break;
-                                }
-                            }
-                        }
-                        if (st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
-                            const auto& hm = LookupHeapMetaFast(st.cbvSrvUavHeap);
-                            const UINT64 heapSpanBytes = static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
-                            if (draw.cb0GpuVa == 0ull || (isSimpleActor && draw.cb1GpuVa == 0ull)) {
-                                for (UINT rp = 0u; rp < 16u; ++rp) {
-                                    if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
-                                    const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
-                                    if (byteOff >= heapSpanBytes) continue;
-                                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
-                                    for (UINT cSlot = 0u; cSlot < 2u; ++cSlot) {
-                                        if (byteOff + static_cast<UINT64>(cSlot) * hook.mCbvDescriptorSize >= heapSpanBytes) break;
-                                        const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(
-                                            baseCpu + static_cast<SIZE_T>(cSlot) * hook.mCbvDescriptorSize);
-                                        if (va == 0ull) continue;
-                                        if (draw.cb0GpuVa == 0ull) {
-                                            draw.cb0GpuVa = va;
-                                            draw.cbvFromTable = true;
-                                        } else if (draw.cb1GpuVa == 0ull && va != draw.cb0GpuVa) {
-                                            draw.cb1GpuVa = va;
-                                            break;
-                                        }
-                                    }
-                                    if (draw.cb0GpuVa != 0ull && (!isSimpleActor || draw.cb1GpuVa != 0ull)) break;
-                                }
-                            }
+                        auto& actorCap = dxr::ActorGeometryCapture::Instance();
+                        dxr::RootSigBindingMap rsMap{};
+                        const bool hasRsMap = actorCap.LookupRootSignatureBindings(st.graphicsRootSig, rsMap);
+                        const bool hasHeap  = (st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u);
+                        const auto hm       = hasHeap ? LookupHeapMetaFast(st.cbvSrvUavHeap) : CachedHeapMeta{};
+                        const UINT64 heapSpanBytes = hasHeap
+                            ? (static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize))
+                            : 0ull;
+
+                        auto resolveCbvSlot = [&](const dxr::RootSlotLoc& loc, bool& outFromTable) noexcept -> D3D12_GPU_VIRTUAL_ADDRESS {
+                            if (loc.paramIdx >= 16u) return 0ull;
+                            if (loc.isTable == 0u) return st.rootCbvs[loc.paramIdx];
+                            if (!hasHeap || st.rootTables[loc.paramIdx].ptr < hm.gpuStart.ptr) return 0ull;
+                            const UINT64 byteOff = (st.rootTables[loc.paramIdx].ptr - hm.gpuStart.ptr) +
+                                                   static_cast<UINT64>(loc.tableOff) * hook.mCbvDescriptorSize;
+                            if (byteOff >= heapSpanBytes) return 0ull;
+                            outFromTable = true;
+                            return actorCap.LookupCbvDescriptor(hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff));
+                        };
+                        auto resolveSrvSlot = [&](const dxr::RootSlotLoc& loc, terrain::TerrainAtlasCapture::SrvTexMeta& outMeta) noexcept -> bool {
+                            if (loc.paramIdx >= 16u || loc.isTable == 0u || !hasHeap) return false;
+                            if (st.rootTables[loc.paramIdx].ptr < hm.gpuStart.ptr) return false;
+                            const UINT64 byteOff = (st.rootTables[loc.paramIdx].ptr - hm.gpuStart.ptr) +
+                                                   static_cast<UINT64>(loc.tableOff) * hook.mCbvDescriptorSize;
+                            if (byteOff >= heapSpanBytes) return false;
+                            return terrain::TerrainAtlasCapture::Instance().LookupSrvDescriptorMeta(
+                                hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff), outMeta
+                            ) && outMeta.resource != nullptr && !outMeta.isRtDsvUav;
+                        };
+
+                        if (hasRsMap) {
+                            bool dummyTbl = false;
+                            draw.cb0GpuVa = resolveCbvSlot(rsMap.cb0, draw.cbvFromTable);
                             if (isSimpleActor) {
-                                auto& atlasCap = terrain::TerrainAtlasCapture::Instance();
-                                uint64_t bestTexScore = 0ull;
-                                SIZE_T   bestBaseCpu  = 0u;
-                                UINT64   bestByteOff  = 0ull;
-                                for (UINT rp = 0u; rp < 16u; ++rp) {
-                                    if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
-                                    const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
-                                    if (byteOff >= heapSpanBytes) continue;
-                                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
-                                    for (UINT slotOff = 0u; slotOff < 4u; ++slotOff) {
-                                        const UINT64 sOff = byteOff + static_cast<UINT64>(slotOff) * hook.mCbvDescriptorSize;
-                                        if (sOff >= heapSpanBytes) continue;
-                                        terrain::TerrainAtlasCapture::SrvTexMeta meta{};
-                                        if (!atlasCap.LookupSrvDescriptorMeta(baseCpu + static_cast<SIZE_T>(slotOff) * hook.mCbvDescriptorSize, meta) ||
-                                            meta.resource == nullptr || meta.isRtDsvUav || meta.width < 8u || meta.height < 8u) continue;
-                                        const bool isTiny16 = (meta.width == 16u && meta.height == 16u);
-                                        const uint64_t score = (static_cast<uint64_t>(meta.width) * meta.height) +
-                                                               ((slotOff == 0u) ? (1ull << 40) : 0ull) +
-                                                               (isTiny16 ? 0ull : (1ull << 38));
-                                        if (score > bestTexScore) {
-                                            bestTexScore         = score;
-                                            bestBaseCpu          = baseCpu;
-                                            bestByteOff          = byteOff;
-                                            draw.albedoTex       = meta.resource;
-                                            draw.albedoFmt       = meta.format;
-                                            draw.albedoWidth     = meta.width;
-                                            draw.albedoHeight    = meta.height;
-                                            draw.albedoMipLevels = meta.mipLevels;
-                                        }
+                                draw.cb1GpuVa = resolveCbvSlot(rsMap.cb1, dummyTbl);
+                                terrain::TerrainAtlasCapture::SrvTexMeta m0{};
+                                if (resolveSrvSlot(rsMap.t0, m0)) {
+                                    draw.albedoTex       = m0.resource;
+                                    draw.albedoFmt       = m0.format;
+                                    draw.albedoWidth     = m0.width;
+                                    draw.albedoHeight    = m0.height;
+                                    draw.albedoMipLevels = m0.mipLevels;
+                                }
+                                const bool wantT1 = layout.psReflected
+                                    ? ((layout.psSrvMask & 0x02u) != 0u)
+                                    : (layout.actorMatKind == 2u || layout.actorMatKind == 3u);
+                                if (wantT1) {
+                                    terrain::TerrainAtlasCapture::SrvTexMeta m1{};
+                                    if (resolveSrvSlot(rsMap.t1, m1)) {
+                                        draw.secondaryTex       = m1.resource;
+                                        draw.secondaryFmt       = m1.format;
+                                        draw.secondaryMipLevels = m1.mipLevels;
                                     }
                                 }
-                                if ((layout.actorMatKind == 2u || layout.actorMatKind == 3u) &&
-                                    bestBaseCpu != 0u && bestByteOff + hook.mCbvDescriptorSize < heapSpanBytes) {
-                                    terrain::TerrainAtlasCapture::SrvTexMeta meta1{};
-                                    if (atlasCap.LookupSrvDescriptorMeta(bestBaseCpu + hook.mCbvDescriptorSize, meta1) &&
-                                        meta1.resource != nullptr && !meta1.isRtDsvUav && meta1.resource != draw.albedoTex.Get()) {
-                                        draw.secondaryTex       = meta1.resource;
-                                        draw.secondaryFmt       = meta1.format;
-                                        draw.secondaryMipLevels = meta1.mipLevels;
-                                    }
+                            }
+                        } else {
+                            for (UINT rp = 0u; rp < 16u; ++rp) {
+                                if (st.rootCbvs[rp] != 0ull) {
+                                    if (draw.cb0GpuVa == 0ull) draw.cb0GpuVa = st.rootCbvs[rp];
+                                    else if (draw.cb1GpuVa == 0ull && st.rootCbvs[rp] != draw.cb0GpuVa) { draw.cb1GpuVa = st.rootCbvs[rp]; break; }
                                 }
                             }
                         }
                         if (draw.cb0GpuVa != 0ull) {
-                            const bool captured = dxr::ActorGeometryCapture::Instance().CaptureDraw(self, draw);
+                            const bool captured = actorCap.CaptureDraw(self, draw);
                             if (captured && isSimpleActor && draw.layout.allowUnifiedGbuf && draw.albedoTex != nullptr &&
                                 SimpleGBufferFrontend::Instance().IsEnabled() &&
                                 SimpleGBufferFrontend::Instance().HasActorGbufPipeline() &&
@@ -3108,7 +3114,8 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
                 }
             }
         }
-        const bool isSimpleActor = RenderDragonFrontend::Instance().IsCommandListSimpleActorOnScene(self);
+        const bool isSimpleActor = RenderDragonFrontend::Instance().IsCommandListSimpleActorOnScene(self) &&
+                                   !RenderDragonFrontend::Instance().IsInSimplePostWorldPass();
         if (!core::IsBypassToVibrantVisuals() && IndexCountPerInstance <= 30000u && InstanceCount > 0u && InstanceCount <= 512u &&
             (RenderDragonFrontend::Instance().IsCommandListActorPrepassOnOpaque(self) || isSimpleActor)) {
             if (const auto* stPtr = hook.FindCmdListStateFast(self)) {
@@ -3138,87 +3145,85 @@ void STDMETHODCALLTYPE D3D12Runtime::HookDrawIndexedInstanced(
                             draw.instVbStride    = st.vbViews[layout.instSlot].StrideInBytes;
                             draw.instVbSizeBytes = st.vbViews[layout.instSlot].SizeInBytes;
                         }
-                        for (UINT rp = 0u; rp < 16u; ++rp) {
-                            if (st.rootCbvs[rp] != 0ull) {
-                                if (draw.cb0GpuVa == 0ull) {
-                                    draw.cb0GpuVa = st.rootCbvs[rp];
-                                } else if (draw.cb1GpuVa == 0ull && st.rootCbvs[rp] != draw.cb0GpuVa) {
-                                    draw.cb1GpuVa = st.rootCbvs[rp];
-                                    break;
-                                }
-                            }
-                        }
-                        if (st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u) {
-                            const auto& hm = LookupHeapMetaFast(st.cbvSrvUavHeap);
-                            const UINT64 heapSpanBytes = static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize);
-                            if (draw.cb0GpuVa == 0ull || (isSimpleActor && draw.cb1GpuVa == 0ull)) {
-                                for (UINT rp = 0u; rp < 16u; ++rp) {
-                                    if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
-                                    const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
-                                    if (byteOff >= heapSpanBytes) continue;
-                                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
-                                    for (UINT cSlot = 0u; cSlot < 2u; ++cSlot) {
-                                        if (byteOff + static_cast<UINT64>(cSlot) * hook.mCbvDescriptorSize >= heapSpanBytes) break;
-                                        const D3D12_GPU_VIRTUAL_ADDRESS va = dxr::ActorGeometryCapture::Instance().LookupCbvDescriptor(
-                                            baseCpu + static_cast<SIZE_T>(cSlot) * hook.mCbvDescriptorSize);
-                                        if (va == 0ull) continue;
-                                        if (draw.cb0GpuVa == 0ull) {
-                                            draw.cb0GpuVa = va;
-                                            draw.cbvFromTable = true;
-                                        } else if (draw.cb1GpuVa == 0ull && va != draw.cb0GpuVa) {
-                                            draw.cb1GpuVa = va;
-                                            break;
-                                        }
-                                    }
-                                    if (draw.cb0GpuVa != 0ull && (!isSimpleActor || draw.cb1GpuVa != 0ull)) break;
-                                }
-                            }
+                        auto& actorCap = dxr::ActorGeometryCapture::Instance();
+                        dxr::RootSigBindingMap rsMap{};
+                        const bool hasRsMap = actorCap.LookupRootSignatureBindings(st.graphicsRootSig, rsMap);
+                        const bool hasHeap  = (st.cbvSrvUavHeap != nullptr && hook.mCbvDescriptorSize > 0u);
+                        const auto hm       = hasHeap ? LookupHeapMetaFast(st.cbvSrvUavHeap) : CachedHeapMeta{};
+                        const UINT64 heapSpanBytes = hasHeap
+                            ? (static_cast<UINT64>(hm.numDescriptors) * static_cast<UINT64>(hook.mCbvDescriptorSize))
+                            : 0ull;
+
+                        auto resolveCbvSlot = [&](const dxr::RootSlotLoc& loc, bool& outFromTable) noexcept -> D3D12_GPU_VIRTUAL_ADDRESS {
+                            if (loc.paramIdx >= 16u) return 0ull;
+                            if (loc.isTable == 0u) return st.rootCbvs[loc.paramIdx];
+                            if (!hasHeap || st.rootTables[loc.paramIdx].ptr < hm.gpuStart.ptr) return 0ull;
+                            const UINT64 byteOff = (st.rootTables[loc.paramIdx].ptr - hm.gpuStart.ptr) +
+                                                   static_cast<UINT64>(loc.tableOff) * hook.mCbvDescriptorSize;
+                            if (byteOff >= heapSpanBytes) return 0ull;
+                            outFromTable = true;
+                            return actorCap.LookupCbvDescriptor(hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff));
+                        };
+                        auto resolveSrvSlot = [&](const dxr::RootSlotLoc& loc, terrain::TerrainAtlasCapture::SrvTexMeta& outMeta) noexcept -> bool {
+                            if (loc.paramIdx >= 16u || loc.isTable == 0u || !hasHeap) return false;
+                            if (st.rootTables[loc.paramIdx].ptr < hm.gpuStart.ptr) return false;
+                            const UINT64 byteOff = (st.rootTables[loc.paramIdx].ptr - hm.gpuStart.ptr) +
+                                                   static_cast<UINT64>(loc.tableOff) * hook.mCbvDescriptorSize;
+                            if (byteOff >= heapSpanBytes) return false;
+                            return terrain::TerrainAtlasCapture::Instance().LookupSrvDescriptorMeta(
+                                hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff), outMeta
+                            ) && outMeta.resource != nullptr && !outMeta.isRtDsvUav;
+                        };
+
+                        if (hasRsMap) {
+                            bool dummyTbl = false;
+                            draw.cb0GpuVa = resolveCbvSlot(rsMap.cb0, draw.cbvFromTable);
                             if (isSimpleActor) {
-                                auto& atlasCap = terrain::TerrainAtlasCapture::Instance();
-                                uint64_t bestTexScore = 0ull;
-                                SIZE_T   bestBaseCpu  = 0u;
-                                UINT64   bestByteOff  = 0ull;
-                                for (UINT rp = 0u; rp < 16u; ++rp) {
-                                    if (st.rootTables[rp].ptr < hm.gpuStart.ptr) continue;
-                                    const UINT64 byteOff = st.rootTables[rp].ptr - hm.gpuStart.ptr;
-                                    if (byteOff >= heapSpanBytes) continue;
-                                    const SIZE_T baseCpu = hm.cpuStart.ptr + static_cast<SIZE_T>(byteOff);
-                                    for (UINT slotOff = 0u; slotOff < 4u; ++slotOff) {
-                                        const UINT64 sOff = byteOff + static_cast<UINT64>(slotOff) * hook.mCbvDescriptorSize;
-                                        if (sOff >= heapSpanBytes) continue;
-                                        terrain::TerrainAtlasCapture::SrvTexMeta meta{};
-                                        if (!atlasCap.LookupSrvDescriptorMeta(baseCpu + static_cast<SIZE_T>(slotOff) * hook.mCbvDescriptorSize, meta) ||
-                                            meta.resource == nullptr || meta.isRtDsvUav || meta.width < 8u || meta.height < 8u) continue;
-                                        const bool isTiny16 = (meta.width == 16u && meta.height == 16u);
-                                        const uint64_t score = (static_cast<uint64_t>(meta.width) * meta.height) +
-                                                               ((slotOff == 0u) ? (1ull << 40) : 0ull) +
-                                                               (isTiny16 ? 0ull : (1ull << 38));
-                                        if (score > bestTexScore) {
-                                            bestTexScore         = score;
-                                            bestBaseCpu          = baseCpu;
-                                            bestByteOff          = byteOff;
-                                            draw.albedoTex       = meta.resource;
-                                            draw.albedoFmt       = meta.format;
-                                            draw.albedoWidth     = meta.width;
-                                            draw.albedoHeight    = meta.height;
-                                            draw.albedoMipLevels = meta.mipLevels;
-                                        }
+                                draw.cb1GpuVa = resolveCbvSlot(rsMap.cb1, dummyTbl);
+                                terrain::TerrainAtlasCapture::SrvTexMeta m0{};
+                                if (resolveSrvSlot(rsMap.t0, m0)) {
+                                    draw.albedoTex       = m0.resource;
+                                    draw.albedoFmt       = m0.format;
+                                    draw.albedoWidth     = m0.width;
+                                    draw.albedoHeight    = m0.height;
+                                    draw.albedoMipLevels = m0.mipLevels;
+                                }
+                                const bool wantT1 = layout.psReflected
+                                    ? ((layout.psSrvMask & 0x02u) != 0u)
+                                    : (layout.actorMatKind == 2u || layout.actorMatKind == 3u);
+                                if (wantT1) {
+                                    terrain::TerrainAtlasCapture::SrvTexMeta m1{};
+                                    if (resolveSrvSlot(rsMap.t1, m1)) {
+                                        draw.secondaryTex       = m1.resource;
+                                        draw.secondaryFmt       = m1.format;
+                                        draw.secondaryMipLevels = m1.mipLevels;
                                     }
                                 }
-                                if ((layout.actorMatKind == 2u || layout.actorMatKind == 3u) &&
-                                    bestBaseCpu != 0u && bestByteOff + hook.mCbvDescriptorSize < heapSpanBytes) {
-                                    terrain::TerrainAtlasCapture::SrvTexMeta meta1{};
-                                    if (atlasCap.LookupSrvDescriptorMeta(bestBaseCpu + hook.mCbvDescriptorSize, meta1) &&
-                                        meta1.resource != nullptr && !meta1.isRtDsvUav && meta1.resource != draw.albedoTex.Get()) {
-                                        draw.secondaryTex       = meta1.resource;
-                                        draw.secondaryFmt       = meta1.format;
-                                        draw.secondaryMipLevels = meta1.mipLevels;
-                                    }
+                                static std::atomic<bool> sLoggedRsDiag{ false };
+                                if (!sLoggedRsDiag.exchange(true, std::memory_order_acq_rel)) {
+                                    char rbuf[256]{};
+                                    std::snprintf(rbuf, sizeof(rbuf),
+                                        "[ACTOR_RS_DIAG] rsValid=1 cb0=(%u,t=%u,+%u) cb1=(%u,t=%u,+%u) t0=(%u,+%u) t1=(%u,+%u) psRefl=%d disc=%d srvMask=0x%X ov=%u cb=%u mat=%u tex0=%ux%u",
+                                        rsMap.cb0.paramIdx, rsMap.cb0.isTable, rsMap.cb0.tableOff,
+                                        rsMap.cb1.paramIdx, rsMap.cb1.isTable, rsMap.cb1.tableOff,
+                                        rsMap.t0.paramIdx, rsMap.t0.tableOff, rsMap.t1.paramIdx, rsMap.t1.tableOff,
+                                        layout.psReflected ? 1 : 0, layout.psHasDiscard ? 1 : 0, layout.psSrvMask,
+                                        layout.psOverlayReg, layout.psColorBasedReg, layout.psMatColorReg,
+                                        draw.albedoWidth, draw.albedoHeight);
+                                    WriteCalibrationLine(rbuf);
+                                    LogInfoLine(rbuf);
+                                }
+                            }
+                        } else {
+                            for (UINT rp = 0u; rp < 16u; ++rp) {
+                                if (st.rootCbvs[rp] != 0ull) {
+                                    if (draw.cb0GpuVa == 0ull) draw.cb0GpuVa = st.rootCbvs[rp];
+                                    else if (draw.cb1GpuVa == 0ull && st.rootCbvs[rp] != draw.cb0GpuVa) { draw.cb1GpuVa = st.rootCbvs[rp]; break; }
                                 }
                             }
                         }
                         if (draw.cb0GpuVa != 0ull) {
-                            const bool captured = dxr::ActorGeometryCapture::Instance().CaptureDraw(self, draw);
+                            const bool captured = actorCap.CaptureDraw(self, draw);
                             if (captured && isSimpleActor && draw.layout.allowUnifiedGbuf && draw.albedoTex != nullptr &&
                                 SimpleGBufferFrontend::Instance().IsEnabled() &&
                                 SimpleGBufferFrontend::Instance().HasActorGbufPipeline() &&

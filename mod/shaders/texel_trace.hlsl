@@ -174,7 +174,7 @@ void CSTrace(uint3 dtid : SV_DispatchThreadID) {
                 float rr  = sqrt(saturate(u1));
                 float3 bDir = normalize(gT * (rr * cos(phi)) + gB * (rr * sin(phi)) + geoN * sqrt(saturate(1.0 - u1)));
                 HitInfo hit;
-                if (TraceClosestHitOpaque(originRel, bDir, 0.01, 44.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasRealAtlas, hit)) {
+                if (TraceClosestHitOpaque(originRel, bDir, 0.01, 96.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasRealAtlas, hit)) {
                     float3 hWorld = g_CameraPos.xyz + hit.worldPos;
                     uint hSlot = TexelCacheLookup(g_TexelCache, BuildTexelKeyFromWorld(hWorld, hit.worldNormal, 2u), g_TableMask, 10u);
                     uint hAge  = (hSlot != TEXEL_SLOT_INVALID) ? UnpackAge(g_TexelCache[hSlot].age16_lastFrame16) : 0u;
@@ -192,8 +192,12 @@ void CSTrace(uint3 dtid : SV_DispatchThreadID) {
             }
             giAcc *= rcp(float(nGiRays));
         } else {
-            if (geoN.y > -0.15) skyExposed = true;
-            giAcc = lerp(g_SkyHorizon.rgb * 0.30, g_SkyZenith.rgb * 0.52 + g_SkyHorizon.rgb * 0.34, saturate(geoN.y * 0.5 + 0.5));
+            float3 skyProbeDir = normalize(lerp(geoN, float3(0.0, 1.0, 0.0), 0.65));
+            float  farSkyVis   = TraceOpaqueShadowVisibility(originRel, skyProbeDir, 0.02, 160.0, RAY_MASK_OPAQUE);
+            if (farSkyVis > 0.5) {
+                if (geoN.y > -0.15) skyExposed = true;
+                giAcc = lerp(g_SkyHorizon.rgb * 0.30, g_SkyZenith.rgb * 0.52 + g_SkyHorizon.rgb * 0.34, saturate(geoN.y * 0.5 + 0.5));
+            }
         }
         if (any(isnan(giAcc)) || any(isinf(giAcc))) giAcc = 0.0;
         giAcc = ClampHueSafeT(max(giAcc, 0.0), TEXEL_MAX_SAMPLE_RADIANCE);
@@ -344,7 +348,7 @@ void CSTrace(uint3 dtid : SV_DispatchThreadID) {
         float3 bDir = SampleCosineHemisphere(NextFloat2(rng), N);
         if (dot(bDir, geoN) < 0.04) bDir = SampleCosineHemisphere(NextFloat2(rng), geoN);
         HitInfo hit;
-        if (TraceClosestHitOpaque(originRel, bDir, 0.01, 48.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasRealAtlas, hit)) {
+        if (TraceClosestHitOpaque(originRel, bDir, 0.01, 96.0, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT | RAY_MASK_ENTITY, hasRealAtlas, hit)) {
             float3 hWorld = g_CameraPos.xyz + hit.worldPos;
             float3 hT = normalize(cross((abs(hit.worldNormal.y) < 0.99) ? float3(0, 1, 0) : float3(1, 0, 0), hit.worldNormal));
             float3 hB = cross(hit.worldNormal, hT);
@@ -379,8 +383,12 @@ void CSTrace(uint3 dtid : SV_DispatchThreadID) {
             irrad += min(EvaluateSkyNoCloudsEx(bDir, 0.0, g_SkyCloudParams.y), float3(16.0, 16.0, 16.0));
         }
     } else {
-        if (N.y > -0.15) skyExposed = true;
-        irrad += lerp(g_SkyHorizon.rgb * 0.30, g_SkyZenith.rgb * 0.52 + g_SkyHorizon.rgb * 0.34, saturate(N.y * 0.5 + 0.5));
+        float3 skyProbeDir = normalize(lerp(geoN, float3(0.0, 1.0, 0.0), 0.65));
+        float  farSkyVis   = TraceOpaqueShadowVisibility(originRel, skyProbeDir, 0.02, 160.0, RAY_MASK_OPAQUE);
+        if (farSkyVis > 0.5) {
+            if (N.y > -0.15) skyExposed = true;
+            irrad += lerp(g_SkyHorizon.rgb * 0.30, g_SkyZenith.rgb * 0.52 + g_SkyHorizon.rgb * 0.34, saturate(N.y * 0.5 + 0.5));
+        }
     }
     }
 

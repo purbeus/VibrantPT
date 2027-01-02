@@ -11,6 +11,21 @@
 
 namespace vibrantpt::dxr {
 
+struct RootSlotLoc {
+    uint8_t  paramIdx = 0xFFu; // 0xFF = not present in root signature
+    uint8_t  isTable  = 0u;    // 0 = root descriptor, 1 = descriptor table
+    uint16_t tableOff = 0u;    // descriptor offset from table start
+};
+
+struct RootSigBindingMap {
+    RootSlotLoc cb0; // b0, space0 (VertexUniforms)
+    RootSlotLoc cb1; // b1, space0 (FragmentUniforms)
+    RootSlotLoc t0;  // t0, space0 (s_MatTexture / s_MatTexture0)
+    RootSlotLoc t1;  // t1, space0 (s_MatTexture1)
+    RootSlotLoc t2;  // t2, space0 (s_MatTexture2)
+    bool        valid = false;
+};
+
 struct ActorPsoLayout {
     uint32_t posSlot    = 0u;
     uint32_t posOffset  = 0u;
@@ -38,10 +53,23 @@ struct ActorPsoLayout {
     uint32_t colorOffset   = 0u;
     uint32_t colorFmt      = 0u; // 0=R8G8B8A8_UNORM, 1=R32G32B32A32_FLOAT, 2=R16G16B16A16_UNORM
     bool     hasColor      = false;
-    uint32_t uvAnimRegOff     = 0xFFFFFFFFu; // 61 (Simple Actor*), 55 (Simple Entity)
-    bool     isEntityMat      = false;       // true for Entity.material.bin (chests, signs, paintings, shulkers)
-    bool     allowUnifiedGbuf = false;       // true for Actor, ActorBase, Entity, ActorTint, ActorGlint
+    uint32_t uvAnimRegOff     = 0xFFFFFFFFu; // Exact DXIL UVAnimation reg (61/13 Actor, 62/14 Glint, 57/9 Base, 55 Entity)
+    bool     isEntityMat      = false;       // true for Entity.material.bin (chests, signs, paintings, shulkers, beds)
+    bool     allowUnifiedGbuf = false;       // true for opaque/alpha-test unified Actor/Entity PSOs
     uint8_t  actorMatKind     = 0u;          // 0=Actor/ActorBase, 1=Entity, 2=ActorTint, 3=ActorGlint
+    // Exact per-PSO PS reflection metadata (parsed from DXBC STAT+DXIL; 0xFF = uniform absent)
+    bool     psReflected      = false;
+    bool     psHasDiscard     = false;
+    bool     psUseDiscardVal  = false;       // true for Entity (a <= DiscardValue), false for Actor (a < fpEps)
+    uint8_t  psSrvMask        = 0u;          // bit0=t0, bit1=t1, bit2=t2
+    uint8_t  psOverlayReg     = 0xFFu;
+    uint8_t  psColorBasedReg  = 0xFFu;
+    uint8_t  psMatColorReg    = 0xFFu;
+    uint8_t  psChangeColorReg = 0xFFu;
+    uint8_t  psTintColorReg   = 0xFFu;
+    uint8_t  psGlintColorReg  = 0xFFu;
+    uint8_t  psFpEpsOrDiscReg = 0xFFu;
+    uint8_t  psTintedAlphaReg = 0xFFu;
     bool     valid            = false;
 };
 
@@ -91,6 +119,11 @@ struct SkinnedActorGbufBatch {
     uint16_t                               secondaryMipLevels = 1u;
     bool                                   isEntityMat        = false;
     uint8_t                                actorMatKind       = 0u;
+    bool                                   psHasDiscard       = false;
+    bool                                   psUseDiscardVal    = false;
+    bool                                   psUsesSecondaryTex = false;
+    uint32_t                               psRegsA            = 0xFFFFFFFFu; // [0..7]=ov, [8..15]=colorBased, [16..23]=matCol, [24..31]=changeCol
+    uint32_t                               psRegsB            = 0xFFFFFFFFu; // [0..7]=tint, [8..15]=glint, [16..23]=fpEps/discVal, [24..31]=tintedAlpha
 };
 
 struct ActorBlasResult {
@@ -118,12 +151,18 @@ public:
         ID3D12PipelineState*           pso,
         const D3D12_INPUT_LAYOUT_DESC& inputLayout,
         const D3D12_SHADER_BYTECODE&   vsBytecode,
+        const D3D12_SHADER_BYTECODE&   psBytecode          = {},
+        bool                           blendEnable         = false,
         uint32_t                       defaultModelRegBase = 8u,
         uint32_t                       defaultBonesRegBase = 24u,
         bool                           allowUnifiedGbuf    = false,
         uint8_t                        actorMatKind        = 0u
     ) noexcept;
     bool LookupActorPsoLayout(ID3D12PipelineState* pso, ActorPsoLayout& outLayout) const noexcept;
+
+    /// Exact deserialized D3D12 root signature -> b0/b1/t0/t1/t2 slot map (zero scoring heuristics).
+    void RegisterRootSignature(ID3D12RootSignature* rootSig, const void* blob, size_t blobLen) noexcept;
+    bool LookupRootSignatureBindings(ID3D12RootSignature* rootSig, RootSigBindingMap& outMap) const noexcept;
 
     /// Lightweight CPU descriptor -> CBV GPU VA map for descriptor-table cb0 fallback.
     void RecordCbvDescriptor(SIZE_T cpuDescPtr, D3D12_GPU_VIRTUAL_ADDRESS gpuVa) noexcept;
@@ -172,17 +211,19 @@ private:
     std::unordered_map<ID3D12PipelineState*, ActorPsoLayout>    mPsoLayouts;
     std::atomic<uint64_t>                                       mPsoLayoutVersion{ 1ull };
 
+    mutable std::shared_mutex                                       mRootSigMutex;
+    std::unordered_map<ID3D12RootSignature*, RootSigBindingMap>     mRootSigMaps;
+    std::atomic<uint64_t>                                           mRootSigVersion{ 1ull };
+
     mutable std::shared_mutex                                   mCbvMutex;
     std::unordered_map<SIZE_T, D3D12_GPU_VIRTUAL_ADDRESS>       mCpuCbvMap;
 
     struct CmdListBucket {
-        uint32_t                       frameEpoch = 0u;
         std::vector<CapturedActorDraw> draws;
     };
     std::mutex                                                      mDrawsMutex;
     std::unordered_map<ID3D12GraphicsCommandList*, CmdListBucket>   mCmdListDraws;
     std::vector<CapturedActorDraw>                                  mFrameDraws;
-    std::atomic<uint32_t>                                           mFrameEpoch{ 1u };
     uint32_t                                                        mDiagLogCount = 0u;
 };
 

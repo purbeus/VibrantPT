@@ -1,4 +1,5 @@
 #include "dxr/ActorGeometryCapture.h"
+#include "dxr/DxilReflector.h"
 #include "core/AsyncLogger.h"
 #include "core/SettingsStore.h"
 #include "dxr/ActorSkinDXIL.h"
@@ -243,14 +244,142 @@ void ActorGeometryCapture::Shutdown() noexcept {
         mPsoLayouts.clear();
         mPsoLayoutVersion.fetch_add(1ull, std::memory_order_release);
     }
+    {
+        std::unique_lock<std::shared_mutex> lk(mRootSigMutex);
+        mRootSigMaps.clear();
+        mRootSigVersion.fetch_add(1ull, std::memory_order_release);
+    }
     ClearCbvDescriptorMap();
     ResetFrameCaptures();
+}
+
+void ActorGeometryCapture::RegisterRootSignature(ID3D12RootSignature* rootSig, const void* blob, size_t blobLen) noexcept {
+    if (rootSig == nullptr || blob == nullptr || blobLen < 16u) return;
+
+    Microsoft::WRL::ComPtr<ID3D12VersionedRootSignatureDeserializer> deser;
+    if (FAILED(::D3D12CreateVersionedRootSignatureDeserializer(blob, blobLen, IID_PPV_ARGS(&deser))) || !deser) {
+        return;
+    }
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* vdesc = deser->GetUnconvertedRootSignatureDesc();
+    if (vdesc == nullptr) return;
+
+    RootSigBindingMap map{};
+    auto recordRange = [&](uint8_t paramIdx, D3D12_DESCRIPTOR_RANGE_TYPE rtype, UINT baseReg, UINT regSpace, UINT numDesc, UINT offsetInTable, UINT& runningOff) noexcept {
+        const UINT effOff = (offsetInTable == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND) ? runningOff : offsetInTable;
+        if (regSpace == 0u) {
+            auto checkReg = [&](UINT targetReg, RootSlotLoc& dst) noexcept {
+                if (dst.paramIdx != 0xFFu) return;
+                if (targetReg >= baseReg && (numDesc == UINT_MAX || (targetReg - baseReg) < numDesc)) {
+                    const UINT slot = effOff + (targetReg - baseReg);
+                    if (slot <= 0xFFFFu) {
+                        dst.paramIdx = paramIdx;
+                        dst.isTable  = 1u;
+                        dst.tableOff = static_cast<uint16_t>(slot);
+                    }
+                }
+            };
+            if (rtype == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+                checkReg(0u, map.cb0);
+                checkReg(1u, map.cb1);
+            } else if (rtype == D3D12_DESCRIPTOR_RANGE_TYPE_SRV) {
+                checkReg(0u, map.t0);
+                checkReg(1u, map.t1);
+                checkReg(2u, map.t2);
+            }
+        }
+        if (numDesc != UINT_MAX && effOff <= 0xFFFFu) {
+            runningOff = effOff + numDesc;
+        }
+    };
+
+    if (vdesc->Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+        const auto& d = vdesc->Desc_1_0;
+        for (UINT pi = 0u; pi < d.NumParameters && pi < 64u && d.pParameters != nullptr; ++pi) {
+            const auto& p = d.pParameters[pi];
+            if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && p.Descriptor.RegisterSpace == 0u) {
+                if (p.Descriptor.ShaderRegister == 0u && map.cb0.paramIdx == 0xFFu) {
+                    map.cb0 = { static_cast<uint8_t>(pi), 0u, 0u };
+                } else if (p.Descriptor.ShaderRegister == 1u && map.cb1.paramIdx == 0xFFu) {
+                    map.cb1 = { static_cast<uint8_t>(pi), 0u, 0u };
+                }
+            } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && p.DescriptorTable.pDescriptorRanges != nullptr) {
+                UINT runningOff = 0u;
+                for (UINT ri = 0u; ri < p.DescriptorTable.NumDescriptorRanges; ++ri) {
+                    const auto& r = p.DescriptorTable.pDescriptorRanges[ri];
+                    recordRange(static_cast<uint8_t>(pi), r.RangeType, r.BaseShaderRegister, r.RegisterSpace,
+                                r.NumDescriptors, r.OffsetInDescriptorsFromTableStart, runningOff);
+                }
+            }
+        }
+    } else if (vdesc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+        const auto& d = vdesc->Desc_1_1;
+        for (UINT pi = 0u; pi < d.NumParameters && pi < 64u && d.pParameters != nullptr; ++pi) {
+            const auto& p = d.pParameters[pi];
+            if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && p.Descriptor.RegisterSpace == 0u) {
+                if (p.Descriptor.ShaderRegister == 0u && map.cb0.paramIdx == 0xFFu) {
+                    map.cb0 = { static_cast<uint8_t>(pi), 0u, 0u };
+                } else if (p.Descriptor.ShaderRegister == 1u && map.cb1.paramIdx == 0xFFu) {
+                    map.cb1 = { static_cast<uint8_t>(pi), 0u, 0u };
+                }
+            } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && p.DescriptorTable.pDescriptorRanges != nullptr) {
+                UINT runningOff = 0u;
+                for (UINT ri = 0u; ri < p.DescriptorTable.NumDescriptorRanges; ++ri) {
+                    const auto& r = p.DescriptorTable.pDescriptorRanges[ri];
+                    recordRange(static_cast<uint8_t>(pi), r.RangeType, r.BaseShaderRegister, r.RegisterSpace,
+                                r.NumDescriptors, r.OffsetInDescriptorsFromTableStart, runningOff);
+                }
+            }
+        }
+    }
+
+    map.valid = (map.cb0.paramIdx != 0xFFu || map.cb1.paramIdx != 0xFFu || map.t0.paramIdx != 0xFFu);
+    if (map.valid) {
+        std::unique_lock<std::shared_mutex> lk(mRootSigMutex);
+        mRootSigMaps[rootSig] = map;
+        mRootSigVersion.fetch_add(1ull, std::memory_order_release);
+    }
+}
+
+bool ActorGeometryCapture::LookupRootSignatureBindings(ID3D12RootSignature* rootSig, RootSigBindingMap& outMap) const noexcept {
+    if (rootSig == nullptr) return false;
+    struct RsCacheEnt { ID3D12RootSignature* k; RootSigBindingMap v; bool hit; };
+    static thread_local uint64_t   tl_RsVer = 0ull;
+    static thread_local RsCacheEnt tl_RsCache[8]{};
+    static thread_local uint32_t   tl_RsCur = 0u;
+    const uint64_t curVer = mRootSigVersion.load(std::memory_order_acquire);
+    if (tl_RsVer != curVer) {
+        for (auto& e : tl_RsCache) { e.k = nullptr; e.hit = false; }
+        tl_RsVer = curVer;
+        tl_RsCur = 0u;
+    }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (tl_RsCache[i].k == rootSig) {
+            if (tl_RsCache[i].hit) outMap = tl_RsCache[i].v;
+            return tl_RsCache[i].hit;
+        }
+    }
+    RootSigBindingMap found{};
+    bool ok = false;
+    {
+        std::shared_lock<std::shared_mutex> lk(mRootSigMutex);
+        auto it = mRootSigMaps.find(rootSig);
+        if (it != mRootSigMaps.end() && it->second.valid) {
+            found = it->second;
+            ok    = true;
+        }
+    }
+    tl_RsCache[tl_RsCur & 7u] = { rootSig, found, ok };
+    ++tl_RsCur;
+    if (ok) outMap = found;
+    return ok;
 }
 
 void ActorGeometryCapture::RegisterActorPso(
     ID3D12PipelineState*           pso,
     const D3D12_INPUT_LAYOUT_DESC& inputLayout,
     const D3D12_SHADER_BYTECODE&   vsBytecode,
+    const D3D12_SHADER_BYTECODE&   psBytecode,
+    bool                           blendEnable,
     uint32_t                       defaultModelRegBase,
     uint32_t                       defaultBonesRegBase,
     bool                           allowUnifiedGbuf,
@@ -259,19 +388,65 @@ void ActorGeometryCapture::RegisterActorPso(
     if (pso == nullptr || inputLayout.pInputElementDescs == nullptr || inputLayout.NumElements == 0u) return;
 
     ActorPsoLayout layout{};
-    // Deterministic CBV register assignment (from verified .material.bin digest or DXBC RDEF) + ISG1 rwMask.
     layout.modelRegBase     = defaultModelRegBase;
     layout.bonesRegBase     = defaultBonesRegBase;
     layout.isEntityMat      = (defaultModelRegBase == 2u) || (actorMatKind == 1u);
-    layout.allowUnifiedGbuf = allowUnifiedGbuf;
+    layout.allowUnifiedGbuf = allowUnifiedGbuf && !blendEnable; // Alpha-blended transparent actors render natively via simple_entity_relight
     layout.actorMatKind     = actorMatKind;
     layout.uvAnimRegOff     = (defaultModelRegBase == 10u) ? 61u : ((defaultModelRegBase == 2u) ? 55u : 0xFFFFFFFFu);
-    bool isg1Found      = false;
-    bool isg1UsesBone   = false;
+
+    // 1. Exact DXIL VS reflection (STAT + DXIL chunks -> exact u_model, Bones, UVAnimation, UVScale, PrevWorld)
+    DxilShaderReflection vsRefl{};
+    if (vsBytecode.pShaderBytecode != nullptr && vsBytecode.BytecodeLength >= 36u &&
+        ReflectDxilShader(vsBytecode.pShaderBytecode, vsBytecode.BytecodeLength, vsRefl) && vsRefl.valid) {
+        if (vsRefl.vsModelReg != DxilShaderReflection::kNoReg) layout.modelRegBase = vsRefl.vsModelReg;
+        if (vsRefl.vsBonesReg != DxilShaderReflection::kNoReg) layout.bonesRegBase = vsRefl.vsBonesReg;
+        else if (vsRefl.vsHasPrevWorld) layout.bonesRegBase = 28u;
+        if (vsRefl.vsUvAnimReg != DxilShaderReflection::kNoReg) {
+            // Entity.material.bin glint VS repurposes UVAnimation for glint angles while keeping TEXCOORD0 raw
+            layout.uvAnimRegOff = (layout.isEntityMat && vsRefl.vsHasUvScale) ? 0xFFFFFFFFu : static_cast<uint32_t>(vsRefl.vsUvAnimReg);
+        } else {
+            layout.uvAnimRegOff = 0xFFFFFFFFu;
+        }
+    }
+
+    // 2. Exact DXIL PS reflection (STAT + DXIL chunks -> exact hasDiscard, srvMask, and every FragmentUniforms reg)
+    DxilShaderReflection psRefl{};
+    if (psBytecode.pShaderBytecode != nullptr && psBytecode.BytecodeLength >= 36u &&
+        ReflectDxilShader(psBytecode.pShaderBytecode, psBytecode.BytecodeLength, psRefl) && psRefl.valid) {
+        layout.psReflected      = true;
+        layout.psHasDiscard     = psRefl.hasDiscard;
+        layout.psSrvMask        = psRefl.srvMask;
+        layout.psOverlayReg     = psRefl.psOverlayReg;
+        layout.psColorBasedReg  = psRefl.psColorBasedReg;
+        layout.psMatColorReg    = psRefl.psMatColorReg;
+        layout.psChangeColorReg = psRefl.psChangeColorReg;
+        layout.psTintColorReg   = psRefl.psTintColorReg;
+        layout.psGlintColorReg  = psRefl.psGlintColorReg;
+        layout.psTintedAlphaReg = psRefl.psTintedAlphaReg;
+        if (psRefl.psDiscardValReg != DxilShaderReflection::kNoReg) {
+            layout.psFpEpsOrDiscReg = psRefl.psDiscardValReg;
+            layout.psUseDiscardVal  = true;
+        } else {
+            layout.psFpEpsOrDiscReg = psRefl.psFpEpsilonReg;
+            layout.psUseDiscardVal  = false;
+        }
+        // Only single-tex (t0) and 2-tex (t0+t1) opaque/alpha-test PS enter unified G-buffer.
+        // Depth-only (srvMask==0), t1-only-without-t0, and 3-tex (t2) shaders fall through cleanly.
+        if ((psRefl.srvMask & 0x01u) == 0u || (psRefl.srvMask & 0x04u) != 0u) {
+            layout.allowUnifiedGbuf = false;
+        }
+    } else if (layout.isEntityMat) {
+        // Legacy SHEX fallback: Entity always puts OverlayColor@0 and never reads COLOR0
+        layout.psOverlayReg = 0u;
+    }
+
+    bool isg1Found    = false;
+    bool isg1UsesBone = false;
     if (vsBytecode.pShaderBytecode != nullptr && vsBytecode.BytecodeLength >= 36u) {
         const auto*  bytes = static_cast<const uint8_t*>(vsBytecode.pShaderBytecode);
         const size_t len   = vsBytecode.BytecodeLength;
-        bool         resolvedFromRdef = false;
+        bool         resolvedFromRdef = vsRefl.valid;
         if (bytes[0] == 'D' && bytes[1] == 'X' && bytes[2] == 'B' && bytes[3] == 'C') {
             uint32_t chunkCount = 0u;
             std::memcpy(&chunkCount, bytes + 28u, 4u);
@@ -324,24 +499,6 @@ void ActorGeometryCapture::RegisterActorPso(
                                     std::memcmp(pay + nameOff, "Bones", 6u) == 0 && (startByte % 16u) == 0u) {
                                     layout.bonesRegBase = startByte / 16u;
                                     resolvedFromRdef = true;
-                                    break;
-                                }
-                            }
-                        }
-                    } else if (std::memcmp(bytes + cOff, "DXIL", 4u) == 0 && cSize >= 9u) {
-                        static constexpr char kPrevWorldSym[] = "PrevWorld";
-                        static constexpr char kUvScaleSym[]   = "UVScale";
-                        for (size_t k = 0u; k + 9u <= cSize; ++k) {
-                            if (std::memcmp(pay + k, kPrevWorldSym, 9u) == 0) {
-                                layout.bonesRegBase = 28u;
-                            }
-                        }
-                        if (layout.isEntityMat) {
-                            // Entity.material.bin glint VS variants repurpose cb0[55] (UVAnimation) for glint rotation angles
-                            // while passing TEXCOORD0 through untouched; detect UVScale to keep TEXCOORD0 raw.
-                            for (size_t k = 0u; k + 7u <= cSize; ++k) {
-                                if (std::memcmp(pay + k, kUvScaleSym, 7u) == 0) {
-                                    layout.uvAnimRegOff = 0xFFFFFFFFu;
                                     break;
                                 }
                             }
@@ -491,13 +648,8 @@ bool ActorGeometryCapture::CaptureDraw(ID3D12GraphicsCommandList* cmdList, const
         draw.vbStride < 24u || draw.vbStride > 128u) {
         return false;
     }
-    const uint32_t curEpoch = mFrameEpoch.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(mDrawsMutex);
     auto& bucket = mCmdListDraws[cmdList];
-    if (bucket.frameEpoch != curEpoch) {
-        bucket.draws.clear();
-        bucket.frameEpoch = curEpoch;
-    }
     if (bucket.draws.capacity() < 32u) {
         bucket.draws.reserve(64u);
     }
@@ -509,7 +661,6 @@ bool ActorGeometryCapture::CaptureDraw(ID3D12GraphicsCommandList* cmdList, const
 }
 
 void ActorGeometryCapture::ResetFrameCaptures() noexcept {
-    mFrameEpoch.fetch_add(1u, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lk(mDrawsMutex);
     mCmdListDraws.clear();
     mLastGbufBatches.clear();
@@ -538,29 +689,27 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
     mFrameDraws.clear();
     auto& frameDraws = mFrameDraws;
     uint32_t matchedCmdLists = 0u;
-    const uint32_t curEpoch = mFrameEpoch.fetch_add(1u, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lk(mDrawsMutex);
         for (uint32_t i = actorStartIdx; i <= opaqueDoneIdx; ++i) {
             auto* gcl = static_cast<ID3D12GraphicsCommandList*>(submittedLists[i]);
             auto it = mCmdListDraws.find(gcl);
             if (it != mCmdListDraws.end()) {
-                if (it->second.frameEpoch == curEpoch && !it->second.draws.empty()) {
+                if (!it->second.draws.empty()) {
                     ++matchedCmdLists;
                     for (const auto& d : it->second.draws) {
                         if (frameDraws.size() >= kMaxActorDraws) break;
                         frameDraws.push_back(d);
                     }
+                    it->second.draws.clear();
                 }
-                it->second.draws.clear();
             }
         }
-        // Purge any unconsumed command-list buckets from this/previous epochs so closed/offscreen lists never leak.
-        for (auto it = mCmdListDraws.begin(); it != mCmdListDraws.end(); ) {
-            if (it->second.frameEpoch <= curEpoch) {
-                it = mCmdListDraws.erase(it);
-            } else {
-                ++it;
+        // Reclaim empty buckets if map grew large (never evicts in-flight non-empty buckets for next frame!)
+        if (mCmdListDraws.size() > 128u) {
+            for (auto it = mCmdListDraws.begin(); it != mCmdListDraws.end(); ) {
+                if (it->second.draws.empty()) it = mCmdListDraws.erase(it);
+                else ++it;
             }
         }
     }
@@ -712,6 +861,17 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
             batch.secondaryMipLevels = d.secondaryMipLevels;
             batch.isEntityMat        = d.layout.isEntityMat;
             batch.actorMatKind       = d.layout.actorMatKind;
+            batch.psHasDiscard       = d.layout.psHasDiscard;
+            batch.psUseDiscardVal    = d.layout.psUseDiscardVal;
+            batch.psUsesSecondaryTex = ((d.layout.psSrvMask & 0x02u) != 0u) && (d.secondaryTex != nullptr);
+            batch.psRegsA            = static_cast<uint32_t>(d.layout.psOverlayReg) |
+                                       (static_cast<uint32_t>(d.layout.psColorBasedReg) << 8u) |
+                                       (static_cast<uint32_t>(d.layout.psMatColorReg) << 16u) |
+                                       (static_cast<uint32_t>(d.layout.psChangeColorReg) << 24u);
+            batch.psRegsB            = static_cast<uint32_t>(d.layout.psTintColorReg) |
+                                       (static_cast<uint32_t>(d.layout.psGlintColorReg) << 8u) |
+                                       (static_cast<uint32_t>(d.layout.psFpEpsOrDiscReg) << 16u) |
+                                       (static_cast<uint32_t>(d.layout.psTintedAlphaReg) << 24u);
             mLastGbufBatches.push_back(std::move(batch));
             gbufTrisUsed += triCounts[k];
         }
@@ -759,11 +919,18 @@ ActorBlasResult ActorGeometryCapture::DispatchAndBuildBlas(
 
     if (mDiagLogCount < 5u) {
         ++mDiagLogCount;
-        char buf[256]{};
+        char buf[320]{};
+        uint32_t gbufWithDisc = 0u, gbufWithCb1 = 0u, gbufWithT1 = 0u;
+        for (const auto& gb : mLastGbufBatches) {
+            if (gb.psHasDiscard) ++gbufWithDisc;
+            if (gb.cb1GpuVa != 0ull) ++gbufWithCb1;
+            if (gb.psUsesSecondaryTex) ++gbufWithT1;
+        }
         std::snprintf(
             buf, sizeof(buf),
-            "[ACTOR_CAP] draws=%u valid=%u tris=%u inst=%u nonInst=%u cbvSrc=(root:%u tbl:%u) posFmt=%u boneFmt=%u stride=%u modelBase=%u bonesBase=%u",
-            drawCount, validDraws, totalTris, instCount, nonInstCnt, rootCbvCnt, tblCbvCnt,
+            "[ACTOR_CAP] draws=%u valid=%u tris=%u gbuf=%zu(tris=%u disc=%u cb1=%u t1=%u) inst=%u nonInst=%u cbvSrc=(root:%u tbl:%u) posFmt=%u boneFmt=%u stride=%u modelBase=%u bonesBase=%u",
+            drawCount, validDraws, totalTris, mLastGbufBatches.size(), gbufTrisUsed, gbufWithDisc, gbufWithCb1, gbufWithT1,
+            instCount, nonInstCnt, rootCbvCnt, tblCbvCnt,
             firstPosFmt, firstBoneFmt, firstStride, firstModelBase, firstBonesBase
         );
         core::AsyncLogger::Instance().LogCalibration(buf);
