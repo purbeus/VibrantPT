@@ -574,14 +574,24 @@ void RenderDragonFrontend::OnCreateGraphicsPipelineState(ID3D12Device* device, c
         cls = PsoClass::SimpleWeather;
         if (device != nullptr && desc->pRootSignature != nullptr) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC wd = *desc;
+            wd.SampleMask         = UINT_MAX;
             wd.SampleDesc.Count   = 1u;
             wd.SampleDesc.Quality = 0u;
+            wd.PrimitiveTopologyType = (desc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED)
+                ? desc->PrimitiveTopologyType
+                : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            wd.RasterizerState.FillMode        = D3D12_FILL_MODE_SOLID;
+            wd.RasterizerState.CullMode        = D3D12_CULL_MODE_NONE;
+            wd.RasterizerState.DepthClipEnable = TRUE;
             wd.NumRenderTargets   = 1u;
             wd.RTVFormats[0]      = DXGI_FORMAT_R8G8B8A8_UNORM;
             for (UINT r = 1u; r < 8u; ++r) wd.RTVFormats[r] = DXGI_FORMAT_UNKNOWN;
-            wd.DSVFormat          = DXGI_FORMAT_D32_FLOAT;
+            wd.DSVFormat          = DXGI_FORMAT_D24_UNORM_S8_UINT;
             wd.DepthStencilState.DepthEnable    = TRUE;
             wd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            if (wd.DepthStencilState.DepthFunc == static_cast<D3D12_COMPARISON_FUNC>(0)) {
+                wd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+            }
             wd.DepthStencilState.StencilEnable  = FALSE;
             wd.BlendState.AlphaToCoverageEnable = FALSE;
             wd.BlendState.IndependentBlendEnable = FALSE;

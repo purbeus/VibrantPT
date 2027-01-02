@@ -234,8 +234,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> mNativeHdrRgba16f; // R16G16B16A16_FLOAT HDR output
     Microsoft::WRL::ComPtr<ID3D12Resource> mTransC6;          // R8G8B8A8_UNORM translucent albedo + alpha
     Microsoft::WRL::ComPtr<ID3D12Resource> mTransC7;          // R16G16B16A16_FLOAT translucent normal + classId
-    Microsoft::WRL::ComPtr<ID3D12Resource> mTransDepthD32f;   // R32_TYPELESS / D32_FLOAT Reverse-Z translucent depth
-    Microsoft::WRL::ComPtr<ID3D12Resource> mWeatherDepthD32f; // Lazy 1x D32_FLOAT Standard-Z depth for Weather.material.bin replay
+    Microsoft::WRL::ComPtr<ID3D12Resource> mTransDepthD32f;    // R32_TYPELESS / D32_FLOAT Reverse-Z translucent depth
+    Microsoft::WRL::ComPtr<ID3D12Resource> mWeatherDepthD24S8; // Lazy 1x R24G8_TYPELESS / D24_UNORM_S8_UINT depth for Weather.material.bin replay
     std::vector<std::pair<Microsoft::WRL::ComPtr<ID3D12Resource>, uint32_t>> mDeferredRtReleases;
     std::mutex                                                                mWeatherMutex;
     std::unordered_map<ID3D12GraphicsCommandList*, std::vector<CapturedWeatherDraw>> mWeatherDrawsByList;

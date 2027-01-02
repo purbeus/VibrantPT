@@ -328,10 +328,20 @@ void ActorGeometryCapture::RegisterActorPso(
                         }
                     } else if (std::memcmp(bytes + cOff, "DXIL", 4u) == 0 && cSize >= 9u) {
                         static constexpr char kPrevWorldSym[] = "PrevWorld";
+                        static constexpr char kUvScaleSym[]   = "UVScale";
                         for (size_t k = 0u; k + 9u <= cSize; ++k) {
                             if (std::memcmp(pay + k, kPrevWorldSym, 9u) == 0) {
                                 layout.bonesRegBase = 28u;
-                                break;
+                            }
+                        }
+                        if (layout.isEntityMat) {
+                            // Entity.material.bin glint VS variants repurpose cb0[55] (UVAnimation) for glint rotation angles
+                            // while passing TEXCOORD0 through untouched; detect UVScale to keep TEXCOORD0 raw.
+                            for (size_t k = 0u; k + 7u <= cSize; ++k) {
+                                if (std::memcmp(pay + k, kUvScaleSym, 7u) == 0) {
+                                    layout.uvAnimRegOff = 0xFFFFFFFFu;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -365,6 +375,7 @@ void ActorGeometryCapture::RegisterActorPso(
             else if (el.Format == DXGI_FORMAT_R16G16B16A16_SNORM) layout.normFmt = 2u;
             else if (el.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) layout.normFmt = 3u;
             else if (el.Format == DXGI_FORMAT_R8G8B8A8_UNORM) layout.normFmt = 4u;
+            else if (el.Format == DXGI_FORMAT_R10G10B10A2_UNORM) layout.normFmt = 5u;
             else layout.normFmt = 0u;
             layout.hasNorm = true;
         } else if (_stricmp(el.SemanticName, "COLOR") == 0 && el.SemanticIndex == 0u) {

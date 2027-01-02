@@ -125,12 +125,18 @@ float3 LoadNormSafe(uint vBase) {
         if (off + 8u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
         uint2 raw = g_VertexBuf.Load2(off);
         return float3(f16tof32(raw.x & 0xFFFFu), f16tof32(raw.x >> 16u), f16tof32(raw.y & 0xFFFFu));
-    } else {
+    } else if (g_NormFmt == 4u) {
         // R8G8B8A8_UNORM (encoded as [0..1] -> [-1..1])
         uint aligned = off & ~3u;
         if (aligned + 4u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
         uint w = g_VertexBuf.Load(aligned);
         return float3(float(w & 0xFFu), float((w >> 8u) & 0xFFu), float((w >> 16u) & 0xFFu)) * (2.0 / 255.0) - 1.0;
+    } else {
+        // R10G10B10A2_UNORM (encoded as [0..1] -> [-1..1])
+        uint aligned = off & ~3u;
+        if (aligned + 4u > g_VbSizeBytes) return float3(0.0, 0.0, 0.0);
+        uint w = g_VertexBuf.Load(aligned);
+        return float3(float(w & 1023u), float((w >> 10u) & 1023u), float((w >> 20u) & 1023u)) * (2.0 / 1023.0) - 1.0;
     }
 }
 

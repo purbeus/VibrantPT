@@ -757,7 +757,7 @@ void SimpleGBufferFrontend::DeferReleaseRenderTargetsLocked() noexcept {
     push(mTransC6);
     push(mTransC7);
     push(mTransDepthD32f);
-    push(mWeatherDepthD32f);
+    push(mWeatherDepthD24S8);
     mWidth  = 0u;
     mHeight = 0u;
 }
@@ -784,7 +784,7 @@ void SimpleGBufferFrontend::DestroyRenderTargets() noexcept {
     mTransC6.Reset();
     mTransC7.Reset();
     mTransDepthD32f.Reset();
-    mWeatherDepthD32f.Reset();
+    mWeatherDepthD24S8.Reset();
     mDeferredRtReleases.clear();
     mWidth  = 0u;
     mHeight = 0u;
@@ -1122,10 +1122,11 @@ bool SimpleGBufferFrontend::ExecuteFrame(
         cmdList->ClearRenderTargetView(transRtvs[1], clearZero, 0u, nullptr);
         D3D12_CPU_DESCRIPTOR_HANDLE transDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
         transDsv.ptr += static_cast<SIZE_T>(2u) * mDsvInc;
-        mGpuTerrain.RenderTranslucent(cmdList, transRtvs, transDsv, mWidth, mHeight, frameSlot);
 
         // Pass 4: Replay captured Simple-mode Weather.material.bin rain/snow curtains into mTransC6 ONLY
-        // (mTransC7 stays untouched so sky/opaque pixels have c7.a == 0 -> CSTranslucent isRainOnly = true!).
+        // STRICTLY BEFORE RenderTranslucent so water/glass/portals cleanly overwrite mTransC6 with exact
+        // clear-glass c6.a (zero milky windows in rain), while non-translucent sky/opaque pixels keep
+        // c7.a == 0.0 -> CSTranslucent isRainOnly composites rain/snow at 0 DXR rays!
         std::vector<CapturedWeatherDraw> weatherDraws;
         {
             std::lock_guard<std::mutex> wlk(mWeatherMutex);
@@ -1137,70 +1138,74 @@ bool SimpleGBufferFrontend::ExecuteFrame(
             mWeatherDrawsByList.clear();
         }
         if (!weatherDraws.empty()) {
-            D3D12_CPU_DESCRIPTOR_HANDLE weatherDsv = transDsv;
-            if (!mojangIsReverseZ) {
-                if (!mWeatherDepthD32f) {
-                    D3D12_CLEAR_VALUE dStd{};
-                    dStd.Format             = DXGI_FORMAT_D32_FLOAT;
-                    dStd.DepthStencil.Depth = 1.0f;
-                    if (CreateTex2D(mDevice.Get(), mWidth, mHeight, DXGI_FORMAT_R32_TYPELESS,
-                                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dStd, mWeatherDepthD32f)) {
-                        D3D12_DEPTH_STENCIL_VIEW_DESC wdsv{};
-                        wdsv.Format        = DXGI_FORMAT_D32_FLOAT;
-                        wdsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-                        D3D12_CPU_DESCRIPTOR_HANDLE hw = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
-                        hw.ptr += static_cast<SIZE_T>(3u) * mDsvInc;
-                        mDevice->CreateDepthStencilView(mWeatherDepthD32f.Get(), &wdsv, hw);
-                    }
-                }
-                if (mWeatherDepthD32f) {
-                    mGpuTerrain.BlitReverseZToD24S8(
-                        cmdList,
-                        mDepthD32f.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                        mWidth, mHeight,
-                        mWeatherDepthD32f.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                        mWidth, mHeight,
-                        camera.NearPlane(), camera.FarPlane(),
-                        camera.NearPlane(), camera.FarPlane(),
-                        false /*dstIsReverseZ*/,
-                        frameSlot
-                    );
-                    weatherDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
-                    weatherDsv.ptr += static_cast<SIZE_T>(3u) * mDsvInc;
+            if (!mWeatherDepthD24S8) {
+                D3D12_CLEAR_VALUE dW{};
+                dW.Format               = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                dW.DepthStencil.Depth   = mojangIsReverseZ ? 0.0f : 1.0f;
+                dW.DepthStencil.Stencil = 0u;
+                if (CreateTex2D(mDevice.Get(), mWidth, mHeight, DXGI_FORMAT_R24G8_TYPELESS,
+                                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dW, mWeatherDepthD24S8)) {
+                    D3D12_DEPTH_STENCIL_VIEW_DESC wdsv{};
+                    wdsv.Format        = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                    wdsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                    D3D12_CPU_DESCRIPTOR_HANDLE hw = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
+                    hw.ptr += static_cast<SIZE_T>(3u) * mDsvInc;
+                    mDevice->CreateDepthStencilView(mWeatherDepthD24S8.Get(), &wdsv, hw);
                 }
             }
-            D3D12_VIEWPORT wvp{ 0.0f, 0.0f, static_cast<float>(mWidth), static_cast<float>(mHeight), 0.0f, 1.0f };
-            D3D12_RECT wsc{ 0, 0, static_cast<LONG>(mWidth), static_cast<LONG>(mHeight) };
-            cmdList->RSSetViewports(1u, &wvp);
-            cmdList->RSSetScissorRects(1u, &wsc);
-            cmdList->OMSetRenderTargets(1u, &transRtvs[0], FALSE, &weatherDsv);
-            cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            for (const auto& wd : weatherDraws) {
-                if (wd.heapCount > 0u) {
-                    cmdList->SetDescriptorHeaps(wd.heapCount, wd.heaps);
-                }
-                cmdList->SetGraphicsRootSignature(wd.rootSig);
-                cmdList->SetPipelineState(wd.companionPso);
-                for (UINT rp = 0u; rp < 16u; ++rp) {
-                    if (wd.rootCbvs[rp] != 0ull) {
-                        cmdList->SetGraphicsRootConstantBufferView(rp, wd.rootCbvs[rp]);
-                    } else if (wd.rootTables[rp].ptr != 0ull) {
-                        cmdList->SetGraphicsRootDescriptorTable(rp, wd.rootTables[rp]);
+            if (mWeatherDepthD24S8) {
+                // 100% D24_UNORM_S8_UINT PSO-to-DSV format match on BOTH Standard-Z and Reverse-Z
+                mGpuTerrain.BlitReverseZToD24S8(
+                    cmdList,
+                    mDepthD32f.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    mWidth, mHeight,
+                    mWeatherDepthD24S8.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    mWidth, mHeight,
+                    camera.NearPlane(), camera.FarPlane(),
+                    camera.NearPlane(), camera.FarPlane(),
+                    mojangIsReverseZ,
+                    frameSlot
+                );
+                D3D12_CPU_DESCRIPTOR_HANDLE weatherDsv = mDsvHeap->GetCPUDescriptorHandleForHeapStart();
+                weatherDsv.ptr += static_cast<SIZE_T>(3u) * mDsvInc;
+
+                D3D12_VIEWPORT wvp{ 0.0f, 0.0f, static_cast<float>(mWidth), static_cast<float>(mHeight), 0.0f, 1.0f };
+                D3D12_RECT wsc{ 0, 0, static_cast<LONG>(mWidth), static_cast<LONG>(mHeight) };
+                cmdList->RSSetViewports(1u, &wvp);
+                cmdList->RSSetScissorRects(1u, &wsc);
+                cmdList->OMSetRenderTargets(1u, &transRtvs[0], FALSE, &weatherDsv);
+                cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                for (const auto& wd : weatherDraws) {
+                    if (wd.heapCount > 0u) {
+                        cmdList->SetDescriptorHeaps(wd.heapCount, wd.heaps);
                     }
-                }
-                for (UINT vs = 0u; vs < 8u; ++vs) {
-                    if ((wd.vbValidMask & (1u << vs)) != 0u) {
-                        cmdList->IASetVertexBuffers(vs, 1u, &wd.vbViews[vs]);
+                    cmdList->SetGraphicsRootSignature(wd.rootSig);
+                    cmdList->SetPipelineState(wd.companionPso);
+                    for (UINT rp = 0u; rp < 16u; ++rp) {
+                        if (wd.rootCbvs[rp] != 0ull) {
+                            cmdList->SetGraphicsRootConstantBufferView(rp, wd.rootCbvs[rp]);
+                        } else if (wd.rootTables[rp].ptr != 0ull) {
+                            cmdList->SetGraphicsRootDescriptorTable(rp, wd.rootTables[rp]);
+                        }
                     }
-                }
-                if (wd.isIndexed) {
-                    cmdList->IASetIndexBuffer(&wd.ibView);
-                    cmdList->DrawIndexedInstanced(wd.countPerInst, wd.instCount, wd.startIdxOrV, wd.baseVertex, wd.startInst);
-                } else {
-                    cmdList->DrawInstanced(wd.countPerInst, wd.instCount, wd.startIdxOrV, wd.startInst);
+                    for (UINT vs = 0u; vs < 8u; ++vs) {
+                        if ((wd.vbValidMask & (1u << vs)) != 0u) {
+                            cmdList->IASetVertexBuffers(vs, 1u, &wd.vbViews[vs]);
+                        }
+                    }
+                    if (wd.isIndexed) {
+                        cmdList->IASetIndexBuffer(&wd.ibView);
+                        cmdList->DrawIndexedInstanced(wd.countPerInst, wd.instCount, wd.startIdxOrV, wd.baseVertex, wd.startInst);
+                    } else {
+                        cmdList->DrawInstanced(wd.countPerInst, wd.instCount, wd.startIdxOrV, wd.startInst);
+                    }
                 }
             }
         }
+
+        // RenderTranslucent immediately re-binds its own root sig, PSO, heaps, viewport, scissor, and RTVs/DSV,
+        // overwriting mTransC6/mTransC7 on water/glass/portals while leaving rain-only sky/opaque pixels intact.
+        mGpuTerrain.RenderTranslucent(cmdList, transRtvs, transDsv, mWidth, mHeight, frameSlot);
     } else {
         ClearCapturedWeather(); // Prevent stale weather draws when splitTranslucent is disabled
     }
